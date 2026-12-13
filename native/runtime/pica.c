@@ -47,7 +47,36 @@ static void order_flush(void) {
    to the next transfer, draws with the top screen's viewport (240 x 400) are left out; one with the touch screen's
    (240 x 320) ends it (a scene drawing one eye). The register writes go on as the game sends them. PWR_BOTH_EYES=1 draws
    both (A/B). */
-static int right_eye_skip, eye_after_bottom = 1;
+static int right_eye_skip;
+/* Which eye a picture of the top screen is, and where a frame ends. At 60 FPS each frame of A Link Between Worlds sends
+   the left eye, the right eye and the touch screen. When it falls behind (a phone; here held to one processor thread) it
+   leaves the touch screen out of every other frame: left, right, left, right, touch. The eyes were told by the touch
+   screen alone (the first top picture after it the left one), so each frame without it had its left eye taken for a right
+   one: the touch screen's menus, the title's prompt and the rupees were not drawn into it, and showed in every other
+   picture only (issue #6, "menus flicker like crazy", 2026-12-12); its right eye was drawn though nothing shows it; and
+   frame interpolation never had it. The eye is told by the framebuffer the picture goes to now (gsp.c gsp_eye_of; before
+   the game has shown that one, by turns), and a frame also ends where the next one's draws begin right after the right
+   eye (top_frame_begins). PWR_EYES_BY_TOUCH=1: as before (A/B). */
+int g_pica_top_eye = -1;        /* the transfer being run: 0 the left eye's, 1 the right one's, -1 not the top screen's */
+static int top_eye_last = 1;    /* the last top picture's eye (1 at the touch screen's: a left one comes next) */
+static int one_eye;             /* the game draws only the left eye (a picture of it with no right one after it) */
+static int after_right;         /* the right eye was sent out: the touch screen's draws come next, or a new frame's */
+static int left_eye_next = 1;   /* the draws now are a left eye's */
+unsigned g_frames_no_touch;     /* frames without the touch screen's (main.c: the log's) */
+static int eyes_by_touch(void) { static int v = -1; if (v < 0) v = getenv("PWR_EYES_BY_TOUCH") != NULL; return v; }
+void pica_top_eye(uint32_t out, uint32_t out_dim) {   /* gsp.c: before each display transfer the game sends */
+    const uint32_t w = out_dim & 0xffff, h = out_dim >> 16;
+    extern int gsp_eye_of(uint32_t addr);
+    g_pica_top_eye = -1;
+    if (w != 240) return;
+    if (h == 320) { if (!top_eye_last) one_eye = 1; top_eye_last = 1; return; }
+    if (h != 400) return;
+    int eye = eyes_by_touch() ? !left_eye_next : gsp_eye_of(out);
+    if (eye < 0) eye = left_eye_next ? 0 : !top_eye_last;
+    if (eye) one_eye = 0; else if (!top_eye_last) one_eye = 1;
+    top_eye_last = g_pica_top_eye = eye;
+}
+static int g_pica_eye_log;      /* PWR_EYE_LOG=1 (a test) */
 static unsigned eye_count[2];   /* this frame's top-screen draws: drawn (the left eye), left out (the right eye's) */
 unsigned long long g_right_eye_draws_skipped;
 static int pica_right_eye_skip(void) {
@@ -61,11 +90,10 @@ void pica_eye_transfer(uint32_t out_dim) {
     extern int video_stereo(void);
     static int both = -1; if (both < 0) both = getenv("PWR_BOTH_EYES") != NULL;
     const uint32_t h = out_dim >> 16;
-    right_eye_skip = h == 400 && eye_after_bottom && !both && !video_stereo();
-    eye_after_bottom = h == 320;
+    right_eye_skip = g_pica_top_eye == 0 && !one_eye && !both && !video_stereo();
     if (h == 320) { extern unsigned g_pica_ui_frame; g_pica_ui_frame++; }   /* a frame's end: its interface's groups (pica_sw.c) */
     if (h == 320) {   /* PWR_EYE_LOG=1 (a test): frames whose eyes' draw counts differ (a left eye's draw left out?) */
-        static int el = -1, told; if (el < 0) el = getenv("PWR_EYE_LOG") != NULL;
+        static int el = -1, told; if (el < 0) g_pica_eye_log = el = getenv("PWR_EYE_LOG") != NULL;
         if (el && eye_count[1] && eye_count[0] != eye_count[1] && told++ < 200)
             fprintf(stderr, "eyes: frame with %u top draws drawn, %u left out as the right eye's\n", eye_count[0], eye_count[1]);
         eye_count[0] = eye_count[1] = 0;
@@ -107,10 +135,12 @@ void pica_seq_transfer(uint32_t in, uint32_t out, uint32_t in_dim, uint32_t out_
     seq_flush(); seq_left--;
     fprintf(stderr, "seq: transfer %08x (%ux%u) -> %08x (%ux%u)\n", in, in_dim & 0xffff, in_dim >> 16, out, out_dim & 0xffff, out_dim >> 16);
 }
+static void top_frame_begins(void);
 static void write_reg(uint32_t id, uint32_t value, uint32_t mask) {
     if (g_fi_replaying) value = fi_remap_reg(id, value);   /* frame interpolation: the shadow VRAM */
     if ((id == 0x11D || id == 0x11C) && seq_on()) { seq_flush(); seq_left--; fprintf(stderr, "seq: %s = %08x (va %08x), 0x11E %08x\n", id == 0x11D ? "color" : "depth", value, pa_to_va((value & 0x0fffffffu) << 3), regs[0x11E]); }
     if ((id == 0x22E || id == 0x22F) && seq_on()) seq_draws++;
+    if (after_right && (id == 0x22E || id == 0x22F) && !overlay_replaying && !g_fi_replaying) top_frame_begins();
     { extern void pica_overlay_rec(uint32_t id, uint32_t value, uint32_t mask); pica_overlay_rec(id, value, mask); }
     if (dump_f) fprintf(dump_f, "%03x %08x %x\n", id, value, mask);
     {   /* PWR_PICA_REGLOG=<hex reg>[,<hex reg>...]: log every write to those registers with the list number */
@@ -300,7 +330,6 @@ static int touch_area; static uint32_t touch_used;   /* the touch screen's buffe
                                                        recorded copies into, bytes taken */
 static uint32_t rec_base_rows, rec_ready_base_rows;   /* the touch screen's first line in the buffer (80) */
 static uint32_t top_fb[5], top_fb_ok;                  /* the top screen's 0x116, 0x117, 0x11C, 0x11D, 0x11E at its last draw */
-static int last_was_bottom = 1;                        /* the last transfer was the touch screen's: the next top one is a left eye */
 /* Stereoscopic 3D (#4; 3DNewLand #8): the right eye's 0x116... as top_fb, from its draws (those between the left eye's
    transfer and its own). What is drawn into the left eye from the touch screen (the menus, the map, the rupees) is drawn
    into the right one too, or it showed in one eye only. */
@@ -1006,7 +1035,7 @@ static void overlay_eye_right(int on) {
 /* the draws now are the right eye's, shown, and the left one had the touch screen's menu or HUD this frame */
 static int right_eye_wants(int shown) {
     extern int video_stereo(void);
-    return !last_was_bottom && right_eye_next && top_fb_r_ok && shown && video_stereo();
+    return !left_eye_next && right_eye_next && top_fb_r_ok && shown && video_stereo();
 }
 static void overlay_under_dim(int indexed) {
     static int off = -1; if (off < 0) off = getenv("PWR_ALBW_NO_UNDER_DIM") != NULL;   /* (=1: the menu after the frame, as before; a test) */
@@ -1014,11 +1043,11 @@ static void overlay_under_dim(int indexed) {
     if (off || !top_fb_ok || !rec_ready_n || !rec_ready_draws) return;
     extern int pica_top_dim_draw(int indexed);
     const int dim = pica_top_dim_draw(indexed);
-    if (lg && dim) { static unsigned n; if (n++ < 5000) fprintf(stderr, "under: dim, fi %d, last_was_bottom %d, menu %d/%d\n", g_fi_replaying, last_was_bottom, fi_frame_menu(), albw_overlay_wanted()); }
+    if (lg && dim) { static unsigned n; if (n++ < 5000) fprintf(stderr, "under: dim, fi %d, left eye's %d, menu %d/%d\n", g_fi_replaying, left_eye_next, fi_frame_menu(), albw_overlay_wanted()); }
     /* (the game's frame: its left eye's, as after it, pica_overlay_transfer; a picture between: as the game's frame had it) */
     extern int albw_touch_dimmed(void);   /* (the game dims its touch screen too: else the menu stays bright, after the frame) */
     const int right = !g_fi_replaying && right_eye_wants(overlay_shown_left);
-    if (!dim || !(g_fi_replaying ? fi_frame_menu() : right || (last_was_bottom && albw_overlay_wanted())) || !albw_touch_dimmed()) return;
+    if (!dim || !(g_fi_replaying ? fi_frame_menu() : right || (left_eye_next && albw_overlay_wanted())) || !albw_touch_dimmed()) return;
     static int told; if (!told) { told = 1; fprintf(stderr, "pica: the touch screen's menu drawn under the top screen's dim\n"); }
     ov_under = 1; ov_under_done[g_fi_replaying ? 1 : 0] = 1;
     if (right) overlay_eye_right(1);
@@ -1049,7 +1078,7 @@ void pica_overlay_transfer(uint32_t in, uint32_t in_dim, uint32_t out_dim) {
     }
     if (h == 400) {   /* a top screen (an eye): the touch screen's last frame drawn into the left eye's, then its next kept */
         const uint32_t cb = pa_to_va((top_fb[3] & 0x0fffffffu) << 3);
-        const int left_eye = last_was_bottom;
+        const int left_eye = g_pica_top_eye == 0;
         int shown = 0;
         int hud = 0;
         if (left_eye && top_fb_ok && cb == in && rec_ready_n && rec_ready_draws && albw_overlay_wanted()) {
@@ -1074,7 +1103,7 @@ void pica_overlay_transfer(uint32_t in, uint32_t in_dim, uint32_t out_dim) {
         right_eye_next = left_eye; if (left_eye) top_fb_r_ok = 0;   /* (the right eye's draws come next, if any) */
         ov_under_done[0] = 0;
         { extern void pica_top_dim_reset(int picture); pica_top_dim_reset(0); }
-        last_was_bottom = 0;
+        left_eye_next = 0; after_right = !left_eye && !eyes_by_touch();
         rec_on = 1; rec_n = 0; rec_draws = 0;   /* the touch screen's writes come next (after the right eye's, if any) */
         touch_used = 0;
         sig_cur_n = 0;
@@ -1109,9 +1138,20 @@ void pica_overlay_transfer(uint32_t in, uint32_t in_dim, uint32_t out_dim) {
         }
         sig_cur_n = 0;
         rec_on = 0; rec_n = 0; rec_draws = 0;
-        last_was_bottom = 1;
+        if (g_pica_eye_log && !after_right && left_eye_next) fprintf(stderr, "eyes: the touch screen's picture after a draw taken for a new frame's\n");
+        left_eye_next = 1; after_right = 0;
     }
     pthread_mutex_unlock(&P);
+}
+int pica_touch_viewport(void) { return f24(regs[0x041]) == 120.f && f24(regs[0x043]) == 160.f; }   /* (frame_interp.c) */
+/* a draw right after the right eye was sent out: one into the whole top screen begins a new frame, without the touch
+   screen's (the game behind). What was kept since is no touch screen's, and the HUD's frame (pica_sw.c) ends here. */
+static void top_frame_begins(void) {
+    if (f24(regs[0x041]) != 120.f || f24(regs[0x043]) != 200.f || (regs[0x11E] & 0x7ff) != 240 || ((regs[0x11E] >> 12) & 0x3ff) + 1 != 400) return;
+    after_right = 0; left_eye_next = 1;
+    rec_on = 0; rec_n = 0; rec_draws = 0; sig_cur_n = 0;
+    { extern unsigned g_pica_ui_frame; g_pica_ui_frame++; }
+    if (!g_frames_no_touch++) fprintf(stderr, "pica: the game leaves its touch screen out of a frame when it falls behind (its menus stay from the frame before)\n");
 }
 
 /* The touch screen's draws replayed a frame later (overlay_replay, hud_replay) read their vertices from copies taken as

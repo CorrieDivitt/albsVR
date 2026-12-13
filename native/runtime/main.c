@@ -1181,6 +1181,11 @@ int main(int argc, char **argv) {
                     frames, lists, draws, g_vid_presented, g_vid_acquire_fail, g_vid_present_fail, g_vid_last_err, (g_gsp_top_swaps - block_swaps) / span,
                     block_max_ms, block_over[0], block_over[1], block_over[2], span, dip ? ", a dip in its last 2 s" : "");
             load_line(span, g_gsp_top_swaps - block_swaps, block_max_ms, fps);
+            {   /* the frames the game, behind, left its touch screen out of (pica.c top_frame_begins) */
+                extern unsigned g_frames_no_touch; static unsigned told;
+                if (g_frames_no_touch != told) fprintf(stderr, "native: behind: the game left its touch screen out of %u of %u frames\n", g_frames_no_touch - told, g_gsp_top_swaps - block_swaps);
+                told = g_frames_no_touch;
+            }
             fi_stats(fi_asked, fi_missed, fi_missed_begun, fi_missed_behind); fi_asked = fi_missed = fi_missed_begun = fi_missed_behind = 0;
             missed_line();
             if (!video_gl()) gx_line(g_gsp_top_swaps - block_swaps);

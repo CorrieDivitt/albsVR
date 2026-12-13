@@ -58,6 +58,8 @@ typedef struct {
 static FiFrame frames[3];
 static int rec_i = 0, cur_i = -1, prev_i = -1;   /* being recorded, the last whole (N), the one before (N-1) */
 static int phase;                                /* 0 waiting for a frame's first command, 1 recording, 2 its right eye and touch screen */
+static int after_right;                          /* recording since the right eye: the next frame, or the touch screen first (fi_note_transfer) */
+static V4 last_rec[96]; static int last_rec_ok;  /* the frame before's last draw's uniforms (fi_draw_pre: the first draw's own) */
 static int on;                                   /* interpolation wanted (fi_set_enabled) */
 int g_fi_replaying;                              /* gsp.c is running frame N again */
 static double fi_t;
@@ -397,15 +399,21 @@ static void match_frames(FiFrame *n, const FiFrame *p) {
     }
 }
 
-/* gsp.c, after a display transfer the game sent ran: out_dim's height 400 a top screen (the first after the touch
-   screen's: the left eye, the end of the frame's recording), 320 the touch screen (the frame's end) */
-void fi_note_transfer(uint32_t out_dim) {
+/* gsp.c, after a display transfer the game sent ran: the top screen's left eye (eye 0: pica.c pica_top_eye), the end of
+   the frame's recording; its right eye (1), or the touch screen (out_dim's height 320): the frame's end. Behind, the game
+   leaves the touch screen out of every other frame, and such a frame was never recorded: its picture was missing from the
+   pictures between, the motion stopped and jumped (#6, 2026-12-12). So the recording begins after the right eye already;
+   the touch screen's first draw, when it comes first, stops it (fi_draw_pre) until its picture is sent out. */
+void fi_note_transfer(uint32_t out_dim, int eye) {
     if (!on || g_fi_replaying) return;
+    static int old = -1; if (old < 0) old = getenv("PWR_EYES_BY_TOUCH") != NULL;   /* (A/B: pica.c) */
     const uint32_t h = out_dim >> 16;
-    if (h == 400 && phase == 1) {
+    if (h == 400 && eye == 0 && phase == 1) {
         pthread_mutex_lock(&L);
         FiFrame *f = &frames[rec_i];
         f->ok = f->ncmd > 0;
+        after_right = 0;
+        if (f->ndraw) { memcpy(last_rec, f->draws[f->ndraw - 1].cf, sizeof last_rec); last_rec_ok = 1; }
         { extern int albw_overlay_menu_shown(void); f->menu = albw_overlay_menu_shown(); }
         { extern int pica_overlay_hud_shown(void); f->hud = pica_overlay_hud_shown(); }
         { extern unsigned g_gsp_top_frames; f->seq = g_gsp_top_frames; }
@@ -431,7 +439,9 @@ void fi_note_transfer(uint32_t out_dim) {
         pthread_mutex_unlock(&L);
         phase = 2;
     } else if (h == 320) {
-        phase = 0;
+        phase = 0; after_right = 0;
+    } else if (h == 400 && eye == 1 && !old) {
+        phase = 0; after_right = 1;
     }
 }
 
@@ -531,6 +541,10 @@ void fi_draw_pre(int indexed) {
     if (pica_overlay_replaying()) return;
     if (!g_fi_replaying) {
         if (phase != 1) return;
+        if (after_right) {   /* the touch screen's first draw (its viewport, 240 x 320): it is not the next frame yet */
+            extern int pica_touch_viewport(void);
+            if (pica_touch_viewport()) { phase = 2; return; }
+        }
         FiFrame *f = &frames[rec_i];
         if (f->ndraw == f->capd) {
             int cap = f->capd ? f->capd * 2 : 512;
@@ -554,10 +568,8 @@ void fi_draw_pre(int indexed) {
         if (vb_lo >= 0 && f->ndraw - 1 >= vb_lo && f->ndraw - 1 <= vb_hi) d->vbh = vb_hash(&d->ibh);
         {   /* (the frame's first draw: against the last one recorded before it, the frame before's; what the effects of
                that frame left in its table counted as the first draw's own, and a mesh was taken for a batch) */
-            static V4 last_rec[96]; static int last_rec_ok;
             const V4 *q = f->ndraw >= 2 ? f->draws[f->ndraw - 2].cf : last_rec_ok ? last_rec : NULL;
             if (q) for (int r = 0; r < 96; r++) if (!memcmp(&q[r], &d->cf[r], sizeof q[r])) d->own[r >> 5] &= ~(1u << (r & 31));
-            memcpy(last_rec, d->cf, sizeof last_rec); last_rec_ok = 1;
         }
         return;
     }
