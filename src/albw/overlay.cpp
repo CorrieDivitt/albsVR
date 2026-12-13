@@ -963,6 +963,11 @@ void Overlay::SetDownload(int state, float progress, const std::string& note, in
     mods.download_installed = installed;
 }
 
+void Overlay::SetRandomizer(const Randomizer::Snapshot& snapshot) {
+    std::scoped_lock lock{mutex};
+    randomizer = snapshot;
+}
+
 void Overlay::SetFps60(int state, const std::string& note, bool installed) {
     std::scoped_lock lock{mutex};
     mods.fps60_state = state;
@@ -1700,8 +1705,116 @@ bool Overlay::DrawTunics(PlayerSettings& p, float label_width, const std::functi
     }
     Note("Shown at once, with a texture pack too: on Link, in his paintings on the walls, on the map and the Gear screen. "
          "Random is another color each time you play.");
-    Section("GAME MODS");
     return changed;
+}
+
+// The randomizer: rickfay's program, downloaded and run by the launcher (launcher.cpp), its options and the seeds made
+void Overlay::DrawRandomizer(float label_width) {
+    Randomizer::Snapshot r;
+    {
+        std::scoped_lock lock{mutex};
+        r = randomizer;
+    }
+    if (!r.option || (r.option == 2 && r.active.empty())) return;
+    Section("RANDOMIZER");
+    const auto title = [&](const std::string& folder) {
+        for (const auto& s : r.seeds) if (s.folder == folder) return s.title;
+        return folder;
+    };
+    if (r.option == 2) {   // in the game: the seed played; another, or none, is the launcher's
+        Label("Seed", label_width);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextWrapped("%s", title(r.active).c_str());
+        Note("This game has its own saves. To play another seed or the normal game, quit to the launcher.");
+        return;
+    }
+    Note("Puts every item somewhere else, for a new game each time. Made by rickfay and the ALBW Randomizer's "
+         "contributors; downloaded from their page the first time (1.3 MB). It needs the USA game.");
+    if (!r.seeds.empty()) {
+        Label("Game to play", label_width);
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::BeginCombo("##randomizer_play", r.active.empty() ? "The normal game" : title(r.active).c_str())) {
+            if (ImGui::Selectable("The normal game", r.active.empty()) && !r.active.empty()) Act(OverlayAction::Kind::RandomizerUse, 0, "");
+            for (const auto& s : r.seeds) {
+                ImGui::PushID(s.folder.c_str());
+                if (ImGui::Selectable(s.title.c_str(), s.folder == r.active) && s.folder != r.active) Act(OverlayAction::Kind::RandomizerUse, 0, s.folder);
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+        Note("Each seed has its own saves and its own quick save: begin a new file in it. Your normal saves stay as they are.");
+    }
+    ImGui::BeginDisabled(r.state == 1);
+    Label("New seed", label_width);
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    ImGui::InputTextWithHint("##randomizer_seed", "Any (or type a number to share one)", randomizer_seed.data(), randomizer_seed.size(),
+                             ImGuiInputTextFlags_CharsDecimal);
+    Label("Options", label_width);
+    OnOff("##randomizer_options", &randomizer_options);
+    if (randomizer_options) {
+        bool changed = false;
+        for (int i = 0; i < Randomizer::OptionCount; ++i) {
+            const Randomizer::Option& o = Randomizer::Options[i];
+            int& v = r.values[static_cast<std::size_t>(i)];
+            if (o.group) {
+                ImGui::Spacing();
+                ImGui::TextDisabled("%s", o.group);
+            }
+            ImGui::PushID(i);
+            Label(o.label, label_width);
+            bool now = false;
+            if (o.kind == Randomizer::Kind::Toggle) {
+                bool on = v != 0;
+                now = OnOff("##value", &on);
+                v = on ? 1 : 0;
+            } else if (o.kind == Randomizer::Kind::Number) {
+                ImGui::SetNextItemWidth(-FLT_MIN);
+                now = ImGui::SliderInt("##value", &v, o.low, o.high);
+            } else {
+                ImGui::SetNextItemWidth(-FLT_MIN);
+                if (ImGui::BeginCombo("##value", Randomizer::Nth(o.names, v).c_str())) {
+                    for (int n = 0; n < Randomizer::CountOf(o.names); ++n) {
+                        if (ImGui::Selectable(Randomizer::Nth(o.names, n).c_str(), n == v)) {
+                            v = n;
+                            now = true;
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+            if (now) {
+                Randomizer::Agree(r.values, i);
+                changed = true;
+            }
+            if (o.note) Note(o.note);
+            ImGui::PopID();
+        }
+        if (ImGui::Button("Usual options", {-FLT_MIN, 0.f})) {
+            r.values = Randomizer::Standard();
+            changed = true;
+        }
+        if (changed) {
+            std::string text;
+            for (const int v : r.values) text += (text.empty() ? "" : ",") + std::to_string(v);
+            {
+                std::scoped_lock lock{mutex};
+                randomizer.values = r.values;
+            }
+            Act(OverlayAction::Kind::RandomizerOptions, 0, text);
+        }
+    }
+    ImGui::EndDisabled();
+    if (r.state == 1) {
+        const auto& style = ImGui::GetStyle();
+        const float cancel = ImGui::CalcTextSize("Cancel").x + style.FramePadding.x * 2.f;
+        ImGui::ProgressBar(std::max(0.f, r.progress), {ImGui::GetContentRegionAvail().x - cancel - style.ItemSpacing.x, 0.f}, r.note.c_str());
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel##randomizer", {cancel, 0.f})) Act(OverlayAction::Kind::RandomizerCancel);
+    } else {
+        if (ImGui::Button("Make a seed", {-FLT_MIN, 0.f})) Act(OverlayAction::Kind::RandomizerMake, 0, randomizer_seed.data());
+        if (!r.note.empty()) Note(r.note.c_str());
+        if (ImGui::Button("Its page: github.com/rickfay/z17-randomizer", {-FLT_MIN, 0.f})) Act(OverlayAction::Kind::RandomizerPage);
+    }
 }
 
 void Overlay::DrawGameMods(const std::function<void()>& default_focus) {
@@ -2608,6 +2721,8 @@ void Overlay::DrawMenu(float scale, bool appearing) {
         }
         if (tab_item("Mods", 4)) {
             player_changed |= DrawTunics(p, label_width, default_focus);
+            DrawRandomizer(label_width);
+            Section("GAME MODS");
             DrawGameMods([] {});
             end_tab_item();
         }

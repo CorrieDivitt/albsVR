@@ -17,6 +17,7 @@
 #include <thread>
 #include "ini.h"
 #include "mods.h"
+#include "randomizer_host.h"
 #include "albw.h"
 #include "albw/frame_rate.h"
 #include "albw/overlay.h"
@@ -241,6 +242,18 @@ void PollPackDownload() {
     note = now_note;
     if (installed) RefreshMods();   // the new pack in the list (and the restart line, in a game)
     else O().SetDownload(state, progress, note, albw_pack_download_installed());
+}
+
+/// Each frame: the randomizer's part of the MODS tab where it changed (launcher.cpp), and the mod list with it
+void PollRandomizer() {
+    static unsigned seen = 0;
+    const unsigned now = albw_randomizer_changes();
+    if (now == seen) return;
+    const bool list = seen != 0;
+    seen = now;
+    ALBW::Randomizer::Snapshot s;
+    if (albw_randomizer_snapshot(s) && list) RefreshMods();   // (a seed more, or another one played)
+    O().SetRandomizer(s);
 }
 
 /// Each frame: the 60 FPS patch's install as it goes, and the mod list again once it is there
@@ -1041,9 +1054,25 @@ extern "C" void albw_overlay_frame(void) {
         case Kind::Fps60Install:
             albw_fps60_install();
             break;
+        case Kind::RandomizerOptions:
+            albw_randomizer_options(action.text);
+            break;
+        case Kind::RandomizerMake:
+            albw_randomizer_make(action.text);
+            break;
+        case Kind::RandomizerCancel:
+            albw_randomizer_cancel();
+            break;
+        case Kind::RandomizerUse:
+            albw_randomizer_use(action.text);
+            break;
+        case Kind::RandomizerPage:
+            albw_randomizer_page();
+            break;
         }
     }
     PollPackDownload();
     PollFps60();
+    PollRandomizer();
     PollModsScan();
 }

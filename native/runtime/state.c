@@ -167,6 +167,8 @@ static void quick_path(char *out, size_t n) {   /* <user>/states/native-quick.st
     const char *slash = strrchr(s, '/'), *bslash = strrchr(s, '\\');
     if (bslash && (!slash || bslash > slash)) slash = bslash;
     char dir[1024]; snprintf(dir, sizeof dir, "%.*s../states", slash ? (int)(slash - s + 1) : 0, s);
+    const char *own = getenv("ALBW_STATE_DIR");   /* a randomizer seed's own, beside its saves (launcher.cpp) */
+    if (own && *own) snprintf(dir, sizeof dir, "%s", own);
 #ifdef _WIN32
     _mkdir(dir);
 #else

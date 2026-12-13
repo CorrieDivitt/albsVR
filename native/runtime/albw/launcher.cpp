@@ -78,6 +78,7 @@
 #include "dump.h"
 #include "ini.h"
 #include "mods.h"
+#include "randomizer_host.h"
 #include "albw.h"
 #include "albw/overlay.h"
 #include "recomp_saves/recomp_saves_c.h"
@@ -2535,8 +2536,10 @@ bool PackTool(const std::vector<std::string>& argv, const fs::path& file, std::u
 }
 
 #ifdef ALBW_HAVE_ZLIB
-// The zip's files under PackTitle, into `to`: "" when all are there and whole, else what went wrong
-std::string UnpackPack(const fs::path& zip, const fs::path& to) {
+// A zip's files under a folder of it (`under`, empty: all of them), into `to`: "" when all are there and whole, else what
+// went wrong. step: the files done, how many there are, and the part of their bytes (0 to 1)
+std::string Unzip(const fs::path& zip, const fs::path& to, const std::string& under, const std::function<bool()>& canceled,
+                  const std::function<void(std::size_t, std::size_t, float)>& step) {
     const std::string damaged = "The download is damaged. Try again.";
     std::ifstream f(zip, std::ios::binary);
     if (!f) return "The download could not be opened.";
@@ -2577,9 +2580,9 @@ std::string UnpackPack(const fs::path& zip, const fs::path& to) {
         if (p + 46 + name_size > dir.size()) return damaged;
         const std::string name(reinterpret_cast<const char*>(&dir[p + 46]), name_size);
         p += 46 + name_size + u16(&dir[p + 30]) + u16(&dir[p + 32]);
-        const std::size_t title = name.find(PackTitle);
-        if (title == std::string::npos || name.back() == '/') continue;
-        const std::string rel = name.substr(title + std::strlen(PackTitle));
+        const std::size_t title = name.find(under);
+        if (title == std::string::npos || name.empty() || name.back() == '/') continue;
+        const std::string rel = name.substr(title + under.size());
         bool safe = !rel.empty() && rel.find_first_of("\\:") == std::string::npos;   // never out of the pack's folder
         for (std::size_t s = 0; safe && s <= rel.size();) {
             std::size_t e = rel.find('/', s);
@@ -2589,19 +2592,19 @@ std::string UnpackPack(const fs::path& zip, const fs::path& to) {
             s = e + 1;
         }
         if (!safe) {
-            Say("[textures] %s: left out of the pack: %s\n", Pack().name, name.c_str());
+            Say("launcher: left out of a download: %s\n", name.c_str());
             continue;
         }
         if (method != 0 && method != 8) return "The download's zip uses a compression this can't unpack.";
         files.push_back({rel, method, crc, packed, unpacked, at});
         total += unpacked;
     }
-    if (files.empty()) return "The download holds no textures for this game.";
+    if (files.empty()) return "The download holds nothing for this game.";
     std::uint64_t done = 0;
     std::vector<unsigned char> in(1 << 18), out(1 << 18);
     for (std::size_t n = 0; n < files.size(); ++n) {
         const Entry& entry = files[n];
-        if (PackCanceled()) return "Canceled.";
+        if (canceled()) return "Canceled.";
         unsigned char local[30];
         f.seekg(entry.at);
         f.read(reinterpret_cast<char*>(local), sizeof local);
@@ -2613,7 +2616,7 @@ std::string UnpackPack(const fs::path& zip, const fs::path& to) {
         std::error_code e;
         fs::create_directories(path.parent_path(), e);
         std::ofstream o(path, std::ios::binary | std::ios::trunc);
-        if (!o) return "A file of the pack could not be written: " + entry.rel;
+        if (!o) return "A file could not be written: " + entry.rel;
         z_stream z{};
         if (entry.method == 8 && inflateInit2(&z, -MAX_WBITS) != Z_OK) return "The download could not be unpacked.";
         uLong crc = crc32(0L, Z_NULL, 0);
@@ -2650,13 +2653,18 @@ std::string UnpackPack(const fs::path& zip, const fs::path& to) {
         if (entry.method == 8) inflateEnd(&z);
         o.close();
         if (bad || written != entry.size || crc != entry.crc) return damaged;
-        if (!o) return "A file of the pack could not be written: " + entry.rel;
+        if (!o) return "A file could not be written: " + entry.rel;
         done += entry.size;
-        PackStatus(1, "Unpacking: " + std::to_string(n + 1) + " of " + std::to_string(files.size()) + " files",
-                   total ? static_cast<float>(static_cast<double>(done) / static_cast<double>(total)) : 0.f);
+        step(n + 1, files.size(), total ? static_cast<float>(static_cast<double>(done) / static_cast<double>(total)) : 0.f);
     }
-    std::ofstream(to / PackMarker, std::ios::binary) << Pack().url << "\n";
     return {};
+}
+std::string UnpackPack(const fs::path& zip, const fs::path& to) {
+    const std::string why = Unzip(zip, to, PackTitle, PackCanceled, [](std::size_t done, std::size_t all, float part) {
+        PackStatus(1, "Unpacking: " + std::to_string(done) + " of " + std::to_string(all) + " files", part);
+    });
+    if (why.empty()) std::ofstream(to / PackMarker, std::ios::binary) << Pack().url << "\n";
+    return why;
 }
 #endif
 
@@ -2765,6 +2773,246 @@ void CancelPackDownload() {
 void StopPackDownload() {
     CancelPackDownload();
     if (PJ().worker.joinable()) PJ().worker.join();
+}
+
+// ---- the randomizer (the MODS tab; discussion #14): rickfay's A Link Between Worlds Randomizer ----
+// github.com/rickfay/z17-randomizer, GPL-2.0, its v0.4.0: a program of its own, not part of this one. The launcher
+// downloads its release the first time (pinned by SHA-256), writes the player's options as one of its presets, and runs it
+// on the player's dump (the USA release: the only one it takes). What it makes is a game mod (a code patch, an exheader
+// and changed files): it goes to mods/game/Randomizer <seed>/ with a marker (NativeMods::SeedMarker) that names the seed,
+// and the spoiler log it wrote beside it. Only one seed is on at a time; on, the game is started with that seed's own
+// saves and quick save (user/albw/randomizer/saves/<its folder>/) and without save sync, so the normal game's are never
+// touched (StartGame). Its program waits for Enter at the end: it is ended once it has said it is done.
+constexpr const char* RandomizerVersion = "v0.4.0";
+constexpr const char* RandomizerPageUrl = "https://github.com/rickfay/z17-randomizer";
+#if defined(_WIN32) && defined(_M_X64) || defined(_WIN32) && defined(__x86_64__)
+constexpr const char* RandomizerZip = "albwr-x86_64-pc-windows-gnu.zip";
+constexpr const char* RandomizerSha = "3542a65e145cdaddf863b4a18799e9181691c320aaf4cf0c4bf2cedfdc1c3b6b";
+#elif defined(__APPLE__) && defined(__aarch64__)
+constexpr const char* RandomizerZip = "albwr-aarch64-apple-darwin.zip";
+constexpr const char* RandomizerSha = "2f2b6514994e052f2ae2396c69ae0ff4cc32234415b81db75e11be590697a462";
+#elif defined(__linux__) && !defined(__ANDROID__) && defined(__x86_64__)
+constexpr const char* RandomizerZip = "albwr-x86_64-unknown-linux-musl.zip";
+constexpr const char* RandomizerSha = "30b38d5ebedfde5f808933df3c6e4d270a9adb2df7b22f5a51fd9be306997f99";
+#elif defined(__linux__) && !defined(__ANDROID__) && defined(__aarch64__)
+constexpr const char* RandomizerZip = "albwr-aarch64-unknown-linux-musl.zip";
+constexpr const char* RandomizerSha = "8f63821d9ae72d684f2bf218f7e89e5f1d8e0fdc439ec9dec4ca58a863e50356";
+#else
+constexpr const char* RandomizerZip = "";   // (Android: no program can be run from a download there)
+constexpr const char* RandomizerSha = "";
+#endif
+#ifdef _WIN32
+constexpr const char* RandomizerExe = "albw-randomizer.exe";
+#else
+constexpr const char* RandomizerExe = "albw-randomizer";
+#endif
+
+struct RandomizerJob {
+    std::mutex lock;
+    std::thread worker;
+    Child tool;          // curl or the randomizer, while it runs
+    bool cancel = false;
+    int state = 0;       // Randomizer::Snapshot::state
+    std::string note;
+    float progress = -1.f;
+    std::atomic<unsigned> changes{1};
+};
+RandomizerJob& RJ() {
+    static RandomizerJob* job = new RandomizerJob;   // (never freed, as PJ)
+    return *job;
+}
+fs::path RandomizerFolder() { return FromUtf8(NativeMods::UserFolder()) / "albw" / "randomizer"; }
+void RandomizerStatus(int state, const std::string& note, float progress = -1.f) {
+    {
+        std::scoped_lock lock{RJ().lock};
+        RJ().state = state;
+        RJ().note = note;
+        RJ().progress = progress;
+    }
+    RJ().changes++;
+}
+bool RandomizerCanceled() {
+    std::scoped_lock lock{RJ().lock};
+    return RJ().cancel;
+}
+// a seed is one of the game mods: the folder of the one that is on, or empty
+std::string ActiveSeed() {
+    for (const auto& mod : NativeMods::GameMods())
+        if (mod.enabled && !NativeMods::SeedTitle(mod).empty()) return mod.name;
+    return {};
+}
+void UseSeed(const std::string& folder) {
+    for (const auto& mod : NativeMods::GameMods())
+        if (!NativeMods::SeedTitle(mod).empty() && mod.enabled != (mod.name == folder)) NativeMods::SetModEnabled(mod.name, mod.name == folder);
+    Say("launcher: randomizer: %s\n", folder.empty() ? "the normal game" : folder.c_str());
+    RJ().changes++;
+}
+std::vector<int> RandomizerValues() {
+    namespace Rz = ALBW::Randomizer;
+    const AlbwIni::File file(Utf8(S.settings));
+    std::vector<int> v;
+    for (const Rz::Option& o : Rz::Options) {
+        const int n = static_cast<int>(file.Number("randomizer", o.key, o.standard));
+        v.push_back(o.kind == Rz::Kind::Number ? std::clamp(n, o.low, o.high) : o.kind == Rz::Kind::Toggle ? (n != 0) : std::clamp(n, 0, Rz::CountOf(o.names) - 1));
+    }
+    return v;
+}
+// a child's output a line at a time, the child known to a cancel; its exit code
+int RandomizerTool(const std::vector<std::string>& argv, const fs::path& cwd, const std::function<bool(const std::string&)>& line) {
+    Child c;
+    if (!Spawn(argv, cwd, true, {}, true, c)) return -1;
+    {
+        std::scoped_lock lock{RJ().lock};
+        if (RJ().cancel) Kill(c);
+        RJ().tool = c;
+    }
+    ReadLines(c, [&](const std::string& text) { if (line && line(text)) Kill(c); });
+    const int code = Poll(c, true);
+    {
+        std::scoped_lock lock{RJ().lock};
+        RJ().tool = Child{};
+    }
+    Close(c);
+    return code;
+}
+
+// The seed made and put in the mods folder: "" and its folder in `made`, else what went wrong
+std::string MakeSeed(const std::string& game, const std::string& number, const std::vector<int>& values, std::string& made) {
+#ifndef ALBW_HAVE_ZLIB
+    return "This build can't unpack zip files.";
+#else
+    namespace Rz = ALBW::Randomizer;
+    std::error_code e;
+    if (game.empty()) return "Choose your game file first (the GAME tab).";
+    if (const std::string why = CheckGame(game); !why.empty()) return why;
+    if (g_release != ALBW_USA) return "The randomizer takes only the USA game.";
+    const std::string ext = Lower(Utf8(FromUtf8(game).extension()));
+    if (ext == ".zcci" || ext == ".zcxi") return "The randomizer can't read a compressed game file: it needs the .3ds, .cci or .cxi.";
+    const fs::path dir = RandomizerFolder(), tool = dir / RandomizerVersion, exe = tool / RandomizerExe;
+    if (!fs::exists(exe, e)) {
+        const std::string curl = SystemTool("curl");
+        if (curl.empty()) return "Downloading the randomizer needs curl, which this system does not have.";
+        const std::string url = std::string(RandomizerPageUrl) + "/releases/download/" + RandomizerVersion + "-release/" + RandomizerZip;
+        const fs::path zip = dir / "download.zip", unpacked = dir / "unpacked";
+        fs::create_directories(dir, e);
+        fs::remove(zip, e);
+        fs::remove_all(unpacked, e);
+        RandomizerStatus(1, "Downloading the randomizer", .02f);
+        Say("launcher: randomizer: downloading %s\n", url.c_str());
+        const int code = RandomizerTool({curl, "-sSfL", "--retry", "2", "--connect-timeout", "30", "-o", Utf8(zip), url}, {}, {});
+        if (RandomizerCanceled()) return "Canceled.";
+        if (code != 0) return "The randomizer could not be downloaded. Check the internet connection.";
+        if (Lower(Sha256(zip)) != RandomizerSha) { fs::remove(zip, e); return "The randomizer's download is damaged. Try again."; }
+        const std::string why = Unzip(zip, unpacked, "", RandomizerCanceled, [](std::size_t, std::size_t, float) {});
+        fs::remove(zip, e);
+        if (!why.empty()) { fs::remove_all(unpacked, e); return why; }
+#ifndef _WIN32
+        fs::permissions(unpacked / RandomizerExe, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec, fs::perm_options::add, e);
+#endif
+        fs::remove_all(tool, e);
+        fs::rename(unpacked, tool, e);
+        if (e || !fs::exists(exe, e)) return "The randomizer could not be unpacked.";
+    }
+    // the preset: the player's options by the randomizer's names
+    std::string preset = std::string("{\n  \"seed\": ") + (number.empty() ? "0" : number) + ",\n  \"version\": \"" + RandomizerVersion + "\",\n  \"settings\": {\n";
+    for (int i = 0; i < Rz::OptionCount; ++i) {
+        const Rz::Option& o = Rz::Options[i];
+        const int v = values[static_cast<std::size_t>(i)];
+        preset += std::string("    \"") + o.key + "\": " +
+                  (o.kind == Rz::Kind::Toggle ? (v ? "true" : "false") : o.kind == Rz::Kind::Number ? std::to_string(v) : "\"" + Rz::Nth(o.values, v) + "\"") + ",\n";
+    }
+    preset += "    \"user_exclusions\": []\n  }\n}\n";
+    const fs::path out = dir / "out";
+    fs::remove_all(out, e);
+    fs::create_directories(out, e);
+    fs::create_directories(tool / "presets", e);
+    const std::string rom = Utf8(fs::absolute(FromUtf8(game), e).lexically_normal());
+    if (!WriteText(tool / "presets" / "ALinkBetweenScreens.json", preset) ||
+        !WriteText(tool / "config.json", "{\n  \"rom\": \"" + JsonEscape(rom) + "\",\n  \"output\": \"" + JsonEscape(Utf8(fs::absolute(out, e))) + "\"\n}\n"))
+        return "The randomizer's options could not be written.";
+    struct Step { const char* says; const char* note; float at; };
+    static constexpr Step steps[] = {
+        {"Calculating Seed Info", "Shuffling the items", .05f}, {"Generating Playthrough", "Checking that it can be finished", .12f},
+        {"Generating Hints", "Writing the hints", .16f}, {"Loading ROM", "Reading your game", .2f}, {"Patching Randomized", "Placing the items", .25f},
+        {"Patching Course", "Placing the items", .35f}, {"Building Replacement", "Making its files (about 20 seconds)", .45f}, {"Writing Patch", "Writing its files", .95f}};
+    bool done = false;
+    std::string trouble;
+    RandomizerStatus(1, "Starting the randomizer", .03f);
+    RandomizerTool({Utf8(exe), "--preset", "ALinkBetweenScreens"}, tool, [&](const std::string& text) {
+        for (const Step& s : steps) if (text.find(s.says) != std::string::npos) RandomizerStatus(1, s.note, s.at);
+        if (text.find("[ERROR]") != std::string::npos && trouble.empty()) trouble = Trim(text.substr(text.find("[ERROR]") + 7));
+        done |= text.find("Successfully Generated") != std::string::npos;
+        return done;   // (it waits for Enter now: ended)
+    });
+    if (RandomizerCanceled()) return "Canceled.";
+    const fs::path mod = out / "00040000000EC300";
+    if (!done || !fs::exists(mod / "code.ips", e)) {
+        Say("launcher: randomizer: it failed: %s\n", trouble.empty() ? "no word why" : trouble.c_str());
+        if (!number.empty() && !trouble.empty()) return "Seed " + number + " can't be made with these options. Try another number, or leave it empty for any.";
+        return trouble.empty() ? "The randomizer stopped without making a seed." : "The randomizer could not make the seed: " + trouble;
+    }
+    std::string spoiler;
+    for (const auto& f : fs::directory_iterator(out, e)) if (f.path().extension() == ".json") spoiler = ReadText(f.path());
+    const std::string seed = JsonValue(spoiler, "seed"), hash = JsonValue(spoiler, "hash");
+    const fs::path mods = FromUtf8(NativeMods::GameModFolder());
+    fs::create_directories(mods, e);
+    made = "Randomizer " + (seed.empty() ? std::string("seed") : seed);
+    for (int n = 2; fs::exists(mods / FromUtf8(made), e); ++n) made = "Randomizer " + seed + " (" + std::to_string(n) + ")";
+    WriteText(mod / "spoiler.json", spoiler);
+    if (!WriteText(mod / NativeMods::SeedMarker, "{\n \"seed\": \"" + JsonEscape(seed) + "\",\n \"hash\": \"" + JsonEscape(hash) + "\",\n \"randomizer\": \"" +
+                                                    RandomizerPageUrl + " " + RandomizerVersion + "\"\n}\n"))
+        return "The seed could not be written.";
+    fs::rename(mod, mods / FromUtf8(made), e);
+    if (e) return "The seed could not be put in the game mods folder: " + e.message();
+    fs::remove_all(out, e);
+    return {};
+#endif
+}
+
+void StartRandomizer(const std::string& typed) {
+    RandomizerJob& job = RJ();
+    std::string game;
+    { std::scoped_lock lock{S.lock}; game = S.game; }
+    {
+        std::scoped_lock lock{job.lock};
+        if (job.state == 1) return;
+        job.state = 1;
+        job.note = "Starting";
+        job.progress = 0.f;
+        job.cancel = false;
+    }
+    job.changes++;
+    std::string number;
+    for (const char c : typed) if (c >= '0' && c <= '9') number += c;
+    number.erase(0, std::min(number.find_first_not_of('0'), number.size()));
+    if (number.size() > 10 || std::strtoull(number.c_str(), nullptr, 10) > 0xFFFFFFFFull) number = "4294967295";
+    if (job.worker.joinable()) job.worker.join();
+    job.worker = std::thread([game, number, values = RandomizerValues()] {
+        const auto started = std::chrono::steady_clock::now();
+        std::string made;
+        const std::string error = MakeSeed(game, number, values, made);
+        const long seconds = static_cast<long>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count());
+        if (error == "Canceled.") {
+            RandomizerStatus(0, "");
+        } else if (!error.empty()) {
+            Say("launcher: randomizer: no seed (%ld s): %s\n", seconds, error.c_str());
+            RandomizerStatus(3, error);
+        } else {
+            UseSeed(made);
+            Say("launcher: randomizer: %s made in %ld s\n", made.c_str(), seconds);
+            RandomizerStatus(2, "Ready: press Play on the GAME tab and begin a new file. Where everything is: spoiler.json in its folder (Open the mods folder, below).");
+        }
+    });
+}
+void CancelRandomizer() {
+    std::scoped_lock lock{RJ().lock};
+    if (RJ().state != 1) return;
+    RJ().cancel = true;
+    Kill(RJ().tool);
+}
+void StopRandomizer() {
+    CancelRandomizer();
+    if (RJ().worker.joinable()) RJ().worker.join();
 }
 
 // ---- (3DNewLand's 60 FPS patch installer is not here: A Link Between Worlds runs at 60 itself) ----
@@ -3497,8 +3745,34 @@ bool StartGame() {
 #else
     setenv("ALBW_STARTED_BY", started_by, 1);
 #endif
+    // a randomizer seed on: the game with that seed's own saves and quick save, and no save sync (the server has the normal
+    // game's). Set for the game's process only: the launcher's own saves (the import, the sync) stay the normal game's
+    const std::string seed = std::getenv("PWR_SAVE_DIR") ? std::string() : ActiveSeed();
+    const auto set = [](const char* name, const std::string& value) {
+#ifdef _WIN32
+        _putenv_s(name, value.c_str());
+#else
+        if (value.empty()) unsetenv(name); else setenv(name, value.c_str(), 1);
+#endif
+    };
+    const bool sync_was_off = std::getenv("RECOMP_SAVES_OFF") != nullptr;
+    if (!seed.empty()) {
+        const std::string own = "user/albw/randomizer/saves/" + seed;   // (as the normal game's user/native-save: from S.root)
+        std::error_code e;
+        fs::create_directories(S.root / FromUtf8(own + "/states"), e);
+        set("PWR_SAVE_DIR", own);
+        set("ALBW_STATE_DIR", own + "/states");
+        if (!sync_was_off) set("RECOMP_SAVES_OFF", "1");
+        Say("launcher: randomizer: %s, with its own saves\n", seed.c_str());
+    }
     Child c;
-    if (!Spawn(args, S.root, false, {}, false, c)) {
+    const bool started = Spawn(args, S.root, false, {}, false, c);
+    if (!seed.empty()) {
+        set("PWR_SAVE_DIR", "");
+        set("ALBW_STATE_DIR", "");
+        if (!sync_was_off) set("RECOMP_SAVES_OFF", "");
+    }
+    if (!started) {
         Say("launcher: the game could not start (%s)\n", Utf8(ExePath()).c_str());
         return false;
     }
@@ -3633,6 +3907,7 @@ extern "C" void albw_report_tick(void) {
 // worker left running would end the program there (a joinable std::thread); the others leave with _exit.
 extern "C" void albw_report_stop(void) {
     StopPackDownload();   // (the 4K texture pack's download, if the game's menu started one)
+    StopRandomizer();
     {
         std::scoped_lock lock{S.lock};
         if (!S.in_game) return;
@@ -3680,6 +3955,49 @@ extern "C" void albw_pack_download(int start) {
     }
     StartPackDownload(variant);
 }
+// ---- the randomizer, for the menu (randomizer_host.h) ----
+unsigned albw_randomizer_changes(void) { return RJ().changes.load(); }
+bool albw_randomizer_snapshot(ALBW::Randomizer::Snapshot& out) {
+    static std::string last;
+    bool in_game;
+    { std::scoped_lock lock{S.lock}; in_game = S.in_game; }
+    out.option = !*RandomizerZip ? 0 : in_game ? 2 : 1;
+    if (!in_game) out.values = RandomizerValues();
+    for (const auto& mod : NativeMods::GameMods()) {
+        const std::string title = NativeMods::SeedTitle(mod);
+        if (title.empty()) continue;
+        out.seeds.push_back({mod.name, title});
+        if (mod.enabled && out.active.empty()) out.active = mod.name;
+    }
+    {
+        std::scoped_lock lock{RJ().lock};
+        out.state = RJ().state;
+        out.note = RJ().note;
+        out.progress = RJ().progress;
+    }
+    std::string now = out.active;
+    for (const auto& s : out.seeds) now += "|" + s.folder;
+    const bool changed = now != last;
+    last = now;
+    return changed;
+}
+void albw_randomizer_options(const std::string& values) {
+    namespace Rz = ALBW::Randomizer;
+    AlbwIni::File file(Utf8(S.settings));
+    std::size_t at = 0;
+    for (const Rz::Option& o : Rz::Options) {
+        if (at == std::string::npos || at >= values.size()) break;
+        file.SetNumber("randomizer", o.key, std::atoi(values.c_str() + at));
+        at = values.find(',', at);
+        if (at != std::string::npos) at++;
+    }
+    if (!file.Save()) Say("launcher: randomizer: its options could not be saved\n");
+}
+void albw_randomizer_make(const std::string& seed) { StartRandomizer(seed); }
+void albw_randomizer_cancel(void) { CancelRandomizer(); }
+void albw_randomizer_use(const std::string& folder) { UseSeed(folder); }
+void albw_randomizer_page(void) { OpenPage(RandomizerPageUrl); }
+
 /// 3DNewLand's 60 FPS patch as a game mod: never offered here (the menu's row stays hidden)
 extern "C" int albw_fps60_option(void) { return 0; }
 extern "C" int albw_fps60_installed(void) { return 0; }
@@ -4032,6 +4350,7 @@ int Launcher() {
 #endif
     if (S.update_worker.joinable()) S.update_worker.join();
     StopPackDownload();   // the 4K texture pack's download, if one is under way
+    StopRandomizer();     // a seed being made
     {   // a report under way: stopped (its sign-in waits for the player; an upload ends with its request)
         std::scoped_lock lock{S.lock};
         S.report_cancel = true;
