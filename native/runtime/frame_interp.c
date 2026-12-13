@@ -530,6 +530,7 @@ static int vtx_copy(FiFrame *f, int slot, FiDraw *d, int indexed) {
     return 1;
 }
 static uint32_t vsaved[14]; static int vredirected;   /* a run again's draw: its buffer registers as the list set them */
+const uint32_t *fi_draw_buffers(void) { return vredirected ? vsaved : NULL; }   /* (0x200, 0x227, 0x203 + 3 l; NULL: the draw's own registers hold them) */
 void fi_draw_pre(int indexed) {
     overridden = 0;
     if (vb_lo == -2) { const char *e = getenv("PWR_FI_VBCHECK"); vb_lo = -1; if (e) { vb_lo = atoi(e); const char *d = strchr(e, '-'); vb_hi = d ? atoi(d + 1) : vb_lo; } }
