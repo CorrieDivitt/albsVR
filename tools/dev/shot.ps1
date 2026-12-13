@@ -6,6 +6,7 @@
 #   46:200            key (VK code in hex) held 200 ms   (defaults: F=46 is A, 20 Space = B, 09 Tab = Start,
 #                     57/41/53/44 WASD, 51 Q = L, 45 E = R, 10 Shift = Morph Ball, 43 C = next beam, 0D Enter = A, 70 F1)
 #   down:VK / up:VK   press or release a key (hold several)
+#   size:w:h          the window's size (its frame's: e.g. 1720:760 for a 21:9 view), still behind every other
 #   waitN             sleep N ms
 #   loaded            wait (up to 60 s) for the quick load (PWR_QUICK_LOAD_AT; with PWR_TEST_FROM_LOAD=1 the test pad's and
 #                     touches' times count from it)
@@ -107,6 +108,7 @@ if ($Keys -ne '' -and -not $p.HasExited) {
   $i = 1
   foreach ($k in $Keys.Split(',')) {
     $h = Target
+    if ($k -like 'size:*') { $c = $k.Split(':'); [ShotWin]::SetWindowPos($h, [IntPtr]1, 0, 0, [int]$c[1], [int]$c[2], 0x12) | Out-Null; continue }
     if ($k -like 'wait*') { Start-Sleep -Milliseconds ([int]$k.Substring(4)); continue }
     if ($k -eq 'loaded') { $log = Join-Path $run 'shot.log'; for ($n = 0; $n -lt 600; $n++) { if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'state: Loaded' -SimpleMatch -Quiet)) { break }; Start-Sleep -Milliseconds 100 }; continue }
     if ($k -eq 'shot') { Grab "${Shot}_$i"; $i++; continue }
