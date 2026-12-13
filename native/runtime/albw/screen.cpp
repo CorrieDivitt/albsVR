@@ -70,6 +70,8 @@ double last_now = 0.0;
 // and in a view wider than 16:9 it ended in a straight edge at the right (2026-12-09, the user's clip at 42 s). There the
 // view is at most 16:9 (albw_scene_note).
 std::atomic<bool> scene_narrow{false};
+// Octoball Derby's batting (BattingNow below, each presented frame): the game's own framing and its own places for the HUD
+std::atomic<bool> batting{false};
 
 float ViewAspectWanted(float ww, float wh) {
     if (P::aspect_4_3.load(std::memory_order_relaxed)) return P::FourThreeAspect;
@@ -378,6 +380,7 @@ extern "C" void albw_compose(const uint8_t* bottom, double now_s, unsigned butto
         }
     }
     ApplyCheats();
+    batting = BattingNow();
     const float want = ViewAspectWanted(ww, wh);
     const double dt = last_now > 0.0 ? std::clamp(now_s - last_now, 0.0, 0.1) : 0.0;
     last_now = now_s;
@@ -391,7 +394,7 @@ extern "C" void albw_compose(const uint8_t* bottom, double now_s, unsigned butto
         // map's), eased (~0.3 s); the game's own framing in cutscenes, the title and the file select. (Back to the
         // game's framing as a menu opened and out again as it closed, the game behind them zoomed in and out: a
         // "heartbeat", 2026-12-10, the user.)
-        const bool zoomed = (kind == FramePlay || HudLayoutNow()) && !SkipShown() && !BattingNow() && !P::original.load(std::memory_order_relaxed);
+        const bool zoomed = (kind == FramePlay || HudLayoutNow()) && !SkipShown() && !batting.load(std::memory_order_relaxed) && !P::original.load(std::memory_order_relaxed);
         const float want_zoom = zoomed ? std::clamp(P::zoom.load(std::memory_order_relaxed), .5f, 2.f) : 1.f;
         static float zoom = 1.f;
         zoom = dt > 0.0 ? zoom + (want_zoom - zoom) * (1.f - std::exp(-8.f * static_cast<float>(dt))) : want_zoom;
@@ -625,6 +628,7 @@ bool ItemGoingIn() {
 // on the title or the file select, whose top screen is not the HUD
 bool HudLayoutNow() {
     if (P::original.load(std::memory_order_relaxed)) return false;
+    if (batting.load(std::memory_order_relaxed)) return false;   // (its score, at the lower left, is not the hearts')
     const Frame k = FrameKind();
     return k == FramePlay || k == FrameGame || (k == FrameMenu && !FileSelect());
 }
@@ -921,7 +925,7 @@ extern "C" int albw_overlay_place(float place[4], float* dim) {
         // (nothing darkened behind play's menus on the touch screen (Items, Gear, the map's, the shops'...): the game
         // behind them is left as it is, as on the 3DS's top screen, 2026-12-10, the user: "don't do anything weird with
         // the game in the background"; the title's and the file select's keep "Behind the menus")
-        const float want = list || SkipShown() || HudLayoutNow() || TitleShown() || StoryShown() ? 0.f : std::clamp(P::menu_backdrop.load(std::memory_order_relaxed), 0.f, 1.f);
+        const float want = list || SkipShown() || HudLayoutNow() || CardShown() || TitleShown() || StoryShown() ? 0.f : std::clamp(P::menu_backdrop.load(std::memory_order_relaxed), 0.f, 1.f);
         if (shown < 0.f || now - last > .5) shown = want;
         else {
             const float step = static_cast<float>((now - last) / .2);
