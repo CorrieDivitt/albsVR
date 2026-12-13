@@ -1098,7 +1098,55 @@ unsigned g_pica_ui_frame;
    its side and smaller (2026-12-10, the user's zelda8.png; in play, zelda9.png, it is large in the middle): after the
    dim, the middle is play's. */
 static int top_dim_seen[2];
-void pica_top_dim_reset(int picture) { top_dim_seen[picture ? 1 : 0] = 0; }
+/* The HUD's pieces at the left (the hearts, the energy gauge), remembered by their texture, their height across the screen
+   and which of those they are in their picture: where each stands at rest (its middle, clip x). Two things happen to them
+   as a dialog opens: the game slides its HUD down off the screen (10 frames), and the dialog's window comes up where the
+   3DS has them, the lower left. Told by their group alone (below) they became the window's while they touched it, and
+   jumped from their place at the view's top to the 3DS's and back for those frames (2026-12-12, the user's state at the
+   cucco girl's). Remembered, they stay the HUD's, and their slide goes up past the view's top where they are placed there. */
+#define HUD_KEPT 48
+static struct { uint32_t key; int nth, still, known; unsigned seen; float y, x, rest, hx, hy; } hud_kept[HUD_KEPT];   /* (hx, hy: half its box) */
+static int hud_nth_n[2]; static struct { uint32_t key; float y; int n; } hud_nth[2][HUD_KEPT];
+void pica_top_dim_reset(int picture) { top_dim_seen[picture ? 1 : 0] = 0; hud_nth_n[picture ? 1 : 0] = 0; }
+/* the entry of the piece drawn now (its texture's key, its middle), -1 none; counts it in its picture: once a draw */
+static int hud_kept_nth;
+static int hud_kept_find(uint32_t key, float y, int picture) {
+    int n = 0, i;
+    for (i = 0; i < hud_nth_n[picture]; i++) if (hud_nth[picture][i].key == key && fabsf(hud_nth[picture][i].y - y) < .012f) break;
+    if (i < hud_nth_n[picture]) n = ++hud_nth[picture][i].n;
+    else if (i < HUD_KEPT) { hud_nth[picture][i].key = key; hud_nth[picture][i].y = y; hud_nth[picture][i].n = 0; hud_nth_n[picture]++; }
+    hud_kept_nth = n;
+    for (i = 0; i < HUD_KEPT; i++) if (hud_kept[i].key == key && hud_kept[i].nth == n && fabsf(hud_kept[i].y - y) < .012f) return i;
+    return -1;
+}
+/* whether a piece new at the left may be the HUD's while the HUD is there: one of its textures, or within what the hearts or
+   the gauge (the column at the left edge) cover at rest (a heart lost, a quarter's). Else it is something else's: a dialog's
+   window comes up there, its pieces told from the HUD's by their group from their second frame on only. */
+static int hud_kept_like(uint32_t key, float x0, float x1, float y0, float y1) {
+    const int column = (y0 + y1) * .5f >= .8f;
+    float b[4] = { 1e9f, -1e9f, 1e9f, -1e9f };
+    for (int i = 0; i < HUD_KEPT; i++) {
+        if (!hud_kept[i].known || g_pica_ui_frame - hud_kept[i].seen > 30) continue;
+        if (hud_kept[i].key == key) return 1;
+        if ((hud_kept[i].y >= .8f) != column) continue;
+        b[0] = fminf(b[0], hud_kept[i].rest - hud_kept[i].hx); b[1] = fmaxf(b[1], hud_kept[i].rest + hud_kept[i].hx);
+        b[2] = fminf(b[2], hud_kept[i].y - hud_kept[i].hy); b[3] = fmaxf(b[3], hud_kept[i].y + hud_kept[i].hy);
+    }
+    return b[0] > b[1] || (x0 >= b[0] - .03f && x1 <= b[1] + .03f && y0 >= b[2] - .03f && y1 <= b[3] + .03f);
+}
+/* ...a piece the layout placed at the left, in the game's own frames: at rest once it has stood still on the screen for 20
+   (but for the beating heart's few thousandths) */
+static void hud_kept_note(int at, uint32_t key, float y, float x, float hx, float hy) {
+    if (at < 0) {
+        at = 0;
+        for (int i = 0; i < HUD_KEPT; i++) { if (!hud_kept[i].key) { at = i; break; } if (hud_kept[i].seen < hud_kept[at].seen) at = i; }
+        memset(&hud_kept[at], 0, sizeof hud_kept[at]);
+        hud_kept[at].key = key; hud_kept[at].nth = hud_kept_nth; hud_kept[at].y = y; hud_kept[at].x = x;
+    }
+    hud_kept[at].still = x > -1.f && fabsf(hud_kept[at].x - x) < .008f && g_pica_ui_frame - hud_kept[at].seen <= 2 ? hud_kept[at].still + 1 : 0;
+    if (hud_kept[at].still >= 20) { hud_kept[at].rest = x; hud_kept[at].hx = hx; hud_kept[at].hy = hy; hud_kept[at].known = 1; }
+    hud_kept[at].x = x; hud_kept[at].seen = g_pica_ui_frame;
+}
 static float hud_tr[4]; static unsigned hud_tr_frame = ~0u;   /* the HUD's upper-right group this frame (x0, x1, y0, y1 placed) */
 /* The port's HUD layout (albw/screen.cpp albw_hud_layout), from the frame before: the top of the lower left's pieces as
    the game places them (the energy gauge's, or the hearts' without it), their bottom, and their left and right edges
@@ -1122,6 +1170,8 @@ static int gauge_shown, gauge_seen_now, left_drawn_now, gauge_miss;
    above, the hearts at the screen's bottom), their top and bottom as the game places them */
 #define HUD_SMALL_KEY 0x76a51947u
 static float kk_top = -1e9f, kk_top_now = -1e9f, kk_bot = 1e9f, kk_bot_now = 1e9f;
+/* ...and the tops and the bottom as the remembered pieces (hud_kept) last had them, for the first frame they come back in */
+static float ll_top_held = -1e9f, hh_top_held = -1e9f, ll_bot_held = 1e9f; static int held_now, held_prev;
 /* ...each piece's box as the most it covered while it stayed in its place (its texture, its middle within 0.01; the last
    two windows of 2 s): the beating heart (the last full one) grows and shrinks about its middle in three layers, and the
    one of them left out by its texture (32 x 16, LA4) let the other two move the hearts' top and bottom with each beat:
@@ -1165,6 +1215,8 @@ static void hud_layout_frame(void) {
     ll_top = ll_top_now; ll_top_now = -1e9f;
     ll_bot = ll_bot_now; ll_bot_now = 1e9f;
     hh_top = hh_top_now; hh_top_now = -1e9f;
+    held_prev = held_now; held_now = 0;
+    if (held_prev) { ll_top_held = ll_top; hh_top_held = hh_top; ll_bot_held = ll_bot; }
     hb_l = hb_l_now; hb_l_now = -1e9f; hb_r = hb_r_now; hb_r_now = 1e9f; hb_vb = hb_vb_now; hb_vb_now = 1e9f;
     cn_t = cn_t_now; cn_t_now = -1e9f; cn_b = cn_b_now; cn_b_now = 1e9f;
     cn_l = cn_l_now; cn_l_now = -1e9f; cn_r = cn_r_now; cn_r_now = 1e9f;
@@ -1596,13 +1648,31 @@ int pica_top_ui_scale(const Vtx *shaded, const uint32_t *slots, uint32_t count, 
     extern int albw_hud_layout(void);
     extern int albw_hud_place(int piece);   /* (albw/screen.cpp: P::HudPlace, -1 left out; pieces 0 the hearts, 3 the counters) */
     extern float albw_hud_stack(int piece);
-    const int layout = albw_hud_layout();
+    int layout = albw_hud_layout();
     /* (not the HUD: what is taller than its tallest piece, the energy gauge's frame at 0.83 of the screen; a dialog's
        shimmer, sweeping over its window's curled ends in a quad 1.07 tall (e2c3977d, 128 x 64 A4), went to the hearts'
        place at the view's top, the left one, as the gauge: 2026-12-11, the user's state at the lamp's chest) */
     extern uint32_t pica_tex_key(void);
     const int not_hud = x1 - x0 > .95f || pica_tex_key() == 0xe2c3977du;
-    const int left_block = not_hud ? 0 : layout == 2 ? (y0 + y1) * .5f > 1.f / 3 && !ui_in_wide_stack(x0, x1, y0, y1) : layout && cy > 1.f / 3;
+    /* a piece of the HUD remembered (above), whatever it touches now; also with nothing on the touch screen yet, as the game
+       fades in (its first frames back from a minigame: the HUD at the 3DS's places for two) */
+    int kept = -1, kept_known = 0, dialogs = 0; float slide = 0.f;   /* (slide: how far the game has slid it down from its rest; up, less than 0) */
+    extern int g_fi_replaying; extern int albw_hud_fading_in(void);
+    if (!not_hud && layout != 2 && (y0 + y1) * .5f > 1.f / 3 && (layout || albw_hud_fading_in())) {
+        static int off = -1; if (off < 0) off = getenv("PWR_ALBW_HUD_BY_GROUP") != NULL;   /* (=1: by its group alone, as before; a test) */
+        const uint32_t k = pica_tex_key();
+        if (k == 0x7a9729ccu && !off) dialogs = !hud_kept_like(k, x0, x1, y0, y1);   /* (the game's font: a dialog's speaker) */
+        else if (k && !off) {
+            kept = hud_kept_find(k, (y0 + y1) * .5f, g_fi_replaying ? 1 : 0);
+            kept_known = kept >= 0 && hud_kept[kept].known;
+            if (kept_known) { slide = hud_kept[kept].rest - (x0 + x1) * .5f; if (fabsf(slide) < .012f) slide = 0.f; if (!layout) layout = 1; }
+            else if (k != HUD_SMALL_KEY && (kept < 0 || hud_kept[kept].still < 3)) dialogs = !hud_kept_like(k, x0, x1, y0, y1);
+            if (!g_fi_replaying && layout == 1 && (kept_known || cy > 1.f / 3))
+                hud_kept_note(kept, k, (y0 + y1) * .5f, (x0 + x1) * .5f, (x1 - x0) * .5f, (y1 - y0) * .5f);
+        }
+    }
+    const int left_block = not_hud ? 0 : layout == 2 ? (y0 + y1) * .5f > 1.f / 3 && !ui_in_wide_stack(x0, x1, y0, y1) : layout && (kept_known || (cy > 1.f / 3 && !dialogs));
+    if (kept_known) { x0 += slide; x1 += slide; }   /* (placed as at rest; its slide after) */
     *msy = sy; *msx = sx;
     *moy = left_block || cy > 1.f / 3 ? ey - sy : cy < -1.f / 3 ? sy - ey : 0.f;
     *mox = left_block || ux < -1.f / 3 ? sx - ex : ux > 1.f / 3 ? ex - sx : 0.f;
@@ -1647,7 +1717,7 @@ int pica_top_ui_scale(const Vtx *shaded, const uint32_t *slots, uint32_t count, 
                 if (!g_fi_replaying) {
                     float top = x1 * *msx + *mox, bot = x0 * *msx + *mox, left = y1 * *msy + *moy, right = y0 * *msy + *moy;
                     hud_envelope(tkey, &top, &bot, &left, &right);   /* (a beat's reach: hud_envelope) */
-                    left_drawn_now = 1;
+                    left_drawn_now = 1; if (kept_known) held_now = 1;
                     if (!key && column && tall) gauge_seen_now = 1;
                     if (key) {
                         if (top > kk_top_now) kk_top_now = top;
@@ -1665,11 +1735,16 @@ int pica_top_ui_scale(const Vtx *shaded, const uint32_t *slots, uint32_t count, 
                 /* (a small key at the top: its top at the hearts' (and the gauge's) bottom, as placed) */
                 const float block = (ll_top > hh_top ? ll_top : hh_top) - hb_vb;
                 float at = key ? (kk_top > -1e8f && hb_vb < 1e8f ? kk_top + block : -1e9f) : gauge ? ll_top : hh_top;
+                const int back = kept_known && !key && !held_prev && hh_top_held > -1e8f;   /* (not there the frame before) */
+                if (back) at = gauge ? ll_top_held : hh_top_held;
                 /* the first hearts, at the left edge, taken for the gauge (a file without it loaded after one with it, for
                    gauge_shown's 30 frames): one row, they keep the game's line */
                 if (!key && ll_top > -1e8f && hh_top > -1e8f && fabsf(ll_top - hh_top) < .03f) at = ll_top > hh_top ? ll_top : hh_top;
                 if (place < 3) { if (at > -1e8f) *mox += ex - margin - at; }
-                else if (ll_bot < 1e8f) *mox += -ex + .044f * *msx - ll_bot;   /* (the hearts' bottom in play: 0.956 of the way down) */
+                else if ((back ? ll_bot_held : ll_bot) < 1e8f) *mox += -ex + .044f * *msx - (back ? ll_bot_held : ll_bot);   /* (the hearts' bottom in play: 0.956 of the way down) */
+                /* its slide: down as the game has it, at the view's top up instead; none behind the Items and Gear screens (up there) */
+                if (kept_known) *mox += slide <= 0.f || place < 3 ? slide * *msx : 0.f;
+                if (kept_known && slide > 0.f && place < 3) *mox += slide * *msx;
                 if (place % 3 && hb_l > -1e8f && hb_r < 1e8f) *moy -= place % 3 == 2 ? hb_l + hb_r : (hb_l + hb_r) * .5f;
             } else if (layout == 2 && cy >= -1.f / 3 && cy <= 1.f / 3 && !top_dim_seen[g_fi_replaying ? 1 : 0]) {   /* the Items and Gear screens' description */
                 extern int albw_equip_panel(float *k, float *oy, float *ox);
@@ -1700,8 +1775,8 @@ int pica_top_ui_scale(const Vtx *shaded, const uint32_t *slots, uint32_t count, 
         }
     }
     if (told) { extern uint32_t g_pica_list_va; extern uint64_t pica_vsgen_key(void); extern uint32_t pica_tex_key(void); extern int g_fi_replaying;
-                fprintf(stderr, "uidbg: box x %.3f..%.3f y %.3f..%.3f w %.1f..%.1f scale %.3f %.3f edges %.3f %.3f -> off %.3f %.3f (%u vertices, tex %08x key %08x dim %08x fmt %u, frame %u, list %08x, shader %016llx, blend %08x, world aspect %.3f, color buffer %08x%s)\n",
-                        x0, x1, y0, y1, w0, w1, sx, sy, ex, ey, *mox, *moy, count, R(0x085) << 3, pica_tex_key(), R(0x082), R(0x08E) & 15, g_pica_ui_frame, g_pica_list_va, (unsigned long long)pica_vsgen_key(), R(0x101), pica_world_aspect(),
+                fprintf(stderr, "uidbg: box x %.3f..%.3f y %.3f..%.3f w %.1f..%.1f scale %.3f %.3f edges %.3f %.3f -> off %.3f %.3f (slid %.3f size %.3f) (%u vertices, tex %08x key %08x dim %08x fmt %u, frame %u, list %08x, shader %016llx, blend %08x, world aspect %.3f, color buffer %08x%s)\n",
+                        x0, x1, y0, y1, w0, w1, sx, sy, ex, ey, *mox, *moy, slide, *msx, count, R(0x085) << 3, pica_tex_key(), R(0x082), R(0x08E) & 15, g_pica_ui_frame, g_pica_list_va, (unsigned long long)pica_vsgen_key(), R(0x101), pica_world_aspect(),
                         (R(0x11D) & 0x0fffffffu) << 3, g_fi_replaying ? ", a picture between" : "");
                 static uint64_t uni_seen[16]; static int uni_n;   /* PWR_ALBW_UIDBG_UNI=1: each shader's float uniforms, once */
                 const uint64_t key = pica_vsgen_key(); int known = 0;

@@ -1012,8 +1012,9 @@ extern "C" int albw_course_hud_on_top(void) {
 // dialog stays in the middle), and the rupees are not drawn there (albw_course_hud_on_top)
 // "Hearts and energy size" (the HUD tab, half by default: 2026-12-09, the user): the scale pica_sw.c gives the top
 // screen's 2D at the view's left side in play and behind its menus (HudLayoutNow); 1 elsewhere
+extern "C" int albw_hud_fading_in(void);
 extern "C" float albw_hud_size_now(void) {
-    if (!HudLayoutNow()) return 1.f;
+    if (!HudLayoutNow() && !albw_hud_fading_in()) return 1.f;
     return std::clamp(P::hearts_size.load(std::memory_order_relaxed), .5f, 1.f);
 }
 // ...and whether the port's layout places it now (pica_sw.c pica_top_ui_scale: each piece at its place, albw_hud_place)
@@ -1021,6 +1022,8 @@ extern "C" int albw_hud_layout(void) {
     if (!HudLayoutNow()) return 0;
     return EquipScreen() != Equip::None ? 2 : 1;   // (2: the Items or Gear screen, its description panel placed too)
 }
+// ...and while the touch screen holds nothing yet, as the game fades in: a piece of the HUD it knows is placed all the same
+extern "C" int albw_hud_fading_in(void) { return FrameKind() == FrameNone && !P::original.load(std::memory_order_relaxed) ? 1 : 0; }
 extern "C" int albw_hud_hidden(void) {
     return !P::show_hud.load(std::memory_order_relaxed) && !P::original.load(std::memory_order_relaxed) &&
            FrameKind() == FramePlay && !Dimmed() ? 1 : 0;
