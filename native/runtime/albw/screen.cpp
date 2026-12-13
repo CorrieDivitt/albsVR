@@ -1099,6 +1099,7 @@ namespace {
 struct Slot { float x, y, r; };
 constexpr Slot kSlots[3] = {{289.f, 72.f, 36.f}, {289.f, 137.f, 36.f}, {299.f, 191.f, 22.f}};   // X, Y, B (touch-screen pixels, y down)
 constexpr float kSlotScale = .6f;   // a slot's size on the top screen: 60% of the touch screen's (the X ring ~30 pixels)
+constexpr float kBadgeOver = 8.f;   // how far a slot's button badge stands above its ring (touch-screen pixels, its shadow too)
 }
 extern "C" int albw_hud_group(uint32_t key, const float b[4]) {
     if ((key == kRupeeIcon || key == kFont) && b[0] > .7f && b[3] < -.55f) return PieceAt(P::HudRupees) < 0 ? -1 : 0;
@@ -1144,11 +1145,13 @@ extern "C" void albw_hud_anchor(int group, const float ref[4], float h, float wy
         const float ring = 2.f * 25.f * kSlotScale / 120.f;                // the X ring's height (clip)
         const float ring_w = 2.f * 25.f * kSlotScale / 200.f * uy;         // ...and width (clip, across)
         const float pitch = 70.f * kSlotScale / 200.f * uy;                // slot to slot (clip, across)
+        // the row as high as its badges reach: placed by the rings alone, the view's top edge cut the letters off (#9)
+        const float row = ring + kBadgeOver * kSlotScale / 120.f;
         float bottom = 0.f, right = 0.f;
-        PlaceBox(P::HudItems, pitch + ring_w, ring, &bottom, &right);
+        PlaceBox(P::HudItems, pitch + ring_w, row, &bottom, &right);
         *dx0 = bottom + ring * .5f - h * .5f;   // (each slot's middle on the row's)
         *dy0 = right + static_cast<float>(2 - group) * pitch;   // (Y's right edge the row's, X's a pitch in)
-        albw_hud_note(P::HudItems, ring);
+        albw_hud_note(P::HudItems, row);
         return;
     }
     PlaceBox(P::HudRupees, wy, h, dx0, dy0);
