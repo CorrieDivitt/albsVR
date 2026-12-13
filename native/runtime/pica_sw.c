@@ -2047,11 +2047,11 @@ static int whole_black(int indexed, float half, float *alpha) {
     return x0 <= -.99f && x1 >= .99f && y0 <= -.99f && y1 >= .99f;
 }
 int pica_top_dim_draw(int indexed) { return whole_black(indexed, 200.f, NULL); }
-/* pica.c, before a draw: whether it paints the whole touch screen over in that black, solid (its vertices' alpha and the
-   combiners' constants': a dialog's dim there is the same quad at 0.78) */
+/* pica.c, before a draw: whether it paints the whole touch screen over in that black, solid (its vertices' alpha, and
+   the fourth combiner's constant it takes its color from: a dialog's dim there is the same quad at 0.78) */
 int pica_touch_cover_draw(int indexed) {
     float a = 0.f;
-    return whole_black(indexed, 160.f, &a) && a > .995f && R(0x0D3) >> 24 == 0xffu && R(0x0DB) >> 24 == 0xffu;
+    return whole_black(indexed, 160.f, &a) && a > .995f && R(0x0DB) >> 24 == 0xffu;
 }
 int pica_screen_quad(void) { return screen_quad_probe_last; }
 static int ui_world_probe(void) {

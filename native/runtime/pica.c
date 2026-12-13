@@ -410,8 +410,8 @@ static void pica_overlay_draw_note(int indexed) {
     if (rec_on) {
         const uint32_t k = tex_key();
         extern int pica_touch_cover_draw(int indexed);
-        if (k != 0xdc38d7a7u) sig_covered = 0;
-        else if (pica_touch_cover_draw(indexed)) sig_covered = 1;   /* (a dim after it changes nothing) */
+        if (k == 0xdc38d7a7u) { if (pica_touch_cover_draw(indexed)) sig_covered = 1; }   /* (a dim after it changes nothing) */
+        else if (k) sig_covered = 0;   /* (nor a draw without a texture: the plain black sheet the game fades both screens with) */
         int seen = 0;
         for (int i = 0; i < sig_cur_n; i++) seen |= sig_cur[i] == k;
         if (k && !seen && sig_cur_n < 64) sig_cur[sig_cur_n++] = k;
