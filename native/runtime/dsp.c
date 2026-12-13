@@ -372,11 +372,17 @@ static int16_t ring[RING][2];
 static volatile unsigned rhead, rtail;   /* produced / consumed, free-running */
 static volatile unsigned a_underruns, a_dropped;   /* device ran dry while playing / frames skipped because the device fell behind */
 static volatile unsigned a_taken, a_skips;         /* frames the device asked for / times it skipped ahead */
+static volatile unsigned a_short;                  /* frames it should have asked for and did not (audio_watch): blocks played again or left out */
 static SDL_AudioDeviceID adev;
 static FILE *wavf; static uint32_t wav_frames;
 
-#define PREFILL 1600                     /* frames (~50 ms) collected before playback starts or resumes after an underrun */
-#define TARGET_FILL 2048.0               /* frames (~63 ms) the DSP clock keeps in the ring while playing */
+/* the device's block (frames it asks for at once): 512 (~16 ms); through DirectSound 1024, or more where that is still late.
+ * SDL writes DirectSound's next block only, so a thread that wakes later than a block leaves the block after it as it was
+ * eight blocks ago: old sound again, heard as a crackle (#5, the G733 after it was moved to DirectSound). Measured with every
+ * seventh call late: 512 frames play 39 old blocks in 6 s at 30 ms late and 58 at 45 ms, 1024 none at either. */
+static volatile int a_block = 512;
+#define PREFILL (a_block > 1024 ? (unsigned)a_block * 5 / 4 : 1600u)   /* frames (~50 ms) collected before playback starts or resumes after an underrun */
+#define TARGET_FILL (1536.0 + a_block)   /* frames (~63 ms with 512) the DSP clock keeps in the ring while playing */
 #define BEHIND 8192u                     /* frames (~250 ms) in the ring: the device fell behind; on to TARGET_FILL, over FADE frames */
 #define FADE 256u
 static volatile float volume = 1.f;   /* the settings overlay's Volume (--volume) */
@@ -416,7 +422,8 @@ void dsp_close_wav(void) {   /* also main.c, which ends without atexit on Linux 
  * thread 14 ms late every third time it takes 83% of it, as a Logitech G733 (a wireless headset) did for 18 s in #5's log:
  * choppy, and half a second late once the ring was full. SDL's DirectSound output keeps up in that test. A device that
  * takes under 97% in two of three seconds is opened again through it, and the settings keep that ([native]
- * audio_directsound; overlay_host.cpp). One that is gone (a headset switched off, a TV asleep) is SDL's to bring back, and if
+ * audio_directsound; overlay_host.cpp). One still late through DirectSound gets blocks twice as long, up to 4096 frames, for
+ * the session. One that is gone (a headset switched off, a TV asleep) is SDL's to bring back, and if
  * none opens, it is tried again every 3 s. PWR_AUDIO_STAY=1: never; SDL_AUDIODRIVER set (the tests' dummy) neither. */
 static volatile int a_direct;                       /* 1: DirectSound */
 static volatile int a_direct_new;                   /* chosen in this session, not saved yet */
@@ -428,17 +435,21 @@ static void audio_watch(double now) {               /* the DSP clock's thread, e
     static double t0, tried; static unsigned taken0, hist; static int stay = -1;
     if (stay < 0) stay = getenv("PWR_AUDIO_STAY") != NULL || (getenv("SDL_AUDIODRIVER") && !getenv("PWR_AUDIO_LATE"));
     if (!adev && tried && now - tried > 3) { tried = now; audio_open_device(1); t0 = 0; }
-    if (!adev || a_direct || stay) return;
+    if (!adev || stay) return;
     if (SDL_GetAudioDeviceStatus(adev) != SDL_AUDIO_PLAYING) { t0 = 0; return; }
     if (!t0 || now - t0 > 3) { t0 = now; taken0 = a_taken; hist = 0; return; }   /* (just opened; the PC slept) */
     if (now - t0 < 1) return;
     const double part = (a_taken - taken0) / ((now - t0) * 32728.0);
+    if (part < 0.98) a_short += (unsigned)((1 - part) * (now - t0) * 32728.0);
     t0 = now; taken0 = a_taken;
     hist = (hist << 1 | (part < 0.97)) & 7u;
     if (hist != 3u && hist != 5u && hist != 6u && hist != 7u) return;
-    fprintf(stderr, "pwr: audio: the output took %.0f%% of the sound in the last second (late again and again): opening it again through DirectSound\n", part * 100);
+    if (a_direct && a_block >= 4096) return;
+    if (a_direct) fprintf(stderr, "pwr: audio: the output took %.0f%% of the sound in the last second through DirectSound too: its blocks twice as long (%d frames)\n", part * 100, a_block * 2);
+    else fprintf(stderr, "pwr: audio: the output took %.0f%% of the sound in the last second (late again and again): opening it again through DirectSound\n", part * 100);
     SDL_AudioDeviceID was = adev; adev = 0; SDL_CloseAudioDevice(was); SDL_QuitSubSystem(SDL_INIT_AUDIO);
-    a_direct = 1; tried = now; audio_open_device(0);
+    if (a_direct) { a_block = a_block * 2; tried = now; t0 = 0; audio_open_device(0); return; }
+    a_direct = 1; tried = now; t0 = 0; audio_open_device(0);
     if (adev) a_direct_new = 1;
     else { a_direct = 0; stay = 1; audio_open_device(0); }   /* (no DirectSound: as it was) */
 #else
@@ -465,7 +476,9 @@ static void audio_open_device(int quiet) {
     SDL_SetHint(SDL_HINT_AUDIODRIVER, a_direct ? "directsound" : NULL);   /* (SDL_AUDIODRIVER in the environment goes first) */
 #endif
     if (SDL_InitSubSystem(SDL_INIT_AUDIO)) { if (!quiet) fprintf(stderr, "dsp: SDL audio: %s\n", SDL_GetError()); return; }
-    SDL_AudioSpec want = { .freq = 32728, .format = AUDIO_S16SYS, .channels = 2, .samples = 512, .callback = audio_cb }, got;
+    if (!a_direct) a_block = 512;
+    else if (a_block < 1024) a_block = 1024;
+    SDL_AudioSpec want = { .freq = 32728, .format = AUDIO_S16SYS, .channels = 2, .samples = (Uint16)a_block, .callback = audio_cb }, got;
     adev = SDL_OpenAudioDevice(NULL, 0, &want, &got, 0);
     if (!adev) { if (!quiet) fprintf(stderr, "dsp: SDL_OpenAudioDevice: %s\n", SDL_GetError()); SDL_QuitSubSystem(SDL_INIT_AUDIO); return; }
     SDL_PauseAudioDevice(adev, 0);
@@ -503,7 +516,7 @@ static void audio_push(const float vol[3]) {
 
 /* one line for the 2 s stats block when sound is playing: an underrun is a gap (a click) on the user's device */
 void dsp_stats(void) {
-    if (adev) fprintf(stderr, "pwr: audio ring fill %u frames, underruns %u, dropped %u in %u skips\n", rhead - rtail, a_underruns, a_dropped, a_skips);
+    if (adev) fprintf(stderr, "pwr: audio ring fill %u frames, underruns %u, dropped %u in %u skips; the output %u ms short in all\n", rhead - rtail, a_underruns, a_dropped, a_skips, (unsigned)(a_short / 32.728));
 }
 
 /* host tick, called every 160 / 32728 s by the audio thread (below) */
