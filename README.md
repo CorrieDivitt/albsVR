@@ -70,6 +70,10 @@ ultrawide, at up to 144 FPS and 4K, with HDR, texture packs and save states.
   cheats (invincible, infinite energy, max rupees), a log of every play session, in-game updates,
   save sync with your own save server.
 - **Link's tunics and caps in any color**, changed as you play (the MODS tab).
+- **A randomizer**: every item somewhere else, with 30 options for what gets shuffled (the launcher's
+  MODS tab). It is rickfay's [A Link Between Worlds
+  Randomizer](https://github.com/rickfay/z17-randomizer), fetched and run for you; each seed has its
+  own saves. For the USA game, on Windows, Linux and Mac.
 - **Discord Rich Presence**: your Discord profile shows that you're playing and where you are
   (Hyrule near Kakariko Village, a dungeon, the file select). On by default on PC and Mac, with the
   Discord app open on the same computer; a switch on the GAME tab turns it off.
@@ -162,7 +166,11 @@ The settings menu (F1, Back + Start) has these tabs:
 - **MODS**: Link's tunics in any color, each with a cap of its own: the green, the blue and the red
   one in the game's color, one of twelve others, a random one or one you mix yourself. It shows at
   once, with texture packs too, on Link, in his paintings on the walls, on the map and the Gear
-  screen. Below it, game mods (in `user/mods/game/`).
+  screen. Below it, the randomizer (in the launcher): its options, a seed number to share a game or
+  any at random, **Make a seed** (about half a minute), and which game to play, the normal one or one
+  of your seeds. Begin a new file in a seed: its saves and quick save are its own
+  (`user/albw/randomizer/saves/`), and the normal game's are never touched. `spoiler.json` in the
+  seed's mod folder tells where everything is. Then game mods (in `user/mods/game/`).
 - **CONTROLS** and **REPORT** (your session logs, and the bug report form).
 
 ## Saves
@@ -279,7 +287,11 @@ A Link Between Screens is built on [3DNewLand](https://github.com/gminustwo/3DNe
 [msr2ds](https://github.com/gminustwo/msr2ds), the native *Super Mario 3D Land* and *Metroid:
 Samus Returns* ports: their recompiler, 3DS runtime, renderer, launcher and menus. The ALBW 4K
 texture pack the TEXTURES tab downloads is Henriko Magnifico's; it comes from their server and is
-not part of A Link Between Screens. The controller rumble is by
+not part of A Link Between Screens. The randomizer is the [A Link Between Worlds
+Randomizer](https://github.com/rickfay/z17-randomizer) by rickfay and its contributors, built on
+Tocapa's original (GPL-2.0): a program of its own that the launcher downloads from its releases, not
+part of A Link Between Screens either. Problems with a seed's items or logic are for its page;
+problems with running it here are for ours. The controller rumble is by
 [@AbstractMonkey](https://github.com/AbstractMonkey), from
 [albw-native](https://github.com/spacestate1/albw-native)
 ([PR #49](https://github.com/spacestate1/albw-native/pull/49), MIT).

@@ -21,6 +21,7 @@
 #include <QString>
 #endif
 #include "albw/overlay_hook.h"
+#include "albw/randomizer.h"
 #include "albw/tunic_colors.h"
 
 struct ImGuiContext;
@@ -457,6 +458,11 @@ struct OverlayAction {
         QuitToLauncher,           ///< alinkbetweenscreens: end the game and open the launcher (a game started without it)
         TexturePackDownload,      ///< alinkbetweenscreens: download the ALBW 4K pack (`value` 1 its 4K download, 2 its 1080p one), or stop (0)
         Fps60Install,             ///< alinkbetweenscreens: make AlonBorodAHub's 60 FPS patch a game mod (`value` 1)
+        RandomizerOptions,        ///< alinkbetweenscreens: the randomizer's options: `text` their values, ',' between them (albw/randomizer.h)
+        RandomizerMake,           ///< alinkbetweenscreens: make a seed (`text` its number, empty: any)
+        RandomizerCancel,         ///< alinkbetweenscreens: stop making it
+        RandomizerUse,            ///< alinkbetweenscreens: play the seed in the folder `text` (empty: the normal game)
+        RandomizerPage,           ///< alinkbetweenscreens: the randomizer's page
         LauncherSyncKeep,         ///< alinkbetweenscreens: save sync's conflict: this device's save goes to the server
         LauncherSyncUseServer,    ///< alinkbetweenscreens: save sync's conflict: the server's save in place of this device's
         LauncherSyncRetry,        ///< alinkbetweenscreens: save sync: ask the server again (it was away, or something failed)
@@ -498,6 +504,8 @@ public:
     void SetMods(const ModsSnapshot& mods);
     /// alinkbetweenscreens: the 4K pack's download, each frame while it changes (the rest of the snapshot stays)
     void SetDownload(int state, float progress, const std::string& note, int installed);
+    /// alinkbetweenscreens: the randomizer's part of the MODS tab, as it changes
+    void SetRandomizer(const Randomizer::Snapshot& snapshot);
     void SetFps60(int state, const std::string& note, bool installed);
     /// alinkbetweenscreens: the launcher's state; while it is active the menu stays open.
     void SetLauncher(const LauncherSnapshot& launcher);
@@ -548,6 +556,7 @@ private:
     void DrawSaveSync(const LauncherSnapshot& launcher, float label_width);
     void DrawControls(float scale, float label_width, const std::function<void()>& default_focus);
     bool DrawTunics(PlayerSettings& p, float label_width, const std::function<void()>& default_focus);   ///< true: changed
+    void DrawRandomizer(float label_width);
     void DrawGameMods(const std::function<void()>& default_focus);
     void DrawTexturePacks(float label_width, const std::function<void()>& default_focus);
     /// The rows of a mod list: enable each one, move it up or down. Returns how many there are.
@@ -588,6 +597,9 @@ private:
     EmulatorSettings emulator;
     ControlsSnapshot controls;
     ModsSnapshot mods;
+    Randomizer::Snapshot randomizer;
+    std::array<char, 11> randomizer_seed{};   ///< The seed typed in
+    bool randomizer_options = false;          ///< Its options shown
     LauncherSnapshot launcher;
 
     // Renderer thread only
