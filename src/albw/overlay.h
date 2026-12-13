@@ -205,6 +205,10 @@ inline bool PowerSavingDefault() {
 /// Emulator options shown in the overlay. Read and applied on the Qt thread.
 struct EmulatorSettings {
     bool fullscreen = false;
+    /// alinkbetweenscreens: the display the game opens on, by name ("": the system's main one); settings.ini [native]
+    /// display. The row shows with two displays or more connected, or one chosen that is gone.
+    std::string display;
+    std::vector<std::pair<std::string, std::string>> displays; ///< Those connected: the name, the name with its size
     int resolution = 9; ///< Internal resolution factor, 0 = match the window
     bool vsync = true;
     int volume = 100;   ///< Percent

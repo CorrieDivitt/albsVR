@@ -46,6 +46,9 @@ int albw_rumble_heartbeat(void);
 void albw_set_rumble_heartbeat(int on);
 int input_right_stick_dpad(void);
 void video_set_fullscreen(int on);
+void video_set_display(const char* name);
+int video_display_count(void);
+void video_display_name(int i, char* out, size_t size, int* w, int* h);
 void video_set_vsync(int on);
 void video_set_resolution(int factor);
 void video_set_aniso(int aniso);
@@ -346,6 +349,20 @@ const char* RendererName(int renderer) {
     return renderer == 1 ? "vulkan" : renderer == 2 ? "opengl" : "auto";
 }
 
+/// The displays connected, for the Display row; whether they changed (one plugged in or out)
+bool RefreshDisplays(ALBW::EmulatorSettings& e) {
+    std::vector<std::pair<std::string, std::string>> now;
+    for (int i = 0, n = video_display_count(); i < n; ++i) {
+        char name[160];
+        int w = 0, h = 0;
+        video_display_name(i, name, sizeof name, &w, &h);
+        now.emplace_back(name, w > 0 ? std::string(name) + " (" + std::to_string(w) + " x " + std::to_string(h) + ")" : name);
+    }
+    if (now == e.displays) return false;
+    e.displays = std::move(now);
+    return true;
+}
+
 /// What the overlay changed, applied, and kept for the launcher where it differs from what the launcher gave. In the
 /// launcher they are only kept (they are the game's: its window stays as it is) and written whatever they are.
 void ApplyEmulator(const ALBW::EmulatorSettings& e) {
@@ -353,6 +370,7 @@ void ApplyEmulator(const ALBW::EmulatorSettings& e) {
         emulator = e;
         AlbwIni::File file(albw_settings_file());
         file.SetBool("native", "fullscreen", e.fullscreen);
+        file.SetString("native", "display", e.display);
         file.SetNumber("native", "resolution", e.resolution);
         file.SetBool("native", "vsync", e.vsync);
         file.SetNumber("native", "volume", e.volume);
@@ -366,6 +384,7 @@ void ApplyEmulator(const ALBW::EmulatorSettings& e) {
         return;
     }
     if (e.fullscreen != emulator.fullscreen) video_set_fullscreen(e.fullscreen);
+    if (e.display != emulator.display) video_set_display(e.display.c_str());
     if (e.resolution != emulator.resolution) video_set_resolution(e.resolution);
     if (e.vsync != emulator.vsync) video_set_vsync(e.vsync);
     if (e.volume != emulator.volume) dsp_set_volume(static_cast<float>(e.volume) / 100.f);
@@ -376,6 +395,7 @@ void ApplyEmulator(const ALBW::EmulatorSettings& e) {
     emulator = e;
     AlbwIni::File file(albw_settings_file());
     if (emulator.fullscreen != launched.fullscreen) file.SetBool("native", "fullscreen", emulator.fullscreen);
+    if (emulator.display != file.String("native", "display", "")) file.SetString("native", "display", emulator.display);
     if (emulator.resolution != launched.resolution) file.SetNumber("native", "resolution", emulator.resolution);
     if (emulator.vsync != launched.vsync) file.SetBool("native", "vsync", emulator.vsync);
     if (emulator.volume != launched.volume) file.SetNumber("native", "volume", emulator.volume);
@@ -474,6 +494,7 @@ extern "C" void albw_overlay_reload(void) {
     albw_settings_load(albw_settings_file());
     AlbwIni::File file(albw_settings_file());
     emulator.fullscreen = file.Bool("native", "fullscreen", emulator.fullscreen);
+    emulator.display = file.String("native", "display", "");
     emulator.resolution = static_cast<int>(file.Number("native", "resolution", emulator.resolution));
     emulator.vsync = file.Bool("native", "vsync", emulator.vsync);
     emulator.volume = static_cast<int>(file.Number("native", "volume", emulator.volume));
@@ -513,6 +534,9 @@ static bool SteamDeck() {
 extern "C" void albw_overlay_start(int fullscreen, int resolution, int vsync, int volume, int aniso, int fsr,
                                   int power_saving) {
     launched.fullscreen = fullscreen != 0;
+    // the display the game opens on: read here, before its window is made (main.c: video_init after this)
+    launched.display = AlbwIni::File(albw_settings_file()).String("native", "display", "");
+    if (!launcher_mode) video_option("display", launched.display.c_str());
     launched.resolution = resolution;
     launched.vsync = vsync != 0;
     launched.volume = volume;
@@ -817,6 +841,13 @@ extern "C" void albw_overlay_frame(void) {
                      taken ? "set to " : "unchanged (not two buttons or more): ", text[0] ? text : "none");
         combo_capturing = -1;
         RefreshControls();
+    }
+    {   // the displays, while the menu shows: one plugged in is there to choose within a second
+        static double looked = -1;
+        if ((launcher_mode || O().Visible()) && Now() - looked >= 1.0) {
+            looked = Now();
+            if (RefreshDisplays(emulator)) O().SetEmulatorSettings(emulator);
+        }
     }
     for (const auto& action : O().TakeActions()) {
         switch (action.kind) {

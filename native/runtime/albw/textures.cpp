@@ -31,6 +31,7 @@
 #ifdef ALBW_HAVE_PNG
 #include <png.h>
 #endif
+extern "C" void albw_font_sheet_outline(std::uint64_t hash, std::uint8_t* rgba, std::size_t pixels);   // font_glyphs.cpp
 
 namespace {
 
@@ -485,6 +486,7 @@ void Worker() {
         guard.unlock();
         Image decoded;
         const bool ok = DecodePng(path, decoded);
+        if (ok) albw_font_sheet_outline(key, decoded.rgba.data(), std::size_t{decoded.w} * decoded.h);   // (font_glyphs.cpp: the font's outline)
         if (ok && detail_halvings) {
             u32 min_w, min_h;
             OriginalSize(path, min_w, min_h);

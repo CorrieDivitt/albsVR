@@ -2296,6 +2296,31 @@ void Overlay::DrawMenu(float scale, bool appearing) {
             }
             row("Fullscreen");
             emulator_changed |= OnOff("##fullscreen", &e.fullscreen);
+            if (e.displays.size() > 1 || !e.display.empty()) {
+                row("Display");
+                std::string shown = "Automatic";
+                if (!e.display.empty()) {
+                    shown = e.display + " (not connected)";
+                    for (const auto& [name, label] : e.displays) {
+                        if (name == e.display) shown = label;
+                    }
+                }
+                if (ImGui::BeginCombo("##display", shown.c_str())) {
+                    if (ImGui::Selectable("Automatic", e.display.empty())) {
+                        e.display.clear();
+                        emulator_changed = true;
+                    }
+                    for (const auto& [name, label] : e.displays) {
+                        if (ImGui::Selectable(label.c_str(), name == e.display)) {
+                            e.display = name;
+                            emulator_changed = true;
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                Note("The display the game opens on, for a TV or a pair of glasses beside your main one. Automatic, "
+                     "or when it isn't connected: your main display. The launcher stays on the main one.");
+            }
             ImGui::BeginDisabled(original);
             ImGui::BeginDisabled(p.aspect_4_3);   // (4:3 mode has the 3DS's width: these wait while it is on)
             // Ultrawide widens the 16:9 view: on, it turns Widescreen on; Widescreen off turns it off
@@ -2391,7 +2416,7 @@ void Overlay::DrawMenu(float scale, bool appearing) {
                              : "The game's own 3D, as a 3DS shows it with its 3D slider up, for 3D TVs, Acer SpatialLabs "
                                "displays and VR headsets. Half width squeezes each eye into half the screen (3D TVs, "
                                "SpatialLabs). Full width gives each eye half the window at its own shape (VR players, "
-                               "a window twice as wide).");
+                               "a window twice as wide). The launcher itself stays flat.");
                 if (p.stereo && vulkan) {
                     row("3D depth");
                     int depth = static_cast<int>(std::lround(p.stereo_depth * 100.f));
