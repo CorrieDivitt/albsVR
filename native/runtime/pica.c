@@ -101,6 +101,7 @@ void pica_eye_transfer(uint32_t out_dim) {
 }
 static void pica_order_draw(void);
 static void pica_overlay_draw_note(int indexed);
+static void pica_fade_note(int indexed);
 /* the touch screen's menu being drawn again into the top screen (pica_sw.c: its draws are placed already) */
 static int overlay_replaying;
 int pica_overlay_replaying(void) { return overlay_replaying; }
@@ -179,6 +180,7 @@ static void write_reg(uint32_t id, uint32_t value, uint32_t mask) {
         if (tst) { regs[0x105] = 1 | 2 << 4 | 0xffu << 8 | 0u << 16 | 0xffu << 24; regs[0x106] = 3u << 8; }
         pica_order_draw();
         pica_overlay_draw_note(id == 0x22F);
+        pica_fade_note(id == 0x22F);
         if (pica_right_eye_skip()) { eye_count[1]++; goto skipped; }   /* the right eye, which only stereoscopic 3D shows */
         if (f24(regs[0x043]) == 200.f && !g_fi_replaying && !pica_overlay_replaying()) eye_count[0]++;
         if (!overlay_replaying && !ov_under_done[g_fi_replaying ? 1 : 0]) overlay_under_dim(id == 0x22F);
@@ -405,6 +407,17 @@ static uint32_t tex_key(void) {
     return hsh ? hsh : 1;
 }
 uint32_t pica_tex_key(void) { return tex_key(); }   /* (pica_sw.c: the top screen's draws left out by their texture) */
+/* How far the game has faded the top screen out: the plain black sheet it lays over both screens as it leaves an area (a draw
+   without a texture over all of the screen, its vertices' alpha the fade), 0 without one. The last whole picture's
+   (pica_fade: albw/neighbours.cpp, the land round the area stays until the fade hides it). */
+static volatile float fade_shown; static float fade_now;
+static void pica_fade_note(int indexed) {
+    extern float pica_fade_draw(int indexed);
+    if (overlay_replaying || g_fi_replaying || (regs[0x080] & 7) || regs[0x228] != 6 || f24(regs[0x043]) != 200.f) return;
+    const float a = pica_fade_draw(indexed);
+    if (a > fade_now) fade_now = a;
+}
+float pica_fade(void) { return fade_shown; }
 static void pica_overlay_draw_note(int indexed) {
     if (overlay_replaying || g_fi_replaying) return;
     if (rec_on) {
@@ -1145,6 +1158,7 @@ void pica_overlay_transfer(uint32_t in, uint32_t in_dim, uint32_t out_dim) {
         if (left_eye) overlay_shown_left = shown;
         right_eye_next = left_eye; if (left_eye) top_fb_r_ok = 0;   /* (the right eye's draws come next, if any) */
         ov_under_done[0] = 0;
+        fade_shown = fade_now; fade_now = 0.f;
         { extern void pica_top_dim_reset(int picture); pica_top_dim_reset(0); }
         left_eye_next = 0; after_right = !left_eye && !eyes_by_touch();
         rec_on = 1; rec_n = 0; rec_draws = 0;   /* the touch screen's writes come next (after the right eye's, if any) */

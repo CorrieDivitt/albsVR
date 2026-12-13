@@ -38,6 +38,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -223,6 +224,25 @@ std::string HideHome(std::string s) {
         }
     }
     return s;
+}
+
+// A line of the launcher's log (its stderr: launcher.log, or what --prepare prints), the home folder hidden: all of them go
+// through here, as players attach the file to their reports (its settings' place and the update's commands showed the
+// account's name: 2026-12-12, a report's log)
+#if defined(__GNUC__)
+__attribute__((format(printf, 1, 2)))
+#endif
+void Say(const char* format, ...) {
+    va_list args, again;
+    va_start(args, format);
+    va_copy(again, args);
+    const int n = std::vsnprintf(nullptr, 0, format, args);
+    va_end(args);
+    std::string line(n > 0 ? static_cast<std::size_t>(n) + 1 : 1, '\0');
+    if (n > 0) std::vsnprintf(line.data(), line.size(), format, again);
+    va_end(again);
+    line.resize(n > 0 ? static_cast<std::size_t>(n) : 0);
+    std::fputs(HideHome(line).c_str(), stderr);
 }
 
 std::string JsonEscape(const std::string& s) {
@@ -796,7 +816,7 @@ bool CodeReadable(std::string& note) {
             std::error_code m;
             fs::rename(inner / name, dir / name, m);
             if (m) fs::copy_file(inner / name, dir / name, fs::copy_options::overwrite_existing, m);
-            std::fprintf(stderr, "launcher: %s moved up from %s%s\n", name, Utf8(inner).c_str(), m ? (": " + m.message()).c_str() : "");
+            Say("launcher: %s moved up from %s%s\n", name, Utf8(inner).c_str(), m ? (": " + m.message()).c_str() : "");
         }
     }
     const std::string lib = Utf8(LibraryPath()), folder = Utf8(dir);
@@ -819,7 +839,7 @@ bool CodeReadable(std::string& note) {
     }
     static std::string told = "-";
     if (seen != told) {
-        if (!seen.empty()) std::fprintf(stderr, "launcher: native code: %s\n", seen.c_str());
+        if (!seen.empty()) Say("launcher: native code: %s\n", seen.c_str());
         told = seen;
     }
     if (denied)
@@ -924,8 +944,8 @@ void SetGpuDriver(const std::string& id) {
     }
     AlbwIni::File file(Utf8(S.settings));
     file.SetString("native", "gpu_driver", id);
-    if (!file.Save()) std::fprintf(stderr, "launcher: could not save the GPU driver setting\n");
-    std::fprintf(stderr, "launcher: GPU driver for the game: %s\n", id.empty() ? "the system's" : id.c_str());
+    if (!file.Save()) Say("launcher: could not save the GPU driver setting\n");
+    Say("launcher: GPU driver for the game: %s\n", id.empty() ? "the system's" : id.c_str());
 }
 
 void GpuDriverNote(const std::string& note, bool bad) {
@@ -955,7 +975,7 @@ void ReadGpuDriver() {
         const auto albw = text.find('\n');
         const std::string which = Trim(text.substr(0, albw)), why = albw == std::string::npos ? "" : Trim(text.substr(albw + 1));
         fs::remove(failed, e);
-        std::fprintf(stderr, "launcher: the game's last start could not use the GPU driver %s: %s\n", which.c_str(), why.c_str());
+        Say("launcher: the game's last start could not use the GPU driver %s: %s\n", which.c_str(), why.c_str());
         if (!which.empty() && which == id) {
             SetGpuDriver("");
             GpuDriverNote("The game could not use " + name + " (" + why + ") and started with the system driver.", true);
@@ -964,7 +984,7 @@ void ReadGpuDriver() {
     }
     if (S.game_ended_opening && !id.empty()) {   // ended inside the driver, as likely as not: no safe level for the system's
         video_forget_ended_opening();
-        std::fprintf(stderr, "launcher: the game ended while opening the graphics with the GPU driver %s: the system's\n", id.c_str());
+        Say("launcher: the game ended while opening the graphics with the GPU driver %s: the system's\n", id.c_str());
         SetGpuDriver("");
         GpuDriverNote("The game closed while opening the graphics with " + name + ", so it is back on the system driver.", true);
     }
@@ -982,7 +1002,7 @@ void ApplyInstalled() {
     }
     if (id.empty()) {
         if (!note.empty()) GpuDriverNote(note, true);
-        if (!note.empty()) std::fprintf(stderr, "launcher: GPU driver not installed: %s\n", note.c_str());
+        if (!note.empty()) Say("launcher: GPU driver not installed: %s\n", note.c_str());
         return;
     }
     ScanGpuDrivers();
@@ -997,7 +1017,7 @@ void ApplyInstalled() {
         GpuDriverNote("That driver package could not be read after it was unpacked.", true);
         return;
     }
-    std::fprintf(stderr, "launcher: GPU driver installed: %s (%s)\n", id.c_str(), name.c_str());
+    Say("launcher: GPU driver installed: %s (%s)\n", id.c_str(), name.c_str());
     SetGpuDriver(id);
     GpuDriverNote("Installed " + name + ". The game uses it from its next start.", false);
 }
@@ -1011,7 +1031,7 @@ void RemoveGpuDriver(const std::string& id) {
     }
     std::error_code e;
     fs::remove_all(GpuDriverRoot() / FromUtf8(id), e);
-    std::fprintf(stderr, "launcher: GPU driver %s removed%s\n", id.c_str(), e ? (": " + e.message()).c_str() : "");
+    Say("launcher: GPU driver %s removed%s\n", id.c_str(), e ? (": " + e.message()).c_str() : "");
     bool chosen;
     {
         std::scoped_lock lock{S.lock};
@@ -1051,7 +1071,7 @@ void ReadPlace() {
     char sd[4096];
     albw_android_sd_root(sd, sizeof sd);
     const std::string missing = albw_android_root_missing();
-    std::fprintf(stderr, "launcher: the user folder is on %s; SD card: %s%s%s\n", OnSd() ? "the SD card" : "the phone's storage",
+    Say("launcher: the user folder is on %s; SD card: %s%s%s\n", OnSd() ? "the SD card" : "the phone's storage",
                  sd[0] ? sd : "none", missing.empty() ? "" : "; the place chosen before is not there: ", missing.c_str());
     std::scoped_lock lock{S.lock};
     S.place_sd = sd;
@@ -1101,7 +1121,7 @@ void MovePlace() {
         S.dirty = true;
     }
     albw_settings_save();   // as they are now: they go with it, and nothing is written to the old place after
-    std::fprintf(stderr, "launcher: moving the user folder from %s to %s\n", Utf8(from).c_str(), Utf8(to).c_str());
+    Say("launcher: moving the user folder from %s to %s\n", Utf8(from).c_str(), Utf8(to).c_str());
     if (S.place_worker.joinable()) S.place_worker.join();
     S.place_worker = std::thread([from, to] {
         fs::path aside;
@@ -1117,7 +1137,7 @@ void MovePlace() {
         }
         std::string left;
         if (error.empty()) left = UserMove::Remove(from);
-        std::fprintf(stderr, "launcher: the move %s%s%s%s\n", error.empty() ? "is done" : "failed: ", error.c_str(),
+        Say("launcher: the move %s%s%s%s\n", error.empty() ? "is done" : "failed: ", error.c_str(),
                      aside.empty() ? "" : ("; a user folder already there was set aside as " + Utf8(aside)).c_str(),
                      left.empty() ? "" : ("; " + left).c_str());
         std::scoped_lock lock{S.lock};
@@ -1787,7 +1807,7 @@ void ChooseSaves() {
     const std::string chosen =
         SavesFromUserFolder ? Utf8(S.user) : BrowseFolder("Select the folder with your A Link Between Worlds saves");
     if (chosen.empty()) return;
-    std::fprintf(stderr, "launcher: saves: looking in %s\n", chosen.c_str());
+    Say("launcher: saves: looking in %s\n", chosen.c_str());
     {
         std::scoped_lock lock{S.lock};
         S.saves = Snapshot::Saves::Searching;
@@ -1809,7 +1829,7 @@ void ChooseSaves() {
         std::scoped_lock lock{S.lock};
         S.dirty = true;
         if (found.empty()) {
-            std::fprintf(stderr, "launcher: saves: none found\n");
+            Say("launcher: saves: none found\n");
             S.saves = Snapshot::Saves::Failed;
             S.saves_note = SavesFromUserFolder
                 ? "No A Link Between Worlds saves were found in the user folder. Copy the save folder of a Checkpoint or JKSM "
@@ -1820,7 +1840,7 @@ void ChooseSaves() {
             return;
         }
         const FoundSave& save = found.front();
-        std::fprintf(stderr, "launcher: saves: %d in %s (%zu found)\n", save.files, Utf8(save.folder).c_str(), found.size());
+        Say("launcher: saves: %d in %s (%zu found)\n", save.files, Utf8(save.folder).c_str(), found.size());
         S.saves = Snapshot::Saves::Confirm;
         S.saves_from = save.folder;
         S.saves_note.clear();
@@ -1851,7 +1871,7 @@ void ConfirmSaves() {
     recomp_saves_write_begin();   // (save sync reads the saves only once they are in place)
     const std::string error = ImportSaves(from, backup);
     recomp_saves_write_end();
-    std::fprintf(stderr, "launcher: saves: import from %s: %s\n", Utf8(from).c_str(), error.empty() ? "done" : error.c_str());
+    Say("launcher: saves: import from %s: %s\n", Utf8(from).c_str(), error.empty() ? "done" : error.c_str());
     if (error.empty()) recomp_saves_retry();   // save sync: the server asked again, with these saves as this device's
     std::scoped_lock lock{S.lock};
     S.saves = error.empty() ? Snapshot::Saves::Done : Snapshot::Saves::Failed;
@@ -2017,12 +2037,13 @@ bool Newer(const std::vector<int>& a, const std::vector<int>& b) {
 }
 
 fs::path UpdateFolder() { return S.user / "albw" / "update"; }
-void UpdateLog(const std::string& text) {
+void UpdateLog(const std::string& said) {
+    const std::string text = HideHome(said);
     std::error_code e;
     fs::create_directories(UpdateFolder().parent_path(), e);
     std::ofstream f(S.user / "albw" / "update.log", std::ios::binary | std::ios::app);
     f << text << "\n";
-    std::fprintf(stderr, "launcher: update: %s\n", text.c_str());
+    Say("launcher: update: %s\n", text.c_str());
 }
 void UpdateStatus(Snapshot::Update state, const std::string& note, float progress = -1.f) {
     std::scoped_lock lock{S.lock};
@@ -2137,7 +2158,7 @@ bool ReadOffer(const std::string& text, bool apply) {
     if (!version.empty() && (version[0] == 'v' || version[0] == 'V')) version.erase(0, 1);
     const bool installable = Installable();
     if (!apply) {   // (only one that Update now can put in place: a download page alone is not worth the launcher)
-        if (installable) std::fprintf(stderr, "launcher: A Link Between Screens %s waits (the last look found it)\n", version.c_str());
+        if (installable) Say("launcher: A Link Between Screens %s waits (the last look found it)\n", version.c_str());
         return installable;
     }
     std::string sha256 = best_asset->Str("digest");
@@ -2568,7 +2589,7 @@ std::string UnpackPack(const fs::path& zip, const fs::path& to) {
             s = e + 1;
         }
         if (!safe) {
-            std::fprintf(stderr, "[textures] %s: left out of the pack: %s\n", Pack().name, name.c_str());
+            Say("[textures] %s: left out of the pack: %s\n", Pack().name, name.c_str());
             continue;
         }
         if (method != 0 && method != 8) return "The download's zip uses a compression this can't unpack.";
@@ -2678,12 +2699,12 @@ void StartPackDownload(int variant) {
                     if (n) total = n;
                 }
             }
-            std::fprintf(stderr, "[textures] %s: downloading %s from download.henrikomagnifico.dev\n", pack.name,
+            Say("[textures] %s: downloading %s from download.henrikomagnifico.dev\n", pack.name,
                          Megabytes(total).c_str());
             if (!PackTool({curl, "-sSfL", "--retry", "2", "--connect-timeout", "30", "-o", Utf8(zip), pack.url}, zip, total)) {
                 return PackCanceled() ? "Canceled." : "The download failed. Check the internet connection.";
             }
-            std::fprintf(stderr, "[textures] %s: downloaded %s, unpacking\n", pack.name,
+            Say("[textures] %s: downloaded %s, unpacking\n", pack.name,
                          Megabytes(fs::file_size(zip, e)).c_str());
             PackStatus(1, "Unpacking", 0.f);
             if (const std::string why = UnpackPack(zip, unpacked); !why.empty()) return why;
@@ -2719,14 +2740,14 @@ void StartPackDownload(int variant) {
         const long seconds = static_cast<long>(
             std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count());
         if (error == "Canceled.") {
-            std::fprintf(stderr, "[textures] %s: canceled after %ld s\n", Pack().name, seconds);
+            Say("[textures] %s: canceled after %ld s\n", Pack().name, seconds);
             PackStatus(0, "");
         } else if (!error.empty()) {
-            std::fprintf(stderr, "[textures] %s: not installed (%ld s): %s\n", Pack().name, seconds, error.c_str());
+            Say("[textures] %s: not installed (%ld s): %s\n", Pack().name, seconds, error.c_str());
             PackStatus(3, error);
         } else {
-            std::fprintf(stderr, "[textures] %s: installed in mods/textures/%s/ (%ld s)\n", Pack().name, PackName, seconds);
-            if (pack_pending) std::fprintf(stderr, "[textures] %s: the pack in use: the new one takes its place at the next start\n", Pack().name);
+            Say("[textures] %s: installed in mods/textures/%s/ (%ld s)\n", Pack().name, PackName, seconds);
+            if (pack_pending) Say("[textures] %s: the pack in use: the new one takes its place at the next start\n", Pack().name);
             PackStatus(2, pack_pending ? "Downloaded: it takes the old one's place the next time the game starts." : "Installed: it's in the list above.");
             pack_pending = false;
         }
@@ -2768,7 +2789,7 @@ void ReportLog(const std::string& text) {
     fs::create_directories(S.user / "albw", e);
     std::ofstream f(S.user / "albw" / "report.log", std::ios::binary | std::ios::app);
     f << text << "\n";
-    std::fprintf(stderr, "report: %s\n", text.c_str());
+    Say("report: %s\n", text.c_str());
 }
 
 // The game's own session log ("alinkbetweenscreens_2026-11-22_17-58-50.log"); "" in the launcher, which writes none
@@ -3344,7 +3365,7 @@ void WriteDirect() {
             " <key>CFBundleIconFile</key><string>alinkbetweenscreens</string>\n"
             "</dict>\n</plist>\n";
         if (ReadText(plist) != info && !WriteText(plist, info)) {
-            std::fprintf(stderr, "launcher: could not write %s\n", Utf8(plist).c_str());
+            Say("launcher: could not write %s\n", Utf8(plist).c_str());
             return;
         }
         const fs::path icon = AppBundle() / "Contents" / "Resources" / "alinkbetweenscreens.icns",
@@ -3360,7 +3381,7 @@ void WriteDirect() {
         temp += ".new";
         if (!WriteText(temp, content)) {
             fs::remove(temp, e);
-            std::fprintf(stderr, "launcher: could not write %s\n", Utf8(path).c_str());
+            Say("launcher: could not write %s\n", Utf8(path).c_str());
             return;
         }
         fs::path old;
@@ -3378,10 +3399,10 @@ void WriteDirect() {
             std::error_code ignored;
             fs::remove(temp, ignored);
             if (!old.empty()) fs::rename(old, path, ignored);
-            std::fprintf(stderr, "launcher: could not write %s (%s)\n", Utf8(path).c_str(), e.message().c_str());
+            Say("launcher: could not write %s (%s)\n", Utf8(path).c_str(), e.message().c_str());
             return;
         }
-        std::fprintf(stderr, "launcher: wrote %s\n", Utf8(path).c_str());
+        Say("launcher: wrote %s\n", Utf8(path).c_str());
     }
     std::scoped_lock lock{S.lock};
 #ifdef __APPLE__
@@ -3463,7 +3484,7 @@ bool StartGame() {
         if (S.gpu_driver_option && !S.gpu_driver.empty()) args.push_back("--gpu-driver=" + S.gpu_driver);
     }
     {   // the app again, as the game (main.c starts its session's log there, user/logs); this process ends
-        std::fprintf(stderr, "launcher: starting the game\n");
+        Say("launcher: starting the game\n");
         std::vector<const char*> argv;
         for (std::size_t i = 1; i < args.size(); ++i) argv.push_back(args[i].c_str());
         albw_android_relaunch(static_cast<int>(argv.size()), argv.data());
@@ -3478,10 +3499,10 @@ bool StartGame() {
 #endif
     Child c;
     if (!Spawn(args, S.root, false, {}, false, c)) {
-        std::fprintf(stderr, "launcher: the game could not start (%s)\n", Utf8(ExePath()).c_str());
+        Say("launcher: the game could not start (%s)\n", Utf8(ExePath()).c_str());
         return false;
     }
-    std::fprintf(stderr, "launcher: started the game\n");
+    Say("launcher: started the game\n");
     albw_discord_hold(1);   // the game shows its own Discord presence
     std::scoped_lock lock{S.lock};
     S.game_process = c;
@@ -3653,7 +3674,7 @@ extern "C" void albw_pack_download(int start) {
     if (!start) { CancelPackDownload(); return; }
     const int variant = start == 2 ? 1 : 0;
     if (albw_pack_download_option() == 2) {
-        std::fprintf(stderr, "[textures] %s: its download opened in the browser\n", Packs[variant].name);
+        Say("[textures] %s: its download opened in the browser\n", Packs[variant].name);
         OpenPage(Packs[variant].url);
         return;
     }
@@ -3671,7 +3692,7 @@ extern "C" void albw_fps60_install(void) {}
 // The overlay's launcher actions (overlay_host.cpp)
 extern "C" void albw_launcher_action(int kind, const char* text) {
     using Kind = ALBW::OverlayAction::Kind;
-    std::fprintf(stderr, "launcher: action %d\n", kind);
+    Say("launcher: action %d\n", kind);
     switch (static_cast<Kind>(kind)) {
     case Kind::LauncherPlay: {
         bool ready;
@@ -3846,7 +3867,7 @@ void Setup(bool own_log = true) {
 #endif
         setvbuf(stderr, nullptr, _IONBF, 0);
     }
-    std::fprintf(stderr, "launcher: A Link Between Screens %s, user folder %s\n", ALBW_NATIVE_VERSION, HideHome(Utf8(S.user)).c_str());
+    Say("launcher: A Link Between Screens %s, user folder %s\n", ALBW_NATIVE_VERSION, HideHome(Utf8(S.user)).c_str());
 #ifdef _WIN32
     _putenv("PYTHONUNBUFFERED=1"); _putenv("PYTHONUTF8=1"); _putenv("PYTHONDONTWRITEBYTECODE=1");
     _putenv("PYTHONHOME="); _putenv("PYTHONPATH=");
@@ -3920,7 +3941,7 @@ int Launcher() {
     video_option("layout", "single");
     video_option("renderer", file.String("native", "renderer", "auto").c_str());   // the launcher's window too
     if (video_init(3)) {
-        std::fprintf(stderr, "launcher: no window (Vulkan or OpenGL 3.3 is needed)\n");
+        Say("launcher: no window (Vulkan or OpenGL 3.3 is needed)\n");
         video_explain(Utf8(S.user / "launcher.log").c_str());
         return 1;
     }
@@ -3930,7 +3951,7 @@ int Launcher() {
         S.gpu_driver_option = video_gpu_vendor() == 0x5143;
         S.dirty = true;
     }
-    std::fprintf(stderr, "launcher: GPU driver for the game: %s\n", !S.gpu_driver_option ? "the system's (not an Adreno GPU)"
+    Say("launcher: GPU driver for the game: %s\n", !S.gpu_driver_option ? "the system's (not an Adreno GPU)"
                  : S.gpu_driver.empty() ? "the system's" : S.gpu_driver.c_str());
 #endif
     Publish();
@@ -3952,7 +3973,7 @@ int Launcher() {
             SDL_PumpEvents();
             const int code = Poll(S.game_process, false);
             if (code == -1) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue; }
-            std::fprintf(stderr, "launcher: the game ended (%d)\n", code);
+            Say("launcher: the game ended (%d)\n", code);
             {
                 std::scoped_lock lock{S.lock};
                 Close(S.game_process);
@@ -3967,7 +3988,7 @@ int Launcher() {
             // time, a second window to close (the user: "it seems like 2 versions of the game open? Like the launcher
             // and game").
             if (code == 0) {
-                std::fprintf(stderr, "launcher: the game was closed: the launcher closes too\n");
+                Say("launcher: the game was closed: the launcher closes too\n");
                 std::scoped_lock lock{S.lock};
                 S.quit = true;
                 continue;
@@ -4027,12 +4048,12 @@ int Launcher() {
     video_shutdown();
 #ifdef __ANDROID__
     if (S.place_restart) {   // moved: the launcher again, in its new place
-        std::fprintf(stderr, "launcher: starting again in the new place\n");
+        Say("launcher: starting again in the new place\n");
         albw_android_relaunch(0, nullptr);
     }
 #endif
     if (!S.restart_into.empty()) {   // an update: its program, in this one's place (its launcher, Skip the launcher or not)
-        std::fprintf(stderr, "launcher: starting %s\n", Utf8(S.restart_into).c_str());
+        Say("launcher: starting %s\n", Utf8(S.restart_into).c_str());
 #ifdef _WIN32
         Child c;
         if (Spawn({Utf8(S.restart_into), "--launcher"}, S.restart_into.parent_path(), false, {}, false, c)) Close(c);
@@ -4040,7 +4061,7 @@ int Launcher() {
         unsetenv("LD_LIBRARY_PATH");   // this AppImage's libraries; the new one sets its own
         const std::string path = Utf8(S.restart_into);
         execl(path.c_str(), path.c_str(), "--launcher", static_cast<char*>(nullptr));
-        std::fprintf(stderr, "launcher: could not start the new version\n");
+        Say("launcher: could not start the new version\n");
 #endif
     }
     return 0;
@@ -4063,12 +4084,12 @@ int PlayWithoutLauncher(const char* how) {
         ready = !S.game.empty() && S.game_note.empty() && S.code == Code::Ready;
     }
     if (!ready) {
-        std::fprintf(stderr, "launcher: the game cannot start yet (the game file or the native code): the launcher\n");
+        Say("launcher: the game cannot start yet (the game file or the native code): the launcher\n");
         return Launcher();
     }
     const bool own_updates = !UnderRecompLauncher();   // (RecompLauncher brings each release itself)
     if (own_updates && UpdateWaiting()) {
-        std::fprintf(stderr, "launcher: a newer release to install: the launcher\n");
+        Say("launcher: a newer release to install: the launcher\n");
         return Launcher();
     }
     started_by = how;
@@ -4079,7 +4100,7 @@ int PlayWithoutLauncher(const char* how) {
     for (;;) {
         if (!StartGame()) break;
         code = Poll(S.game_process, true);
-        std::fprintf(stderr, "launcher: the game ended (%d)\n", code);
+        Say("launcher: the game ended (%d)\n", code);
         {
             std::scoped_lock lock{S.lock};
             Close(S.game_process);
@@ -4091,11 +4112,11 @@ int PlayWithoutLauncher(const char* how) {
     if (code != 0 && code != ALBW_EXIT_LAUNCHER && !own_updates) {
         // RecompLauncher's Play: the game's error is its exit code, for RecompLauncher's crash report (with the
         // newest log of recomplauncher.json's folders.logs), not this launcher's window, which it would wait for
-        std::fprintf(stderr, "launcher: the game ended with an error: its code to RecompLauncher\n");
+        Say("launcher: the game ended with an error: its code to RecompLauncher\n");
         return code;
     }
     if (code != 0) {   // (the launcher takes over the look at the releases: Launcher joins it)
-        std::fprintf(stderr, "launcher: %s: the launcher\n", code == ALBW_EXIT_LAUNCHER ? "the game's Quit to the launcher"
+        Say("launcher: %s: the launcher\n", code == ALBW_EXIT_LAUNCHER ? "the game's Quit to the launcher"
                                                                                    : "the game ended with an error");
         return Launcher();
     }
@@ -4122,7 +4143,7 @@ extern "C" int albw_launcher_main(int may_skip) {
     Setup();
 #ifndef __ANDROID__   // (the app's launcher and game are each a start of the app: android.c)
     if (may_skip && SkipLauncher()) {
-        std::fprintf(stderr, "launcher: Skip the launcher is on: the game at once (alinkbetweenscreens --launcher opens the launcher)\n");
+        Say("launcher: Skip the launcher is on: the game at once (alinkbetweenscreens --launcher opens the launcher)\n");
         return PlayWithoutLauncher("skip");
     }
 #else
@@ -4141,11 +4162,11 @@ extern "C" int albw_launcher_direct(const char* game, int extra_count, char** ex
     if (game && *game) {
         const std::string path = Trim(game);
         if (Trim(ReadText(S.user / "albw" / "game-path.txt")) != path) WriteText(S.user / "albw" / "game-path.txt", path + "\n");
-        std::fprintf(stderr, "launcher: the direct start (--direct), the game file given: %s%s\n", HideHome(path).c_str(),
+        Say("launcher: the direct start (--direct), the game file given: %s%s\n", HideHome(path).c_str(),
                      UnderRecompLauncher() ? " (RecompLauncher's Play)" : "");
         return PlayWithoutLauncher(UnderRecompLauncher() ? "recomplauncher" : "direct");
     }
-    std::fprintf(stderr, "launcher: the direct start (--direct)\n");
+    Say("launcher: the direct start (--direct)\n");
     return PlayWithoutLauncher("direct");
 }
 
@@ -4159,7 +4180,7 @@ extern "C" int albw_launcher_direct(const char* game, int extra_count, char** ex
 extern "C" int albw_launcher_prepare(const char* game, const char* done) {
     Setup(false);
     preparing = true;
-    std::fprintf(stderr, "launcher: the prepare step (--prepare)%s\n", UnderRecompLauncher() ? ", for RecompLauncher" : "");
+    Say("launcher: the prepare step (--prepare)%s\n", UnderRecompLauncher() ? ", for RecompLauncher" : "");
     const auto say = [](const std::string& line) {
         std::printf("%s\n", HideHome(line).c_str());
         std::fflush(stdout);
@@ -4182,7 +4203,7 @@ extern "C" int albw_launcher_prepare(const char* game, const char* done) {
     }
     Status("Checking your game file");
     if (const std::string why = CheckGame(path); !why.empty()) {
-        std::fprintf(stderr, "launcher: the game file %s: %s\n", HideHome(path).c_str(), why.c_str());
+        Say("launcher: the game file %s: %s\n", HideHome(path).c_str(), why.c_str());
         say("wrong-input game " + why);
         return 1;
     }
@@ -4190,14 +4211,14 @@ extern "C" int albw_launcher_prepare(const char* game, const char* done) {
     {
         std::scoped_lock lock{S.lock};
         if (S.code == Code::Ready) {
-            std::fprintf(stderr, "launcher: the native code is this version's: nothing to build\n");
+            Say("launcher: the native code is this version's: nothing to build\n");
             return finished("Already built");
         }
     }
     const auto started = std::chrono::steady_clock::now();
     const std::string error = Build(path, false);
     if (!error.empty()) {
-        std::fprintf(stderr, "launcher: the build failed: %s\n", HideHome(error).c_str());
+        Say("launcher: the build failed: %s\n", HideHome(error).c_str());
         say("The build's log: " + Utf8(S.user / "albw" / "recomp-build.log"));
         say(error);
         return 1;
@@ -4216,6 +4237,6 @@ extern "C" int albw_launcher_prepare(const char* game, const char* done) {
         }
     }
     const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count();
-    std::fprintf(stderr, "launcher: built in %lld s\n", static_cast<long long>(seconds));
+    Say("launcher: built in %lld s\n", static_cast<long long>(seconds));
     return finished("Built in " + std::to_string(seconds / 60) + " min " + std::to_string(seconds % 60) + " s");
 }

@@ -17,8 +17,8 @@
 //     destructors (that heap current) and the block given back;
 //   - once a frame, at the start of the game's frame (the framework's frame function its main loop 0x49AD58 calls each frame, on the game's main thread): the areas
 //     wanted are those of the current course whose square reaches into the view around Link, nearest first, at most 8;
-//     one is loaded a frame; all go at once when the course changes or a scene change is pending, before the game takes
-//     its area down. The slots are kept in the block (so a save state brings back the slots its models are in).
+//     one is loaded a frame; all go at once when the course changes or, with a scene change pending, once the game's fade
+//     has hidden them, before it takes its area down. The slots are kept in the block (so a save state brings back the slots its models are in).
 // The game's own models win where both draw (pica_vk.c: a draw whose vertices are in the block is pushed back in depth),
 // so the neighbours only fill what would be the sky.
 // PWR_ALBW_NEIGHBOURS=0: off; PWR_ALBW_NEIGHBOUR_LOG=1: what is wanted and loaded, each change.
@@ -48,6 +48,7 @@ uint32_t k_region_state(uint32_t addr);
 void k_add_region(uint32_t base, uint32_t size, uint32_t perm, uint32_t state);
 int k_region_list(uint32_t* base, uint32_t* size, uint32_t* state, int max);
 unsigned albw_state_loads(void);   // state.c
+float pica_fade(void);             // pica.c: how far the game has faded the top screen to black
 }
 
 namespace P = ALBW::Presentation;
@@ -654,6 +655,13 @@ void FrameHook(CPU* c) {
     if (dbg > 0 && frame_no % 600 == 1)
         std::fprintf(stderr, "albw: neighbours: frame %u: course %d scene %d pending %d, view %.2f x %.2f, areas %d\n", frame_no, course,
                      have ? static_cast<int32_t>(rd32(sm + SmScene)) : -9, pending, out, wide, areas_state.load());
+    // leaving the area (through a door, with Irene, a minigame's): the land stays till the game's fade has hidden it. The game
+    // takes the area down some 14 frames after the screen is black; taken away as soon as the change was pending, the land
+    // round the area went to the sky's blue for the whole fade, and for a door's opening before it (2026-12-12)
+    static unsigned leaving_since = 0;
+    const bool leaving = have && (course == 0 || course == 1) && pending != -1 && !batting && !P::original.load(std::memory_order_relaxed);
+    if (!leaving) leaving_since = frame_no;
+    else if (pica_fade() < .95f && frame_no - leaving_since < 120) return;
     if (!on) { FreeAll(at, "off the overworld, a scene change, Octoball Derby, or the 3DS's view"); return; }
     if (areas_state.load() == 0 && !areas_state.exchange(1)) std::thread(ReadAreas).detach();
     if (areas_state.load() != 2) return;
