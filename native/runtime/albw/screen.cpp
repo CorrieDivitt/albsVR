@@ -616,14 +616,34 @@ std::atomic<bool> bell_row{false}, bell_row_now{false};
 // (the map's own row of buttons, its plates each narrower than 200 pixels, drawn in the last frame: the map itself, where
 // B puts the touch screen away; elsewhere with it up (Irene's weathervane map: a Cancel bar across) B is the game's)
 std::atomic<bool> map_row{false}, map_row_now{false};
+// Irene's map of the weathervanes (the bell), told by its weathervane buttons (the game's layouts Gm_WarpBtnD and L: their
+// five pictures, Lorule's and Hyrule's): the row at its bottom is its own (Cancel; a place touched, Cancel and the button
+// that flies there, as narrow as the map's own row: taken for that, they were left out, and B put the whole touch screen
+// away), and its last two pictures, a shine, come only once a place is chosen: the touch screen is put away then
+// (albw_injected_touch; it lay over Irene and stayed up where she landed: 2026-12-12, the user).
+constexpr uint32_t kWarpButton[6] = {0xced19793, 0x1a3b2f42, 0x5c06b467, 0x81a4543d, 0x59afb475, 0xe65898eb};
+constexpr uint32_t kWarpShine[4] = {0x7496ddcc, 0xcff821d2, 0x6a178bc3, 0x24f3c841};
+bool WarpChosen() {
+    if (FrameKind() != FramePlay) return false;
+    std::lock_guard<std::mutex> g(keys_lock);
+    for (const uint32_t k : kWarpShine) if (HasKey(k)) return true;
+    return false;
+}
+bool WarpMap() {
+    if (WarpChosen()) return true;
+    std::lock_guard<std::mutex> g(keys_lock);
+    for (const uint32_t k : kWarpButton) if (HasKey(k)) return true;
+    return false;
+}
+bool MapRow() { return map_row.load(std::memory_order_relaxed) && !WarpMap(); }
 bool BellMoved() {
-    return bell_row.load(std::memory_order_relaxed) && MapPanelShown() && !P::original.load(std::memory_order_relaxed);
+    return bell_row.load(std::memory_order_relaxed) && MapPanelShown() && !WarpMap() && !P::original.load(std::memory_order_relaxed);
 }
 // The map's own row of buttons (Gear, Items, the bell once Irene gives it) left out with the map pulled up over the view:
 // LT, RT and Back do what they do (until 2026-12-10 only with the bell there: before it, Gear and Items showed under the
 // map, the user's state). Not the weathervanes' map's Cancel bar (not the map's row: map_row).
 bool MapRowHidden() {
-    return (map_row.load(std::memory_order_relaxed) || bell_row.load(std::memory_order_relaxed)) && MapPanelShown() &&
+    return (map_row.load(std::memory_order_relaxed) || bell_row.load(std::memory_order_relaxed)) && MapPanelShown() && !WarpMap() &&
            !P::original.load(std::memory_order_relaxed);
 }
 // The Items and Gear screens beside their description (2026-12-09, the user's clip at 1:37 and 1:43: the description,
@@ -1151,10 +1171,14 @@ extern "C" int albw_injected_touch(uint32_t* buttons, int* x, int* y) {
         if (zl_tap) {
             shown = !shown;
             std::fprintf(stderr, "[input] the touch screen %s (ZL: the pad's Back)\n", shown ? "pulled up" : "put away");
-        } else if (shown && back && !b_was && map_row.load(std::memory_order_relaxed)) {
+        } else if (shown && back && !b_was && MapRow()) {
             shown = false;
             b_held = true;
             std::fprintf(stderr, "[input] the touch screen put away (B)\n");
+        }
+        if (shown && WarpChosen()) {
+            shown = false;
+            std::fprintf(stderr, "[input] the touch screen put away (a weathervane chosen: Irene flies there)\n");
         }
         map_panel = shown;
     }
@@ -1222,7 +1246,7 @@ extern "C" int albw_injected_touch(uint32_t* buttons, int* x, int* y) {
     // first hours' layout and the later one, where Irene's bell is left of them)
     static bool l_was, r_was;
     const bool l = (b & (1u << 9)) != 0, r = (b & (1u << 8)) != 0;
-    const bool own_map = map_row.load(std::memory_order_relaxed);   // (the map itself: not Irene's weathervane map)
+    const bool own_map = MapRow();   // (the map itself: not Irene's weathervane map)
     if (modal && own_map && ((l && !l_was) || (r && !r_was))) {
         tap_x = l && !l_was ? 112 : 240;
         tap_y = 225;
