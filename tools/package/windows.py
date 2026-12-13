@@ -24,7 +24,14 @@ def main():
     exe = build / 'albs.exe'
     if not exe.is_file():
         sys.exit(f'{exe}: build it first (cmake -S native -B build -G Ninja; cmake --build build -j 8)')
-    version = re.search(r'set\(ALBW_NATIVE_VERSION "([^"]+)"\)', (ROOT / 'native/CMakeLists.txt').read_text()).group(1)
+    cmake = (ROOT / 'native/CMakeLists.txt').read_text()
+    version = re.search(r'set\(ALBW_NATIVE_VERSION "([^"]+)"\)', cmake).group(1)
+    # the releases it looks for updates in: 0.0.1 to 0.0.3 asked another repository (a stale build folder's), and no
+    # Windows player was ever offered an update
+    repo = re.search(r'set\(ALBW_UPDATE_REPO "([^"]+)"\)', cmake).group(1)
+    asked = set(re.findall(rb'api\.github\.com/repos/([\w.-]+/[\w.-]+)/releases', exe.read_bytes()))
+    if asked != {repo.encode()}:
+        sys.exit(f'{exe}: looks for updates in {sorted(a.decode() for a in asked)}, not {repo} (a stale build folder?)')
     name = f'alinkbetweenscreens-{version}-windows-x64'
     out = ROOT / 'dist' / name
     if out.exists():
