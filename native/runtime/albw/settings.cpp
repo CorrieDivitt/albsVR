@@ -15,6 +15,8 @@
 #include "albw/overlay.h"
 #include "albw/presentation.h"
 
+std::string AlbwHideHome(const std::string& s);   // launcher.cpp: the home folder as ~ or %USERPROFILE% (launcher.log has no log writer to hide it)
+
 namespace ALBW {
 
 void PlayerSettings::Load(const std::string& path) {
@@ -199,7 +201,7 @@ void PlayerSettings::Save(const std::string& path) const {
     number("custom_frame_rate", custom_frame_rate);
     flag("custom_wide_culling", custom_wide_culling);
     flag("custom_power_saving", custom_power_saving);
-    if (!file.Save()) std::fprintf(stderr, "albw: could not write %s\n", path.c_str());
+    if (!file.Save()) std::fprintf(stderr, "albw: could not write %s\n", AlbwHideHome(path).c_str());
 }
 
 } // namespace ALBW
@@ -215,7 +217,7 @@ extern "C" int albw_settings_load(const char* path) {
     ALBW::PlayerSettings p;
     if (f) p.Load(settings_path);
     ALBW::GetOverlay().SetPlayerSettings(p);   // publishes them (presentation, extras, frame rate)
-    std::fprintf(stderr, "albw: settings %s%s (extras %#x)\n", path ? path : "(none)", f ? "" : " not found, defaults",
+    std::fprintf(stderr, "albw: settings %s%s (extras %#x)\n", path ? AlbwHideHome(path).c_str() : "(none)", f ? "" : " not found, defaults",
                  ALBW::Cheats::enabled.load());
     if (f) log_settings_file(path);   // all of them, for the log (log.c)
     return f ? 0 : -1;

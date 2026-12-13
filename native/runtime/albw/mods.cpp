@@ -26,6 +26,8 @@ extern char** environ;
 
 namespace fs = std::filesystem;
 
+std::string AlbwHideHome(const std::string& s);   // launcher.cpp: the home folder as ~ or %USERPROFILE% (launcher.log)
+
 namespace NativeMods {
 
 fs::path P(const std::string& s) {
@@ -93,7 +95,7 @@ void Write(const char* group, const std::vector<Item>& items) {
     AlbwIni::File file(settings);
     file.SetList(group, "order", order);
     file.SetList(group, "disabled", disabled);
-    if (!file.Save()) std::fprintf(stderr, "albw: could not write %s\n", settings.c_str());
+    if (!file.Save()) std::fprintf(stderr, "albw: could not write %s\n", AlbwHideHome(settings).c_str());
 }
 
 template <typename Item>
@@ -445,7 +447,7 @@ void Boot(bool packs_given) {
     booted_mods.clear();
     for (const auto& mod : GameMods()) {
         if (!mod.enabled || mod.path.empty()) continue;
-        std::fprintf(stderr, "albw: game mod %s\n", mod.path.c_str());
+        std::fprintf(stderr, "albw: game mod %s\n", AlbwHideHome(mod.path).c_str());
         booted_mods.push_back(mod.path);
         randomizer |= IsRandomizer(mod);
     }
