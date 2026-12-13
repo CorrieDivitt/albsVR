@@ -100,7 +100,7 @@ void pica_eye_transfer(uint32_t out_dim) {
     }
 }
 static void pica_order_draw(void);
-static void pica_overlay_draw_note(void);
+static void pica_overlay_draw_note(int indexed);
 /* the touch screen's menu being drawn again into the top screen (pica_sw.c: its draws are placed already) */
 static int overlay_replaying;
 int pica_overlay_replaying(void) { return overlay_replaying; }
@@ -178,7 +178,7 @@ static void write_reg(uint32_t id, uint32_t value, uint32_t mask) {
         if (tfog && (regs[0x107] & 1)) { regs[0x0E0] = (regs[0x0E0] & ~7u) | 5; regs[0x0E1] = 0x0000ff; }   /* depth-tested (3D) draws only */
         if (tst) { regs[0x105] = 1 | 2 << 4 | 0xffu << 8 | 0u << 16 | 0xffu << 24; regs[0x106] = 3u << 8; }
         pica_order_draw();
-        pica_overlay_draw_note();
+        pica_overlay_draw_note(id == 0x22F);
         if (pica_right_eye_skip()) { eye_count[1]++; goto skipped; }   /* the right eye, which only stereoscopic 3D shows */
         if (f24(regs[0x043]) == 200.f && !g_fi_replaying && !pica_overlay_replaying()) eye_count[0]++;
         if (!overlay_replaying && !ov_under_done[g_fi_replaying ? 1 : 0]) overlay_under_dim(id == 0x22F);
@@ -389,6 +389,7 @@ static void rec_push(uint32_t id, uint32_t value, uint32_t mask) {
    key (FNV-1a), the frame's keys kept (at most 64); screen.cpp decides from them which screen it is (albw_overlay_frame).
    Content, not addresses: the same for every player and session. PWR_ALBW_OVSIG=1 logs a frame's keys when they change. */
 static uint32_t sig_cur[64], sig_ready[64]; static int sig_cur_n, sig_ready_n;
+static int sig_covered;   /* the touch screen's last draw is a solid black over all of it: nothing drawn there shows */
 static uint32_t tex_key(void) {
     if (!(regs[0x080] & 1)) return 0;
     static const uint8_t bits[16] = { 32, 24, 16, 16, 16, 16, 16, 8, 8, 8, 4, 4, 4, 8, 0, 0 };
@@ -404,13 +405,16 @@ static uint32_t tex_key(void) {
     return hsh ? hsh : 1;
 }
 uint32_t pica_tex_key(void) { return tex_key(); }   /* (pica_sw.c: the top screen's draws left out by their texture) */
-static void pica_overlay_draw_note(void) {
+static void pica_overlay_draw_note(int indexed) {
     if (overlay_replaying || g_fi_replaying) return;
-    if (rec_on && sig_cur_n < 64) {
+    if (rec_on) {
         const uint32_t k = tex_key();
+        extern int pica_touch_cover_draw(int indexed);
+        if (k != 0xdc38d7a7u) sig_covered = 0;
+        else if (pica_touch_cover_draw(indexed)) sig_covered = 1;   /* (a dim after it changes nothing) */
         int seen = 0;
         for (int i = 0; i < sig_cur_n; i++) seen |= sig_cur[i] == k;
-        if (k && !seen) sig_cur[sig_cur_n++] = k;
+        if (k && !seen && sig_cur_n < 64) sig_cur[sig_cur_n++] = k;
     }
     const uint32_t fh = ((regs[0x11E] >> 12) & 0x3ff) + 1, fw = regs[0x11E] & 0x7ff;
     if (fw == 240 && fh == 400 && !rec_on) { top_fb[0] = regs[0x116]; top_fb[1] = regs[0x117]; top_fb[2] = regs[0x11C]; top_fb[3] = regs[0x11D]; top_fb[4] = regs[0x11E]; top_fb_ok = 1; }
@@ -1145,7 +1149,7 @@ void pica_overlay_transfer(uint32_t in, uint32_t in_dim, uint32_t out_dim) {
         left_eye_next = 0; after_right = !left_eye && !eyes_by_touch();
         rec_on = 1; rec_n = 0; rec_draws = 0;   /* the touch screen's writes come next (after the right eye's, if any) */
         touch_used = 0;
-        sig_cur_n = 0;
+        sig_cur_n = sig_covered = 0;
     } else {   /* the touch screen: its writes since the last top transfer are its frame */
         if (rec_on && rec_draws) {
             RecWrite *t = rec_ready; size_t tc = rec_ready_cap;
@@ -1173,9 +1177,9 @@ void pica_overlay_transfer(uint32_t in, uint32_t in_dim, uint32_t out_dim) {
                 fprintf(stderr, "\n");
             }
             memcpy(sig_ready, sig_cur, sizeof sig_cur); sig_ready_n = sig_cur_n;
-            albw_overlay_textures(sig_ready, sig_ready_n);
+            albw_overlay_textures(sig_ready, sig_ready_n, sig_covered);
         }
-        sig_cur_n = 0;
+        sig_cur_n = sig_covered = 0;
         rec_on = 0; rec_n = 0; rec_draws = 0;
         if (g_pica_eye_log && !after_right && left_eye_next) fprintf(stderr, "eyes: the touch screen's picture after a draw taken for a new frame's\n");
         left_eye_next = 1; after_right = 0;
@@ -1188,7 +1192,7 @@ int pica_touch_viewport(void) { return f24(regs[0x041]) == 120.f && f24(regs[0x0
 static void top_frame_begins(void) {
     if (f24(regs[0x041]) != 120.f || f24(regs[0x043]) != 200.f || (regs[0x11E] & 0x7ff) != 240 || ((regs[0x11E] >> 12) & 0x3ff) + 1 != 400) return;
     after_right = 0; left_eye_next = 1;
-    rec_on = 0; rec_n = 0; rec_draws = 0; sig_cur_n = 0;
+    rec_on = 0; rec_n = 0; rec_draws = 0; sig_cur_n = sig_covered = 0;
     { extern unsigned g_pica_ui_frame; g_pica_ui_frame++; }
     if (!g_frames_no_touch++) fprintf(stderr, "pica: the game leaves its touch screen out of a frame when it falls behind (its menus stay from the frame before)\n");
 }

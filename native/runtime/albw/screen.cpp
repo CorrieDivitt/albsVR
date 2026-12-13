@@ -96,6 +96,7 @@ float last_top[4];   // the view's place in the window as last laid out (albw_pa
 std::mutex keys_lock;
 uint32_t frame_keys[64];
 int frame_key_count;
+bool frame_covered;   // (solid black over all of it, drawn last: pica.c pica_touch_cover_draw)
 
 // In play the touch screen holds the map in its scroll (its frame's pieces), the rupees, the pins, the zoom, the B
 // button's slot and the Gear and Items buttons. Its scroll's pieces are drawn there only.
@@ -115,11 +116,21 @@ constexpr uint32_t kStoryCanvas = 0x41fec81d;
 // new game's opening, 2026-12-09: a black box over the middle of the view)
 constexpr uint32_t kBlankFill = 0xdc38d7a7;
 
-enum Frame { FrameNone, FramePlay, FrameTitle, FrameMenu, FrameStory };
+// Play with nothing on the touch screen to use (FrameGame): not a menu, though it is none of play's screens either.
+// - Octoball Derby's (the game's layout Gm_StadiumB, its only one on the touch screen): a card that says what the stick does
+//   ("Stance"; its picture SlidePadCaption, 64x128 ETC1A4, in no other layout: its key as the game loads it, either way
+//   round), up for the whole minigame. Taken for a menu, it covered the view (2026-12-12, issue #7). Now it is a small hint in
+//   the view's corner (CardShown, below).
+// - a screen painted over in solid black with something left under it: the cucco minigame's, whose map's marker of Link is
+//   still drawn first. Taken for a menu, the black covered the view (2026-12-12, the user's state).
+constexpr uint32_t kStanceCard[2] = {0x823d81bf, 0x1ab1c1bf}, kFilePlate = 0xe165542a;
+
+enum Frame { FrameNone, FramePlay, FrameTitle, FrameMenu, FrameStory, FrameGame };
 Frame FrameKind() {
     std::lock_guard<std::mutex> g(keys_lock);
     if (frame_key_count <= 0) return FrameNone;
     int play = 0, other = 0, blank = 0, story = 0;
+    bool card = false, files = false;
     for (int i = 0; i < frame_key_count; i++) {
         const uint32_t k = frame_keys[i];
         bool known = false;
@@ -127,12 +138,22 @@ Frame FrameKind() {
         for (uint32_t p : kPlayKeys) if (p == k) { play++; known = true; }
         if (k == kBlankFill) { blank++; known = true; }
         if (k == kStoryCanvas) { story++; known = true; }
+        card |= k == kStanceCard[0] || k == kStanceCard[1];
+        files |= k == kFilePlate;
         if (!known && k != kTitleBackdrop && k != kFont) other++;
     }
     if (play >= 3) return FramePlay;
     if (blank == frame_key_count) return FrameNone;   // (nothing shown there)
     if (!other) return story ? FrameStory : FrameTitle;
+    if (card) return FrameGame;
+    if (frame_covered) return files ? FrameNone : FrameGame;   // (the file select faded out: not play)
     return FrameMenu;
+}
+// Octoball Derby's card on the touch screen (not faded out)
+bool CardShown() {
+    if (P::original.load(std::memory_order_relaxed) || FrameKind() != FrameGame) return false;
+    std::lock_guard<std::mutex> g(keys_lock);
+    return !frame_covered;
 }
 
 // ---- the map: the touch screen in play, pulled up over the view ----
@@ -281,7 +302,10 @@ extern "C" int albw_panel_touch(float mx, float my, float ww, float wh, int* fx,
     return 1;
 }
 // In play: the map not pulled up, no menu over the view, the settings closed (video.c's mouse: nothing to touch)
-extern "C" int albw_world_in_play(void) { return FrameKind() == FramePlay && !OverlayShown() && !albw_overlay_visible(); }
+extern "C" int albw_world_in_play(void) {
+    const Frame k = FrameKind();
+    return (k == FramePlay || k == FrameGame) && !OverlayShown() && !albw_overlay_visible();
+}
 extern "C" int albw_beams_held(void) { return 0; }
 extern "C" int albw_menu_live(void) { return 0; }
 
@@ -308,12 +332,13 @@ extern "C" void albw_compose(const uint8_t* bottom, double now_s, unsigned butto
     {   // the log: where the player is, on each change, after it has held for half a second
         static int shown = -1, pending = -1;
         static double since;
-        const int where = kind == FramePlay ? (MapPanelShown() ? 1 : 0) : kind == FrameMenu ? 2 : kind == FrameTitle ? 3 : kind == FrameStory ? 5 : 4;
+        const int where = kind == FramePlay ? (MapPanelShown() ? 1 : 0) : kind == FrameMenu ? 2 : kind == FrameTitle ? 3 : kind == FrameStory ? 5 : kind == FrameGame ? 6 : 4;
         if (where != pending) { pending = where; since = now_s; }
         if (pending != shown && now_s - since >= .5) {
             static const char* const names[] = {"in play", "in play, the map pulled up", "a menu on the touch screen",
                                                 "the title", "elsewhere (nothing on the touch screen)",
-                                                "the story in paintings (its text in the view)"};
+                                                "the story in paintings (its text in the view)",
+                                                "in play, nothing to use on the touch screen (a minigame)"};
             shown = pending;
             std::fprintf(stderr, "[state] %s\n", names[shown]);
         }
@@ -321,7 +346,7 @@ extern "C" void albw_compose(const uint8_t* bottom, double now_s, unsigned butto
             static unsigned loads = 0;
             if (loads != albw_state_loads()) { loads = albw_state_loads(); phase = PhaseGame; }   // (a state: in the game)
             if (kind == FrameTitle || kind == FrameStory) phase = PhaseTitle;
-            else if (kind == FramePlay) phase = PhaseGame;
+            else if (kind == FramePlay || kind == FrameGame) phase = PhaseGame;
             else if (kind == FrameMenu) { int title = PhaseTitle; phase.compare_exchange_strong(title, PhaseFiles); }
         }
     }
@@ -353,8 +378,9 @@ extern "C" void albw_compose(const uint8_t* bottom, double now_s, unsigned butto
     // touch screen for them), and plays with the game's layout in play. The button symbols follow the menus' layout in
     // the menus only: a dialog over play names play's buttons ("Swing it with (B)": the sword is play's B, a PlayStation
     // pad's Cross; it showed Circle, the menus' back, 2026-12-10, the user at Dampe's)
-    const int menu = kind != FramePlay || OverlayShown() || Dimmed();
-    albw_buttons_state(menu, (kind != FramePlay && !ItemGoingIn()) || OverlayShown());
+    const bool play = kind == FramePlay || kind == FrameGame;
+    const int menu = !play || OverlayShown() || Dimmed();
+    albw_buttons_state(menu, (!play && !ItemGoingIn()) || OverlayShown());
     float top[4];
     Layout(ww, wh, top);
     std::memcpy(last_top, top, sizeof top);
@@ -391,12 +417,12 @@ namespace { std::atomic<int> overlay_menu{0}; }
 extern "C" void albw_overlay_menu_set(int on) { overlay_menu.store(on, std::memory_order_relaxed); }
 extern "C" int albw_overlay_menu_shown(void) { return overlay_menu.load(std::memory_order_relaxed); }
 namespace {
-// (the title's prompt and the story's text are drawn the same way, but there is nothing on them to touch: no pointer, the
-// mouse touches nothing)
+// (the title's prompt, the story's text and a minigame's hint are drawn the same way, but there is nothing on them to touch:
+// no pointer, the mouse touches nothing)
 bool OverlayShown() {
     if (!overlay_menu.load(std::memory_order_relaxed)) return false;
     const Frame k = FrameKind();
-    return k != FrameTitle && k != FrameStory;
+    return k != FrameTitle && k != FrameStory && k != FrameGame;
 }
 }
 
@@ -410,8 +436,9 @@ extern "C" void albw_ui_edges(float* ex, float* ey) {
 }
 
 // pica.c: the touch screen's frame, told by its textures' keys
-extern "C" void albw_overlay_textures(const uint32_t* keys, int count) {
+extern "C" void albw_overlay_textures(const uint32_t* keys, int count, int covered) {
     std::lock_guard<std::mutex> g(keys_lock);
+    frame_covered = covered != 0;
     frame_key_count = std::min(count, 64);
     std::memcpy(frame_keys, keys, sizeof(uint32_t) * static_cast<size_t>(frame_key_count));
     static const bool log = std::getenv("PWR_ALBW_FRAMEKEYS") != nullptr;   // (a test: the touch screen's keys when they change)
@@ -441,6 +468,7 @@ extern "C" int albw_overlay_wanted(void) {
     case FrameMenu: return ItemGoingIn() ? 0 : 1;
     case FrameTitle: case FrameStory: return 1;   // (its prompt, its text alone: albw_overlay_hidden_texture)
     case FramePlay: return MapPanelShown() ? 1 : 0;
+    case FrameGame: return CardShown() ? 1 : 0;
     default: return 0;
     }
 }
@@ -571,7 +599,7 @@ bool ItemGoingIn() {
 bool HudLayoutNow() {
     if (P::original.load(std::memory_order_relaxed)) return false;
     const Frame k = FrameKind();
-    return k == FramePlay || (k == FrameMenu && !FileSelect());
+    return k == FramePlay || k == FrameGame || (k == FrameMenu && !FileSelect());
 }
 // A cutscene's Skip button (Start shows it on the touch screen, the rest of it the black the cutscenes leave there): the
 // button alone over the picture, the black left out and nothing darkened (it came up as a black box over the new game's
@@ -698,6 +726,7 @@ extern "C" int albw_overlay_hidden_texture(uint32_t key, float x0, float x1, flo
     if (std::find(test.begin(), test.end(), key) != test.end()) return 1;
     if (TitleShown() || StoryShown()) return key != kFont;   // (the title's prompt, the story's text alone, the backdrop left out)
     if (key == kBlankFill && SkipShown()) return 1;
+    if ((key == kWoodFrame || key == kBlankFill) && CardShown()) return 1;   // (the card alone: not the wood round it, nor the game's dim)
     if (y0 >= kRowTop && key != kBell && MapRowHidden()) return 1;   // (the map's bottom row)
     if (FileList()) {
         if (key == kMenuBackdrop || key == kBackButton || std::find(std::begin(kHeader), std::end(kHeader), key) != std::end(kHeader)) return 1;
@@ -781,6 +810,7 @@ extern "C" int albw_top_ui_hidden(uint32_t key, float x0, float x1, float y0, fl
 // goes.
 // The Items and Gear screens (EquipSplit): the menu at the left (its left edge a margin in from the view's) or right.
 namespace {
+constexpr float kCardScale = .36f, kCardMargin = 7.f;   // (Octoball Derby's card: 53 of the view's 240 lines, so many from its edges)
 void OverlayPlace(float place[4]) {
     float sx = 1.f, sy = 1.f;
     albw_ui_scale(&sx, &sy);
@@ -808,6 +838,13 @@ void OverlayPlace(float place[4]) {
         place[3] = kStoryScale * size * sy;
         place[0] = kStoryBottom * sx - (240.f - card[3]) * place[2];
         place[1] = 200.f - (320.f - (card[0] + card[1]) * .5f) * place[3];
+        return;
+    }
+    if (CardShown()) {   // a minigame's hint (above): its card (touch-screen pixels 43 to 277, 46 to 194) in the view's upper right
+        place[2] = kCardScale * size * sx;
+        place[3] = kCardScale * size * sy;
+        place[0] = 240.f - kCardMargin * sx - (240.f - 46.f) * place[2];
+        place[1] = kCardMargin * sy - (320.f - 277.f) * place[3];
         return;
     }
     const bool list = FileList();

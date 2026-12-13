@@ -2018,9 +2018,9 @@ float pica_screen_quad_k(void) { return screen_quad_k; }
 /* pica.c, before a draw: whether it is the top screen's dim, the game's 8x8 black (dc38d7a7, L4) as one quad over its
    whole screen (a dialog's, the pause's over the Items and Gear screens). Shaded here to tell (only such a texture's
    draws are); the draw itself starts over after. */
-int pica_top_dim_draw(int indexed) {
+static int whole_black(int indexed, float half, float *alpha) {
     if (!albw_single() || imm_active || !(R(0x080) & 1) || R(0x082) != 0x00080008u || (R(0x08E) & 15) != 10) return 0;
-    if (f24(R(0x041)) != 120.f || f24(R(0x043)) != 200.f) return 0;
+    if (f24(R(0x041)) != 120.f || f24(R(0x043)) != half) return 0;
     const uint32_t n = R(0x228);
     if (n < 3 || n > 6) return 0;
     extern uint32_t pica_tex_key(void);
@@ -2034,15 +2034,24 @@ int pica_top_dim_draw(int indexed) {
         if (vstamp[slot] != draw_stamp) { vstamp[slot] = draw_stamp; vlist_index[nvlist] = v; vlist_slot[nvlist++] = slot; }
     }
     job_shade(0, 1);
-    float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+    float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f, a = 1.f;
     for (uint32_t i = 0; i < nvlist; i++) {
         const Vtx *v = &vcache[vlist_slot[i]];
         if (!(v->pos.w > 1e-6f)) return 0;
         const float x = v->pos.x / v->pos.w, y = v->pos.y / v->pos.w;
         if (x < x0) x0 = x; if (x > x1) x1 = x;
         if (y < y0) y0 = y; if (y > y1) y1 = y;
+        if (v->col.w < a) a = v->col.w;
     }
+    if (alpha) *alpha = a;
     return x0 <= -.99f && x1 >= .99f && y0 <= -.99f && y1 >= .99f;
+}
+int pica_top_dim_draw(int indexed) { return whole_black(indexed, 200.f, NULL); }
+/* pica.c, before a draw: whether it paints the whole touch screen over in that black, solid (its vertices' alpha and the
+   combiners' constants': a dialog's dim there is the same quad at 0.78) */
+int pica_touch_cover_draw(int indexed) {
+    float a = 0.f;
+    return whole_black(indexed, 160.f, &a) && a > .995f && R(0x0D3) >> 24 == 0xffu && R(0x0DB) >> 24 == 0xffu;
 }
 int pica_screen_quad(void) { return screen_quad_probe_last; }
 static int ui_world_probe(void) {
