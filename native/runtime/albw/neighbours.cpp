@@ -645,12 +645,16 @@ void FrameHook(CPU* c) {
     const bool have = sm >= 0x00100000u && k_region_state(sm) && pd >= 0x00100000u && k_region_state(pd);
     const int course = have ? static_cast<int8_t>(g_mem[sm + SmCourse]) : -1;
     const int pending = have ? static_cast<int8_t>(g_mem[sm + SmPending]) : 0;
-    const bool on = have && (course == 0 || course == 1) && pending == -1 && (out > 1.01f || wide > 1.01f) &&
+    // Octoball Derby's batting (FieldDark38) is a field of its own, not in the world's layout, seen from behind the batter
+    // with nothing round it but trees and the sky: Lorule Castle, the area north of the place it copies, stood in the middle
+    // of it (2026-12-12, the user's zelda10.png, the 3DS's picture)
+    const bool batting = have && course == 1 && static_cast<int32_t>(rd32(sm + SmScene)) == 37;
+    const bool on = have && (course == 0 || course == 1) && pending == -1 && (out > 1.01f || wide > 1.01f) && !batting &&
                     !P::original.load(std::memory_order_relaxed);
     if (dbg > 0 && frame_no % 600 == 1)
         std::fprintf(stderr, "albw: neighbours: frame %u: course %d scene %d pending %d, view %.2f x %.2f, areas %d\n", frame_no, course,
                      have ? static_cast<int32_t>(rd32(sm + SmScene)) : -9, pending, out, wide, areas_state.load());
-    if (!on) { FreeAll(at, "off the overworld, a scene change, or the 3DS's view"); return; }
+    if (!on) { FreeAll(at, "off the overworld, a scene change, Octoball Derby, or the 3DS's view"); return; }
     if (areas_state.load() == 0 && !areas_state.exchange(1)) std::thread(ReadAreas).detach();
     if (areas_state.load() != 2) return;
     const uint32_t ppos = rd32(pd + 0x1C);
