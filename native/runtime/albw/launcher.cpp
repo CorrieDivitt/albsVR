@@ -1890,6 +1890,7 @@ void CancelSaves() {
 //     the new one to its place (the same path), then runs it in this process's place; it deletes the old app. Any
 //     failure puts the old app back. An app macOS runs from a read-only copy (App Translocation: opened where the
 //     download unpacked, not moved) cannot be updated: the release's page is offered instead.
+//   - Android: the release's page is offered: Android itself installs the .apk opened from it over this one.
 // The user folder is never touched: saves, settings, mods, the game file and the native code built from it, which
 // stays valid unless the new version changes aot_runtime.h (CheckCode then asks for a rebuild). ALBW_UPDATE_URL: another
 // address for the release list (any curl URL, file:// for tests; "off": no check). The log: user/albw/update.log.
@@ -2072,6 +2073,8 @@ const char* PackageSuffix() {
     return "-windows-x64.zip";
 #elif defined(__APPLE__)
     return "-macos-arm64.zip";
+#elif defined(__ANDROID__)
+    return "-android-arm64.apk";
 #elif defined(__aarch64__)
     return "-aarch64.AppImage";
 #else
@@ -2080,7 +2083,10 @@ const char* PackageSuffix() {
 }
 bool Installable() {
     std::error_code e;
-#ifdef _WIN32
+#ifdef __ANDROID__
+    (void)e;
+    return false;   // (Android installs an app's update itself: the page's .apk, opened)
+#elif defined(_WIN32)
     const fs::path dir = ExePath().parent_path();
     return fs::is_regular_file(dir / "recomp" / "tools" / "albw" / "recomp" / "build_module.py", e) && Writable(dir);
 #elif defined(__APPLE__)
@@ -2147,7 +2153,12 @@ bool ReadOffer(const std::string& text, bool apply) {
     S.update_size = static_cast<std::uint64_t>(best_asset->Num("size"));
     S.update_installable = installable;
     S.update_note = installable ? "A " + Megabytes(S.update_size) + " download. Your saves, settings, mods and the native code stay."
+#ifdef __ANDROID__
+                                : std::string("Download its .apk from the page and open it: Android installs it over this one. "
+                                              "Your saves, settings, mods and the native code stay.");
+#else
                                 : std::string("Download it from its page.");
+#endif
     S.dirty = true;
     return true;
 }
@@ -2158,17 +2169,28 @@ void CheckForUpdate() {
     std::string url = "https://api.github.com/repos/" ALBW_UPDATE_REPO "/releases?per_page=20";
     if (const char* u = std::getenv("ALBW_UPDATE_URL"); u && *u) url = u;
     if (url == "off") return;
-    const std::string curl = SystemTool("curl");
-    if (curl.empty()) return;
     std::error_code e;
     fs::create_directories(UpdateFolder(), e);
     const fs::path list = UpdateFolder() / "releases.json";
     fs::remove(list, e);
+#ifdef __ANDROID__   // (Android has no curl: the app's own request, as the bug reports'. Until 0.0.3 the app never looked: no
+                     // update was offered on a phone, 2026-12-12)
+    const int status = albw_android_http("GET", url.c_str(), "Accept: application/vnd.github+json\nUser-Agent: albs-launcher/" ALBW_NATIVE_VERSION "\n",
+                                         "", Utf8(list).c_str());
+    if (status != 200) {
+        UpdateLog("no release list from " + url + " (" + std::to_string(status) + ")");
+        fs::remove(list, e);
+        return;
+    }
+#else
+    const std::string curl = SystemTool("curl");
+    if (curl.empty()) return;
     if (!UpdateTool({curl, "-sSfL", "--max-time", "20", "--connect-timeout", "10", "-H", "Accept: application/vnd.github+json",
                      "-o", Utf8(list), url})) {
         UpdateLog("no release list from " + url);
         return;
     }
+#endif
     ReadOffer(ReadText(list), true);
 }
 
@@ -3912,11 +3934,10 @@ int Launcher() {
                  : S.gpu_driver.empty() ? "the system's" : S.gpu_driver.c_str());
 #endif
     Publish();
-#ifndef __ANDROID__
     // a newer release (the updates section); not under RecompLauncher, which brings each release itself
     if (!S.update_checker.joinable() && !UnderRecompLauncher())   // (a game started without the launcher made its own look: its result is kept)
         S.update_checker = std::thread([] { CleanUpdate(); CheckForUpdate(); });
-#else
+#ifdef __ANDROID__
     auto code_checked = std::chrono::steady_clock::now();   // (the native code's last look, below)
 #endif
     for (;;) {
@@ -3983,7 +4004,11 @@ int Launcher() {
         std::scoped_lock lock{S.lock};
         Kill(S.update_tool);
     }
+#ifdef __ANDROID__
+    if (S.update_checker.joinable()) S.update_checker.detach();   // (its request cannot be stopped; the process ends with _exit: main.c)
+#else
     if (S.update_checker.joinable()) S.update_checker.join();
+#endif
     if (S.update_worker.joinable()) S.update_worker.join();
     StopPackDownload();   // the 4K texture pack's download, if one is under way
     {   // a report under way: stopped (its sign-in waits for the player; an upload ends with its request)
