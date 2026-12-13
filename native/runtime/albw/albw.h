@@ -97,7 +97,7 @@ void albw_overlay_menu_set(int on);              /* pica.c: it was drawn into th
 int  albw_overlay_wanted(void);
 int  albw_course_hud_on_top(void);               /* the touch screen's course HUD drawn on the top screen too (pica.c hud_replay) */
 /* pica.c, at each touch screen frame: the keys of the textures it drew with (their content: pica.c tex_key) */
-void albw_overlay_textures(const uint32_t *keys, int count);
+void albw_overlay_textures(const uint32_t *keys, int count, int covered);   /* (covered: solid black over all of it, drawn last) */
 /* ...and where, in the top screen's color buffer (240 across x 400 along): its top-left place[0], place[1], its scale
    across and along place[2], place[3]; *dim the game's picture's dimming behind it (0..1). 0: not shown. */
 int  albw_overlay_place(float place[4], float *dim);
