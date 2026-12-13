@@ -14,6 +14,7 @@
 #include "release.h"
 #include "state.h"
 #include "albw/albw.h"
+#include <math.h>
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
@@ -271,6 +272,23 @@ static void stereo_slider(void) {
 }
 
 /* framebuffer info for one screen: apply the pending entry if the update flag is set */
+/* The top screen's framebuffers by eye, from the game's swaps (FrameBufferInfo: the left one's address, the right one's;
+   three of each, used in turn): which eye a picture sent to one of them is (pica.c pica_top_eye). The newest swap that
+   names an address decides. Written at the VBlank, read by the GX thread. */
+#define EYE_FBS 12
+static uint32_t eye_fb[EYE_FBS];   /* the address, bit 0: the right eye's */
+static void eye_fb_note(uint32_t addr, int right) {
+    static unsigned next;
+    if (addr < 0x00100000u) return;
+    for (int i = 0; i < EYE_FBS; i++)
+        if ((__atomic_load_n(&eye_fb[i], __ATOMIC_RELAXED) & ~1u) == (addr & ~1u)) { __atomic_store_n(&eye_fb[i], (addr & ~1u) | (uint32_t)right, __ATOMIC_RELAXED); return; }
+    __atomic_store_n(&eye_fb[next++ % EYE_FBS], (addr & ~1u) | (uint32_t)right, __ATOMIC_RELAXED);
+}
+int gsp_eye_of(uint32_t addr) {   /* 0 the left eye's, 1 the right one's, -1 never shown yet */
+    for (int i = 0; i < EYE_FBS; i++) { const uint32_t e = __atomic_load_n(&eye_fb[i], __ATOMIC_RELAXED); if (e && (e & ~1u) == (addr & ~1u)) return (int)(e & 1u); }
+    return -1;
+}
+
 static void take_fb_info(int screen) {
     for (int t = 0; t < nthreads; t++) {
         uint32_t base = sh() + 0x200u + 0x80u * (uint32_t)t + (screen ? 0x40u : 0u);
@@ -280,6 +298,11 @@ static void take_fb_info(int screen) {
         screens[screen].addr = rd32(e + 4); screens[screen].stride = rd32(e + 12);
         screens[screen].right = screen ? 0 : right_eye(rd32(e + 8), rd32(e + 16));
         screens[screen].format = rd32(e + 16) & 7; screens[screen].valid = 1;
+        if (!screen) {
+            const uint32_t l = rd32(e + 4), r = right_eye(rd32(e + 8), rd32(e + 16));
+            if (r && r != l) eye_fb_note(r, 1);
+            eye_fb_note(l, 0);
+        }
         wr8(base + 1, 0);
         {   /* PWR_GSP_SCREENLOG=1: each swap (the screen, its framebuffers, the format word) */
             static int sl = -1; if (sl < 0) sl = getenv("PWR_GSP_SCREENLOG") != NULL;
@@ -731,6 +754,14 @@ static void gx_exec(const uint32_t *w_in, uint8_t *snap, int irqs[2]) {
     case 0x03: {
         { void pica_order_transfer(uint32_t in, uint32_t out, uint32_t in_dim, uint32_t out_dim); pica_order_transfer(w[1], w[2], w[3], w[4]); }
         { void pica_seq_transfer(uint32_t in, uint32_t out, uint32_t in_dim, uint32_t out_dim); pica_seq_transfer(w[1], w[2], w[3], w[4]); }   /* (PWR_ALBW_SEQLOG) */
+        if (!g_fi_replaying && (w[4] >> 16) == 400) {   /* PWR_GX_SLOW_MS=<ms>[@<s>] (a test): each of the top screen's pictures takes that
+                                                            much longer (from that run time on), as on a phone: the game falls behind and leaves
+                                                            its touch screen out of some frames */
+            static double ms = -1, from; static uint64_t t0;
+            if (ms < 0) { const char *e = getenv("PWR_GX_SLOW_MS"), *a = e ? strchr(e, '@') : NULL; ms = e ? atof(e) : 0; from = a ? atof(a + 1) : 0; t0 = gxs_now(); }
+            if (ms > 0 && (double)(gxs_now() - t0) / 1e9 >= from) { const struct timespec ts = { (time_t)(ms / 1e3), (long)(fmod(ms, 1e3) * 1e6) }; nanosleep(&ts, NULL); }
+        }
+        if (!g_fi_replaying) { void pica_top_eye(uint32_t out, uint32_t out_dim); pica_top_eye(w[2], w[4]); }   /* which eye's it is (pica.c) */
         { void pica_overlay_transfer(uint32_t in, uint32_t in_dim, uint32_t out_dim); pica_overlay_transfer(w[1], w[3], w[4]); }   /* the touch screen's menu on the top screen (pica.c) */
         uint32_t in_end = w[1] + (w[3] & 0xffff) * (w[3] >> 16) * 4, out_end = w[2] + (w[4] & 0xffff) * (w[4] >> 16) * 4;
         pica_vk_gx_reads(w[1], in_end);
@@ -806,7 +837,8 @@ static void gx_exec(const uint32_t *w_in, uint8_t *snap, int irqs[2]) {
     k_ev(0x11, w[0] & 0xff, 0);
     irqs[0] = irq; irqs[1] = irq2;
     if (!g_fi_replaying && (w[0] & 0xff) == 0x03) {
-        fi_note_transfer(w[4]);
+        extern int g_pica_top_eye;
+        fi_note_transfer(w[4], g_pica_top_eye);
         { void pica_eye_transfer(uint32_t out_dim); pica_eye_transfer(w[4]); }   /* the right eye left out (pica.c) */
     }
 }
