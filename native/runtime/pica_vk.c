@@ -717,7 +717,8 @@ static void set_next(void) {
 /* ---------------- textures ---------------- */
 typedef struct { uint32_t addr, w, h; int fmt, levels; Img im; uint64_t hash; uint32_t hgen, checked_list, used_batch, last_batch;
                  uint64_t rep_key; Img rep; int rep_extra; int find_pending; unsigned dump_gen;
-                 int glyph_sheet; unsigned glyph_ver; uint32_t rep_w, rep_h, rep_levels; } Tex;   /* glyph_sheet: one of the game's face-button icon sheets (albw/glyphs.cpp) */   /* rep: a texture pack's replacement (albw/textures.cpp), rep_extra
+                 int glyph_sheet; unsigned glyph_ver; uint32_t rep_w, rep_h, rep_levels;
+                 int tunic, tunic_was; unsigned tunic_ver; } Tex;   /* tunic: Link's cloth on it (albw/tunic_colors.cpp), in the color of tunic_ver; tunic_was: colored this session */   /* glyph_sheet: one of the game's face-button icon sheets (albw/glyphs.cpp) */   /* rep: a texture pack's replacement (albw/textures.cpp), rep_extra
                                                                           more mip levels than the game's (its scale, as a power of two) */
 static int tex_lod_extra[3];   /* per unit, for sampler_for: the replacement's extra levels */
 static int tex_packed[3];      /* per unit, for sampler_for: a texture pack's replacement is bound (smooth_packs) */
@@ -743,6 +744,7 @@ static int tex_upload_(Tex *t) {
         uint32_t *d = dec;
         pica_decode_level(maddr, t->fmt, lw, lh, d);   /* image row j = texture coordinate t; memory rows run top-down */
         if (l == 0 && t->glyph_sheet) albw_glyph_patch(t->glyph_sheet, (uint8_t *)d, lw, lh);   /* the device's face-button icons */
+        if (t->tunic_ver) albw_tunic_tint(t->tunic, t->addr, t->w, t->h, t->fmt, (uint8_t *)d, (uint8_t *)d, lw, lh);
         if (l == 0) {   /* PWR_VK_DUMPTEX=<hex va>[,<hex va>] or "all": write each upload of that texture (level 0) to tex_<va>_<n>.pam (RGBA, top row = t 1) */
             static char *dl = (char *)1; if (dl == (char *)1) dl = getenv("PWR_VK_DUMPTEX");
             char key[16]; snprintf(key, sizeof key, "%08x", t->addr);
@@ -1006,8 +1008,9 @@ static void tex_replace(Tex *t) {
     const uint8_t *px; uint32_t rw, rh; void *staged = NULL; int prepared = 0;
     BatchSet *bset = &sets[cur_set];
     if (bset->nsbuf == MAX_SBUF) return;   /* this batch has taken enough of them: the next batch */
-    /* the face-button icon sheets get the device's icons drawn into their pixels: uploaded here */
-    int r = albw_texture_take(t->rep_key, !t->glyph_sheet, &staged, &px, &rw, &rh);
+    /* the face-button icon sheets get the device's icons drawn into their pixels: uploaded here; and a tunic its color (and
+       its own again at once: a prepared upload would come some frames later, the game's texture showing meanwhile) */
+    int r = albw_texture_take(t->rep_key, !t->glyph_sheet && !t->tunic_was, &staged, &px, &rw, &rh);
     if (r < 0) { t->rep_key = 0; return; }
     if (r == 0 || !rw || !rh) { stage_drop(staged); return; }
     int extra = 0; while (extra < 6 && (t->w << (extra + 1)) <= rw && (t->h << (extra + 1)) <= rh) extra++;
@@ -1032,6 +1035,11 @@ static void tex_replace(Tex *t) {
                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) {
             memset(&t->rep, 0, sizeof t->rep); t->rep_key = 0; return;
         }
+        if (t->tunic_ver) {   /* (in cached memory: the upload's is slow to read) */
+            uint8_t *c = malloc((size_t)n);
+            if (c) { albw_tunic_tint(t->tunic, t->addr, t->w, t->h, t->fmt, px, c, rw, rh); memcpy(dst, c, (size_t)n); free(c); }
+            else memcpy(dst, px, (size_t)n);
+        } else
         memcpy(dst, px, (size_t)n);
         if (t->glyph_sheet) {   /* the characters the pack's font lacks; the device's face-button icons, at the pack's size */
             albw_glyph_fill(t->glyph_sheet, g_mem + t->addr, t->w, t->h, px, dst, rw, rh);
@@ -1163,7 +1171,8 @@ static VkImageView tex_get_(int unit, int *full) {
     }
     if (!need && t->glyph_sheet && t->glyph_ver != albw_glyph_version_of(t->glyph_sheet) && t->rep.img && t->rep_w && glyph_cells_in_place(t))
         t->glyph_ver = albw_glyph_version_of(t->glyph_sheet);   /* (the font's cells alone, in the pack's sheet) */
-    if (!need && t->glyph_sheet && t->glyph_ver != albw_glyph_version_of(t->glyph_sheet)) {   /* another device's face-button icons: again */
+    if (!need && ((t->glyph_sheet && t->glyph_ver != albw_glyph_version_of(t->glyph_sheet)) ||   /* another device's face-button icons: again */
+                  (t->tunic && t->tunic_ver != albw_tunic_version(t->tunic)))) {   /* ...or another color for the tunic */
         need = 1;
         if (t->used_batch == batch_no) {
             img_retire(&t->im);
@@ -1173,6 +1182,8 @@ static VkImageView tex_get_(int unit, int *full) {
     }
     if (need) {   /* new bytes: a texture pack may replace them (looked up by their hash, albw/textures.cpp) */
         t->glyph_sheet = albw_glyph_sheet(g_mem + addr, w, h, fmt); t->glyph_ver = albw_glyph_version_of(t->glyph_sheet);
+        t->tunic = albw_tunic_texture(g_mem + addr, w, h, fmt); t->tunic_ver = albw_tunic_version(t->tunic);
+        t->tunic_was = t->tunic && (t->tunic_was || t->tunic_ver);
         static int ptrace = -1; if (ptrace < 0) ptrace = getenv("PWR_TEXPACK_TRACE") != NULL;
         if (ptrace && t->rep.img) fprintf(stderr, "texpack: %08x %ux%u fmt %d changed: its replacement dropped\n", addr, w, h, fmt);
         if (t->rep.img) img_retire(&t->rep);
@@ -1187,6 +1198,7 @@ static VkImageView tex_get_(int unit, int *full) {
     if (need && tex_upload(t)) { t->checked_list = 0; t->hash = 0; t->hgen = 0; *full = 1; return NULL; }   /* hash 0: re-upload after the flush */
     if (t->rep_key && !t->rep.img) tex_replace(t);
     t->used_batch = t->last_batch = batch_no;
+    if (t->tunic) albw_tunic_drawn(t->tunic, t->h);
     if (t->rep.img) { tex_lod_extra[unit] = t->rep_extra; tex_packed[unit] = 1; return t->rep.view; }
     return t->im.view;
 }

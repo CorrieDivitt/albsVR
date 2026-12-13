@@ -230,6 +230,12 @@ int  albw_fps60_option(void);                    /* AlonBorodAHub's 60 FPS patch
 int  albw_fps60_installed(void);                 /* its mod folder is there */
 int  albw_fps60_state(char *note, int size);     /* 0 none, 1 under way, 2 installed, 3 failed */
 void albw_fps60_install(void);
+/* Link's tunics in the player's colors (tunic_colors.cpp): which tunic's cloth a texture has (at its new bytes; 0 none), the
+   color it is to have as a number that changes with it (0 the game's own), and its pixels colored, src to dst */
+int  albw_tunic_texture(const uint8_t *level0, uint32_t w, uint32_t h, int fmt);
+unsigned albw_tunic_version(int tunic);
+void albw_tunic_drawn(int tunic, uint32_t h);   /* a draw with it (its texture's height): which tunic Link wears */
+void albw_tunic_tint(int tunic, uint32_t va, uint32_t w, uint32_t h, int fmt, const uint8_t *src, uint8_t *dst, uint32_t pw, uint32_t ph);
 int  albw_textures_add_pack(const char *dir);   /* the enabled packs, highest priority first, before the game starts */
 void albw_textures_start(void);
 int  albw_textures_active(void);

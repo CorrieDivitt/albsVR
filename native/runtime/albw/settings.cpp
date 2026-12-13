@@ -59,6 +59,11 @@ void PlayerSettings::Load(const std::string& path) {
             hud_place[static_cast<std::size_t>(i)] = v >= HudHidden && v < HudBottomRight ? v : before[static_cast<std::size_t>(i)];
         }
     }
+    for (std::size_t i = 0; i < tunics.size(); i++) {
+        tunics[i] = Tunic::Parse(file.String("General", Tunic::Keys[i], "Default"));
+        if (tunics[i].pick == Tunic::Same) tunics[i].pick = Tunic::Default;
+        caps[i] = Tunic::Parse(file.String("General", Tunic::CapKeys[i], "Same"), Tunic::Same);
+    }
     number("panel_scale", panel_scale);
     flag("fit_pause", fit_pause);
     number("menu_backdrop", menu_backdrop);
@@ -152,6 +157,10 @@ void PlayerSettings::Save(const std::string& path) const {
     flag("control_hints", control_hints);
     number("menu_scale", menu_scale);
     flag("show_fps", show_fps);
+    for (std::size_t i = 0; i < tunics.size(); i++) {
+        file.SetString("General", Tunic::Keys[i], Tunic::Format(tunics[i]));
+        file.SetString("General", Tunic::CapKeys[i], Tunic::Format(caps[i]));
+    }
     number("frame_rate", frame_rate);
     number("bloom", bloom);
     flag("hdr", hdr);
