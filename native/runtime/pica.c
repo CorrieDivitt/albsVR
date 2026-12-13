@@ -191,6 +191,45 @@ static void write_reg(uint32_t id, uint32_t value, uint32_t mask) {
     if (id == 0x23C || id == 0x23D) jump_req = (int)(id - 0x23C);   /* a jump to command buffer 0 or 1 (pica_run_buf) */
 }
 
+/* The depth range of a draw (pica_vk.c, pica_gl.c: 0 to 1 unless changed here). A neighbouring area's terrain
+   (albw/neighbours.cpp: its vertices in its block) goes behind whatever the game draws itself, its depth range drawn
+   toward the far end by a quarter (the far end as the game's depth test has it: 0 for "greater", 1 for "less"), so where
+   both draw (the strips the game's own area reaches past its square, its low-detail copies of the areas around) the game's
+   pixels stay. Such a draw is told by any of its vertex buffers or textures: a mesh can take some of its attributes from a
+   buffer of the game's own. Frame interpolation's pictures draw from copies of the buffers: looked for where the game's
+   list has them (fi_draw_buffers). A piece with the game's own textures was not known by its copies, and lay over the
+   game's ground in every picture between, a pale square on the path by the weathervane below Link's house above 60 FPS;
+   OpenGL had none of this, and the square always (2026-12-12). */
+void pica_neighbour_depth(float range[2]) {
+    extern int albw_neighbour_draw(uint32_t va);
+    extern const uint32_t *fi_draw_buffers(void);
+    const uint32_t *const fb = fi_draw_buffers(), b200 = fb ? fb[0] : regs[0x200];
+    uint32_t va = 0;
+    for (int l = 0; l < 12 && !va; l++) {
+        const uint32_t off = fb ? fb[2 + l] : regs[0x203 + 3 * l];
+        if (!(regs[0x205 + 3 * l] >> 16 & 0xff) && !off) continue;   /* (a loader with nothing) */
+        const uint32_t a = pa_to_va(((b200 & 0x1fffffffu) << 3) + off);
+        if (a && albw_neighbour_draw(a)) va = a;
+    }
+    static const uint16_t treg[3] = { 0x085, 0x095, 0x09D };
+    for (int u = 0; u < 3 && !va; u++) if (regs[0x080] >> u & 1) { const uint32_t a = pa_to_va(regs[treg[u]] << 3); if (a && albw_neighbour_draw(a)) va = a; }
+    {   /* PWR_ALBW_NEIGHBOUR_DRAWLOG=1: each second, the draws from the block by their depth test (a test) */
+        static int dl = -1; static unsigned nb[9], other; static double last;
+        if (dl < 0) dl = getenv("PWR_ALBW_NEIGHBOUR_DRAWLOG") != NULL;
+        if (dl) {
+            if (va) nb[(regs[0x107] & 1) ? (regs[0x107] >> 4 & 7) : 8]++; else other++;
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); const double now = ts.tv_sec + ts.tv_nsec * 1e-9;
+            if (now - last > 1.) { last = now; fprintf(stderr, "nbdraw: block draws by depth func: never %u always %u eq %u ne %u lt %u le %u gt %u ge %u, no test %u; others %u\n",
+                                                       nb[0], nb[1], nb[2], nb[3], nb[4], nb[5], nb[6], nb[7], nb[8], other); memset(nb, 0, sizeof nb); other = 0; }
+        }
+    }
+    if (!va || !(regs[0x107] & 1)) return;
+    static float push = -1.f; if (push < 0.f) { const char *e = getenv("PWR_ALBW_NEIGHBOUR_PUSH"); push = e ? (float)atof(e) : .25f; }
+    const uint32_t fn = regs[0x107] >> 4 & 7;
+    if (fn == 6 || fn == 7) range[1] = 1.f - push;   /* greater: the far end is 0 */
+    else if (fn == 4 || fn == 5) range[0] = push;    /* less: the far end is 1 */
+}
+
 /* buf holds the list's bytes: guest memory, or the copy gsp.c took when the game queued the list */
 void pica_run_buf(const uint8_t *buf, uint32_t va, uint32_t size) {
     #define LW(a) ({ uint32_t w_; memcpy(&w_, buf + ((a) - va), 4); w_; })

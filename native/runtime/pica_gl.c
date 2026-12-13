@@ -228,7 +228,7 @@ static void attach_depth(GLenum target, GLuint fbo, GLuint tex) {
 
 /* a draw's fixed-function state, set where it differs from the last draw's (copies and clears change some of it too) */
 typedef struct {
-    GLuint fbo, prog; GLint vp[4], sc[4];
+    GLuint fbo, prog; GLint vp[4], sc[4]; float dr[2];
     uint8_t blend, cmask, dt, dw, ste, cull; GLenum sfac[2], dfac[2], eq[2], dfn, sfn, sop[3]; GLint sref; GLuint scmask, swmask; float bc[4];
 } DrawSetup;
 static DrawSetup last;
@@ -1612,6 +1612,7 @@ static void apply(const DrawSetup *d) {
     if (all || bound_fbo != d->fbo) { glBindFramebuffer(GL_FRAMEBUFFER, d->fbo); bound_fbo = d->fbo; }
     if (all || last.prog != d->prog) glUseProgram(d->prog);
     if (all || memcmp(last.vp, d->vp, sizeof d->vp)) glViewport(d->vp[0], d->vp[1], d->vp[2], d->vp[3]);
+    if (all || memcmp(last.dr, d->dr, sizeof d->dr)) glDepthRange(d->dr[0], d->dr[1]);
     if (!scissor_on) { glEnable(GL_SCISSOR_TEST); scissor_on = 1; }
     if (all || memcmp(last.sc, d->sc, sizeof d->sc)) glScissor(d->sc[0], d->sc[1], d->sc[2], d->sc[3]);
     if (all || last.blend != d->blend) { if (d->blend) glEnable(GL_BLEND); else glDisable(GL_BLEND); }
@@ -1865,6 +1866,7 @@ static void pica_gl_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
         int vx = (int)(R(0x068) & 0x3ff), vy = (int)(R(0x068) >> 16 & 0x3ff);
         if (vx & 0x200) vx -= 0x400; if (vy & 0x200) vy -= 0x400;
         d.vp[0] = (GLint)lroundf((float)vx * S); d.vp[1] = (GLint)lroundf((float)vy * S); d.vp[2] = (GLint)lroundf(2 * vw * S); d.vp[3] = (GLint)lroundf(2 * vh * S);
+        { extern void pica_neighbour_depth(float range[2]); d.dr[0] = 0.f; d.dr[1] = 1.f; pica_neighbour_depth(d.dr); }   /* (pica.c) */
         d.sc[2] = (GLint)(cur_c->w * (uint32_t)cur_scale); d.sc[3] = (GLint)(cur_c->h * (uint32_t)cur_scale);
         if (R(0x065) & 3) {
             int ax = (int)(R(0x066) & 0x3ff), ay = (int)(R(0x066) >> 16 & 0x3ff), bx = (int)(R(0x067) & 0x3ff), by = (int)(R(0x067) >> 16 & 0x3ff);
