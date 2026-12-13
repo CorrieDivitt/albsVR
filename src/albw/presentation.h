@@ -101,6 +101,12 @@ enum HudPlace : int { HudHidden = -1, HudTopLeft, HudTopMiddle, HudTopRight, Hud
                       HudBottomRight /* the action prompt's alone */ };
 inline std::atomic<int> hud_place[HudPieces] = {HudTopLeft, HudBottomLeft, HudTopRight, HudTopMiddle};
 
+/// Link's tunics' and their caps' colors (the green, the blue, the red one): 0 the game's own, else 0x1RRGGBB (albw/tunic_colors.h;
+/// native/runtime/albw/tunic_colors.cpp colors the cloth).
+inline std::atomic<unsigned> tunic_color[3]{}, cap_color[3]{};
+/// The tunic Link wears (1 green, 2 blue, 3 red; 0 not seen yet): his model's texture as last drawn.
+inline std::atomic<int> tunic_worn{0};
+
 /// Height of the bottom-screen panel (pause menu, file select...) relative to the game view.
 inline std::atomic<float> panel_scale{1.f};
 /// The pause screen (the touch screen's menus over play) laid out over the whole window: its bars and backgrounds to

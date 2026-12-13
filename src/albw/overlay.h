@@ -21,6 +21,7 @@
 #include <QString>
 #endif
 #include "albw/overlay_hook.h"
+#include "albw/tunic_colors.h"
 
 struct ImGuiContext;
 
@@ -82,6 +83,8 @@ struct PlayerSettings {
     bool infinite_lives = false;   ///< aLinkBetweenScreens: no life is lost (Cheats::InfiniteLives)
     bool invincible = false;   ///< aLinkBetweenScreens: Link takes no damage (Cheats::Invincible)
     bool max_rupees = false;   ///< aLinkBetweenScreens: the rupees kept at 9999 (Cheats::MaxRupees)
+    std::array<Tunic::Choice, 3> tunics{};   ///< aLinkBetweenScreens: the green, blue and red tunics' colors (albw/tunic_colors.h)
+    std::array<Tunic::Choice, 3> caps{{{Tunic::Same}, {Tunic::Same}, {Tunic::Same}}};   ///< ...and the cap's of each
     int damage_taken = 100;   ///< alinkbetweenscreens: percent of a hit's damage Samus takes (Cheats::DamageTakenChoices)
     int damage_dealt = 100;   ///< alinkbetweenscreens: percent of a hit's damage enemies take (Cheats::DamageDealtChoices)
     int language = 1; ///< The game's text: a 3DS system language, one of Languages (alinkbetweenscreens)
@@ -540,6 +543,7 @@ private:
     /// alinkbetweenscreens: the Save sync row (the launcher's Game tab and the game's), only while save sync is on.
     void DrawSaveSync(const LauncherSnapshot& launcher, float label_width);
     void DrawControls(float scale, float label_width, const std::function<void()>& default_focus);
+    bool DrawTunics(PlayerSettings& p, float label_width, const std::function<void()>& default_focus);   ///< true: changed
     void DrawGameMods(const std::function<void()>& default_focus);
     void DrawTexturePacks(float label_width, const std::function<void()>& default_focus);
     /// The rows of a mod list: enable each one, move it up or down. Returns how many there are.

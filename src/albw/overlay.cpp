@@ -695,6 +695,10 @@ void PlayerSettings::Publish() const {
     P::show_hud = s.show_hud;
     P::hearts_size = s.hearts_size;
     for (std::size_t i = 0; i < s.hud_place.size(); i++) P::hud_place[i] = s.hud_place[i];
+    for (std::size_t i = 0; i < s.tunics.size(); i++) {
+        P::tunic_color[i] = Tunic::Target(s.tunics[i], static_cast<int>(i));
+        P::cap_color[i] = Tunic::CapTarget(s.caps[i], s.tunics[i], static_cast<int>(i));
+    }
     P::panel_scale = s.panel_scale;
     P::fit_pause = s.fit_pause;
     P::menu_backdrop = s.menu_backdrop;
@@ -1631,6 +1635,75 @@ void Overlay::DrawModsFooter(const ModsSnapshot& snapshot, const char* note) {
     }
 }
 
+// Link's tunics and their caps: a color each (albw/tunic_colors.h), shown at once in the game
+bool Overlay::DrawTunics(PlayerSettings& p, float label_width, const std::function<void()>& default_focus) {
+    bool changed = false;
+    const auto swatch = [](std::uint32_t rgb) {
+        const float size = ImGui::GetTextLineHeight();
+        const ImVec2 at = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddRectFilled(at, {at.x + size * 1.6f, at.y + size},
+                                                  IM_COL32(rgb >> 16 & 255, rgb >> 8 & 255, rgb & 255, 255), size * .2f);
+        ImGui::Dummy({size * 1.6f, size});
+        ImGui::SameLine();
+    };
+    // one choice: slot 0 to 2 the tunics', 3 to 5 the caps'; own: the game's color, about; shown: what it shows now
+    const auto choose = [&](const char* label, Tunic::Choice& c, int slot, std::uint32_t own, std::uint32_t shown, std::uint32_t tunic) {
+        ImGui::PushID(slot);
+        Label(label, label_width);
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::BeginCombo("##color", Tunic::NameOf(c.pick), ImGuiComboFlags_HeightLarge)) {
+            for (int pick = slot < 3 ? Tunic::Default : Tunic::Same; pick < Tunic::Count; ++pick) {
+                ImGui::PushID(pick);
+                const ImVec2 start = ImGui::GetCursorPos();
+                if (ImGui::Selectable("##pick", pick == c.pick) && pick != c.pick) {
+                    if (pick == Tunic::Custom) {
+                        c.rgb = (shown ? shown : own) & 0xFFFFFFu;   // (from the color shown so far)
+                    }
+                    c.pick = pick;
+                    changed = true;
+                }
+                if (pick == c.pick) {
+                    ImGui::SetItemDefaultFocus();
+                }
+                ImGui::SetCursorPos(start);
+                if (pick != Tunic::Random) {
+                    swatch(pick == Tunic::Same ? tunic : pick == Tunic::Default ? own : pick == Tunic::Custom ? c.rgb
+                                               : Tunic::Colors[static_cast<std::size_t>(pick - 1)].rgb);
+                }
+                ImGui::TextUnformatted(Tunic::NameOf(pick));
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+        if (slot == 0) {
+            default_focus();
+        }
+        if (c.pick == Tunic::Custom) {
+            Label("", label_width);
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            float rgb[3] = {(c.rgb >> 16 & 255) / 255.f, (c.rgb >> 8 & 255) / 255.f, (c.rgb & 255) / 255.f};
+            if (ImGui::ColorEdit3("##custom", rgb, ImGuiColorEditFlags_PickerHueWheel)) {
+                const auto byte = [](float v) { return static_cast<std::uint32_t>(std::clamp(v, 0.f, 1.f) * 255.f + .5f); };
+                c.rgb = byte(rgb[0]) << 16 | byte(rgb[1]) << 8 | byte(rgb[2]);
+                changed = true;
+            }
+        }
+        ImGui::PopID();
+    };
+    Section("LINK'S TUNICS");
+    for (int i = 0; i < 3; ++i) {
+        const auto at = static_cast<std::size_t>(i);
+        const std::uint32_t tunic = Tunic::Target(p.tunics[at], i), cap = Tunic::CapTarget(p.caps[at], p.tunics[at], i);
+        const bool worn = Presentation::tunic_worn.load(std::memory_order_relaxed) == i + 1;
+        choose(worn ? (std::string(Tunic::Names[at]) + " (worn)").c_str() : Tunic::Names[at], p.tunics[at], i, Tunic::Own[at], tunic, 0);
+        choose("Its cap", p.caps[at], i + 3, Tunic::Own[at], cap, tunic ? tunic : Tunic::Own[at]);
+    }
+    Note("Shown at once, with a texture pack too: on Link, in his paintings on the walls, on the map and the Gear screen. "
+         "Random is another color each time you play.");
+    Section("GAME MODS");
+    return changed;
+}
+
 void Overlay::DrawGameMods(const std::function<void()>& default_focus) {
     const ModsSnapshot snapshot = ModsCopy();
     Note("Game mods, as 3DS emulators take them: romfs, exefs, code patches. The first one listed "
@@ -2509,7 +2582,8 @@ void Overlay::DrawMenu(float scale, bool appearing) {
             end_tab_item();
         }
         if (tab_item("Mods", 4)) {
-            DrawGameMods(default_focus);
+            player_changed |= DrawTunics(p, label_width, default_focus);
+            DrawGameMods([] {});
             end_tab_item();
         }
         if (tab_item("Textures", 5)) {

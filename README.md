@@ -69,6 +69,7 @@ ultrawide, at up to 144 FPS and 4K, with HDR, texture packs and save states.
   controller rebinding, save states (Back + RB to save, Back + LB to load), fast-forward (held),
   cheats (invincible, infinite energy, max rupees), a log of every play session, in-game updates,
   save sync with your own save server.
+- **Link's tunics and caps in any color**, changed as you play (the MODS tab).
 - **Discord Rich Presence**: your Discord profile shows that you're playing and where you are
   (Hyrule near Kakariko Village, a dungeon, the file select). On by default on PC and Mac, with the
   Discord app open on the same computer; a switch on the GAME tab turns it off.
@@ -157,7 +158,11 @@ The settings menu (F1, Back + Start) has these tabs:
   `user/dump/textures/`.
 - **CHEATS**: Invincible (Link takes no damage), Infinite energy (the purple gauge stays full),
   Max rupees (kept at 9999).
-- **CONTROLS**, **MODS** and **REPORT** (your session logs, and the bug report form).
+- **MODS**: Link's tunics in any color, each with a cap of its own: the green, the blue and the red
+  one in the game's color, one of twelve others, a random one or one you mix yourself. It shows at
+  once, with texture packs too, on Link, in his paintings on the walls, on the map and the Gear
+  screen. Below it, game mods (in `user/mods/game/`).
+- **CONTROLS** and **REPORT** (your session logs, and the bug report form).
 
 ## Saves
 

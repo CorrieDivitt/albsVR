@@ -285,7 +285,7 @@ static void surf_free(Surf *s) {
 }
 /* the texture cache (below) */
 typedef struct { uint32_t addr, w, h; int fmt, levels; GLuint tex; uint64_t hash; uint32_t checked_list;
-                 uint64_t rep_key; GLuint rep; int rep_extra, find_pending, glyph_sheet; unsigned glyph_ver, dump_gen; } Tex;   /* rep: a texture pack's */
+                 uint64_t rep_key; GLuint rep; int rep_extra, find_pending, glyph_sheet; unsigned glyph_ver, dump_gen; int tunic; unsigned tunic_ver; } Tex;   /* rep: a texture pack's */
 static Tex *texs; static int ntex, cap_tex;
 static void wb_complete(Surf *s);
 static Surf *surf_get(uint32_t addr, uint32_t w, uint32_t h, int fmt, int depth) {
@@ -654,6 +654,7 @@ static void tex_upload(Tex *t) {
         if (!d) return;
         pica_decode_level(maddr, t->fmt, lw, lh, d);   /* texture row j = coordinate t, as pica_vk.c */
         if (l == 0 && t->glyph_sheet) albw_glyph_patch(t->glyph_sheet, (uint8_t *)d, lw, lh);   /* the device's face-button icons */
+        if (t->tunic_ver) albw_tunic_tint(t->tunic, t->addr, t->w, t->h, t->fmt, (uint8_t *)d, (uint8_t *)d, lw, lh);   /* Link's tunic in the player's color */
         glTexSubImage2D(GL_TEXTURE_2D, l, 0, 0, (GLsizei)lw, (GLsizei)lh, GL_RGBA, GL_UNSIGNED_BYTE, d);
         maddr += tex_level_size(t, l);
     }
@@ -677,6 +678,10 @@ static void tex_replace(Tex *t) {
             albw_glyph_fill(t->glyph_sheet, g_mem + t->addr, t->w, t->h, px, c, rw, rh);   /* (the characters the pack's font lacks) */
             albw_glyph_patch(t->glyph_sheet, c, rw, rh); px = c;
         }
+    }
+    if (t->tunic_ver) {   /* Link's tunic in the player's color */
+        uint8_t *c = scratch((size_t)rw * rh * 4);
+        if (c) { albw_tunic_tint(t->tunic, t->addr, t->w, t->h, t->fmt, px, c, rw, rh); px = c; }
     }
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)rw, (GLsizei)rh, GL_RGBA, GL_UNSIGNED_BYTE, px);
     if (levels > 1) glGenerateMipmap(GL_TEXTURE_2D);
@@ -720,8 +725,10 @@ static GLuint tex_get(int unit, int *flush) {
         if (hh != t->hash) { t->hash = hh; need = 1; }
     }
     if (!need && t->glyph_sheet && t->glyph_ver != albw_glyph_version_of(t->glyph_sheet)) need = 1;   /* another device's face-button icons */
+    if (!need && t->tunic && t->tunic_ver != albw_tunic_version(t->tunic)) need = 1;   /* another color for Link's tunic */
     if (need) {   /* new bytes: a texture pack may replace them (looked up by their hash, albw/textures.cpp) */
         t->glyph_sheet = albw_glyph_sheet(g_mem + addr, w, h, fmt); t->glyph_ver = albw_glyph_version_of(t->glyph_sheet);
+        t->tunic = albw_tunic_texture(g_mem + addr, w, h, fmt); t->tunic_ver = albw_tunic_version(t->tunic);
         tex_delete(&t->rep);
         t->rep_extra = 0; t->find_pending = 0;
         t->rep_key = albw_textures_active() ? albw_texture_find(g_mem + addr, w, h, fmt, t->hash, &t->find_pending) : 0;
@@ -732,6 +739,7 @@ static GLuint tex_get(int unit, int *flush) {
         t->dump_gen = g_albw_dump_gen; albw_texture_dump(g_mem + addr, w, h, fmt, t->hash);
     }
     if (t->rep_key && !t->rep) tex_replace(t);
+    if (t->tunic) albw_tunic_drawn(t->tunic, t->h);
     if (t->rep) { tex_lod_extra[unit] = t->rep_extra; tex_packed[unit] = 1; return t->rep; }
     return t->tex;
 }
