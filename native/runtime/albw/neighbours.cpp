@@ -23,6 +23,7 @@
 // so the neighbours only fill what would be the sky.
 // PWR_ALBW_NEIGHBOURS=0: off; PWR_ALBW_NEIGHBOUR_LOG=1: what is wanted and loaded, each change.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -49,6 +50,7 @@ void k_add_region(uint32_t base, uint32_t size, uint32_t perm, uint32_t state);
 int k_region_list(uint32_t* base, uint32_t* size, uint32_t* state, int max);
 unsigned albw_state_loads(void);   // state.c
 float pica_fade(void);             // pica.c: how far the game has faded the top screen to black
+unsigned albw_world_camera(float out[6]);   // screen.cpp: the world camera's place and the way back from what it looks at
 }
 
 namespace P = ALBW::Presentation;
@@ -356,8 +358,7 @@ void SlotFree(const CPU& at, int i, const char* why) {
     if (s.model) VCall(at, s.model, 0);        // ~Model: out of the scene, the render list, the list draws
     if (s.res) VCall(at, s.res, 0x0C);         // the resource's deleting destructor
     if (s.heap) Call(at, kSetCurrentHeap, mgr, prev);
-    if (dbg > 0) {
-        std::lock_guard<std::mutex> g(areas_lock);
+    if (dbg > 0 && areas_state.load() == 2) {   // (no areas_lock: FrameHook holds it here, and the list stays as it is once read)
         std::fprintf(stderr, "albw: neighbours: %s unloaded (%s)\n", s.area < static_cast<int>(areas.size()) ? areas[s.area].archive.c_str() : "?", why);
     }
     WriteSlot(i, SlotRec{-1, 0, 0, 0, frame_no});
@@ -366,7 +367,7 @@ void SlotFree(const CPU& at, int i, const char* why) {
 // ---- a terrain model cut to its area's square (albw-native's clip_to_square): a model reaches a few units past its
 // square (what the game shows while it scrolls to the next area), and drawn there it showed through the game's own
 // ground where that writes no depth (the sand below Link's house tinted green by the area south of it, 2026-12-09).
-// Per connected piece of a mesh (triangles joined by shared vertices): a small one (8 units across at most: a tree, a
+// Per connected piece of a mesh (triangles joined by shared vertices, or touching): a small one (8 units across at most: a tree, a
 // rock, a fence) is kept or dropped whole by its middle, so nothing on the edge is sliced; a large one (the ground) per
 // triangle, kept when it overlaps the square, then its vertices past the square moved onto the edge. A dropped triangle
 // becomes degenerate (its three indices the first vertex). ----
@@ -397,13 +398,14 @@ int CutToSquare(std::vector<uint8_t>& raw, const Area& a) {
             const BchAttrib* pa = bch_mesh_attr(m, BCH_ATTR_POSITION);
             const uint32_t nv = m->vertex_count;
             if (!pa || !nv) continue;
-            std::vector<float> vx(nv), vz(nv), box(static_cast<size_t>(nv) * 4);
+            std::vector<float> vx(nv), vy(nv), vz(nv), box(static_cast<size_t>(nv) * 4);
             std::vector<uint32_t> par(nv);
             bool skinned = false;
             for (uint32_t i = 0; i < nv; i++) {
                 float p[4];
                 bch_vertex_attr(m, pa, i, p);
                 vx[i] = p[0] + m->position_offset[0];
+                vy[i] = p[1] + m->position_offset[1];
                 vz[i] = p[2] + m->position_offset[2];
                 par[i] = i;
             }
@@ -423,6 +425,7 @@ int CutToSquare(std::vector<uint8_t>& raw, const Area& a) {
                         bch_vertex_attr(m, pa, v, p);
                         for (int q = 0; q < 3; q++) p[q] += m->position_offset[q];
                         vx[v] = w[0] * p[0] + w[1] * p[1] + w[2] * p[2] + w[3];
+                        vy[v] = w[4] * p[0] + w[5] * p[1] + w[6] * p[2] + w[7];
                         vz[v] = w[8] * p[0] + w[9] * p[1] + w[10] * p[2] + w[11];
                     }
                 }
@@ -441,6 +444,24 @@ int CutToSquare(std::vector<uint8_t>& raw, const Area& a) {
                 float* b = &box[4 * static_cast<size_t>(UfFind(par, i))];
                 b[0] = std::min(b[0], vx[i]); b[1] = std::max(b[1], vx[i]);
                 b[2] = std::min(b[2], vz[i]); b[3] = std::max(b[3], vz[i]);
+            }
+            {   // small pieces that touch, joined: a tree's crown is in parts with the same points at their seams and no
+                // vertex shared, and each kept or dropped by its own middle, slivers of it lay over the trees at the edge (#9)
+                std::map<std::array<int32_t, 3>, uint32_t> at;
+                for (uint32_t i = 0; i < nv; i++) {
+                    uint32_t a1 = UfFind(par, i);
+                    const std::array<int32_t, 3> key{static_cast<int32_t>(std::lround(vx[i] * 64.f)), static_cast<int32_t>(std::lround(vy[i] * 64.f)),
+                                                     static_cast<int32_t>(std::lround(vz[i] * 64.f))};
+                    const auto [it, first] = at.try_emplace(key, i);
+                    if (first) continue;
+                    const uint32_t b1 = UfFind(par, it->second);
+                    if (a1 == b1) continue;
+                    float *ba = &box[4 * static_cast<size_t>(a1)], *bb = &box[4 * static_cast<size_t>(b1)];
+                    const float u[4] = {std::min(ba[0], bb[0]), std::max(ba[1], bb[1]), std::min(ba[2], bb[2]), std::max(ba[3], bb[3])};
+                    if (u[1] - u[0] > kPieceMax || u[3] - u[2] > kPieceMax) continue;   // (the ground, a row of trees: as they are)
+                    par[a1] = b1;
+                    std::copy(u, u + 4, bb);
+                }
             }
             std::vector<uint8_t> big(nv, 0);
             for (int si = 0; si < m->submesh_count; si++) {
@@ -667,20 +688,40 @@ void FrameHook(CPU* c) {
     if (areas_state.load() != 2) return;
     const uint32_t ppos = rd32(pd + 0x1C);
     if (ppos < 0x00100000u || !k_region_state(ppos)) return;
-    float lx, lz;
+    float lx, ly, lz;
     std::memcpy(&lx, g_mem + ppos, 4);
+    std::memcpy(&ly, g_mem + ppos + 4, 4);
     std::memcpy(&lz, g_mem + ppos + 8, 4);
     const int scene = static_cast<int32_t>(rd32(sm + SmScene));
     std::lock_guard<std::mutex> g(areas_lock);
-    // wanted: this course's other areas whose square reaches into the view around Link, nearest first, at most kSlots
+    // the ground the camera sees: the middle of its view at Link's height, and half the view's size there (the game's
+    // camera: 20 degrees up, 5:3). Not always about Link: the game holds it at the area's edges, and takes it elsewhere
+    // in its scenes (Gulley calling Link back to the house, with the sky's blue at the view's left: #9)
+    float cam[6], vx = lx, vz = lz, half_x = 0.f, half_z = 0.f;
+    static unsigned cam_seen, cam_frame;
+    if (const unsigned seen = albw_world_camera(cam); seen != cam_seen) { cam_seen = seen; cam_frame = frame_no; }
+    if (cam_seen && frame_no - cam_frame < 10 && cam[4] > .5f && cam[1] > ly) {   // (one that looks down)
+        const float d = (cam[1] - ly) / cam[4];
+        if (d < 80.f) {
+            vx = cam[0] - cam[3] * d;
+            vz = cam[2] - cam[5] * d;
+            half_z = d * .17633f * out;                    // (tan 10 degrees)
+            half_x = half_z * (400.f / 240.f) * wide;
+        }
+    }
+    // wanted: this course's other areas whose square reaches into that view or about Link, with the land a little further
+    // on (it is there before it shows), those nearest the view's middle first, at most kSlots
     const float reach_x = 16.f * out * wide * 1.15f, reach_z = 16.f * out * 1.25f;
+    constexpr float kAhead = 8.f;
     std::vector<std::pair<float, int>> cand;
     for (int i = 0; i < static_cast<int>(areas.size()); i++) {
         const Area& a = areas[i];
         if (a.course != course || a.scene == scene) continue;
         const float dx = a.x - lx, dz = a.z - lz;
-        if (std::fabs(dx) >= reach_x + a.hx || std::fabs(dz) >= reach_z + a.hz) continue;
-        cand.push_back({dx * dx + dz * dz, i});
+        const float ox = std::max(std::fabs(a.x - vx) - a.hx, 0.f), oz = std::max(std::fabs(a.z - vz) - a.hz, 0.f);   // from the view's middle to its square
+        const bool in_view = half_x > 0.f && ox < half_x + kAhead && oz < half_z + kAhead;
+        if (!in_view && (std::fabs(dx) >= reach_x + a.hx || std::fabs(dz) >= reach_z + a.hz)) continue;
+        cand.push_back({ox * ox + oz * oz, i});
     }
     std::sort(cand.begin(), cand.end());
     if (cand.size() > kSlots) cand.resize(kSlots);
