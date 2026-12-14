@@ -4,7 +4,7 @@
 # Compilers: GCC or Clang (MinGW-w64 on Windows). Needs SDL2, Vulkan headers and loader, glslc.
 cmake_minimum_required(VERSION 3.16)
 project(albw_native C CXX)
-set(ALBW_NATIVE_VERSION "0.0.6")   # the launcher shows it; the native code's module.json records it
+set(ALBW_NATIVE_VERSION "0.0.6a")   # the launcher shows it; the native code's module.json records it
 # Where the launcher looks for newer releases (GitHub owner/repository; its releases must be public): their packages,
 # as tools/package names them, update the installation in place (launcher.cpp). A plain variable, not a cache entry: a build
 # folder configured under the project's first name kept that one, and the Windows releases through 0.0.3 asked GitHub for
@@ -214,6 +214,9 @@ if (ANDROID)
     target_link_libraries(alinkbetweenscreens PRIVATE android log)
     # The guest's floating point as the 3DS computes it: no fused multiply-adds (AArch64 compilers fuse by default)
     target_compile_options(alinkbetweenscreens PRIVATE -ffp-contract=off)
+    if (ANDROID)   # the program's own functions and variables without a table lookup each (its library, the game's code, still finds them)
+        target_link_options(alinkbetweenscreens PRIVATE "LINKER:-Bsymbolic")
+    endif()
 else()
     add_executable(alinkbetweenscreens ${ALBW_NATIVE_SOURCES})
     # The open-source 3DS system data (externals/open_source_archives: the Mii data, the bad word list, the system font)
