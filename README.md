@@ -70,6 +70,10 @@ ultrawide, at up to 144 FPS and 4K, with HDR, texture packs and save states.
   cheats (invincible, infinite energy, max rupees), a log of every play session, in-game updates,
   save sync with your own save server.
 - **Link's tunics and caps in any color**, changed as you play (the MODS tab).
+- **A randomizer**: every item somewhere else, with 30 options for what gets shuffled (the launcher's
+  MODS tab). It is rickfay's [A Link Between Worlds
+  Randomizer](https://github.com/rickfay/z17-randomizer), fetched and run for you; each seed has its
+  own saves. For the USA game, on Windows, Linux and Mac.
 - **Discord Rich Presence**: your Discord profile shows that you're playing and where you are
   (Hyrule near Kakariko Village, a dungeon, the file select). On by default on PC and Mac, with the
   Discord app open on the same computer; a switch on the GAME tab turns it off.
@@ -138,11 +142,12 @@ The settings menu (F1, Back + Start) has these tabs:
 
 - **GAME**: volume, Discord Rich Presence, 3DS mode (from the next start), quick save and load,
   restart, quit. In the launcher: the game file, the native code, the language, saves import, updates.
-- **DISPLAY**: video presets, fullscreen, widescreen, ultrawide, fill 16:10, 4:3 mode, camera zoom, HDR,
-  stereoscopic 3D, FXAA, smooth texture packs, brightness, contrast and saturation, internal
-  resolution, anisotropic filtering, upscaling, frame rate (60, 90, 120, 144), V-Sync, the FPS
-  counter, the menu's size; for slower computers, power-saving waits, drawing only the 3DS's
-  view and the graphics API (Vulkan or OpenGL).
+- **DISPLAY**: video presets, fullscreen, the display the game opens on (with two or more
+  connected), widescreen, ultrawide, fill 16:10, 4:3 mode, camera zoom, HDR, stereoscopic 3D,
+  FXAA, smooth texture packs, brightness, contrast and saturation, internal resolution,
+  anisotropic filtering, upscaling, frame rate (60, 90, 120, 144), V-Sync, the FPS counter, the
+  menu's size; for slower computers, power-saving waits, drawing only the 3DS's view and the
+  graphics API (Vulkan or OpenGL).
 - **HUD**: the HUD shown or hidden; where its pieces go, on a small picture of the view: the
   hearts and the energy gauge, the rupees, the equipped items (the touch screen's X and Y slots,
   with their buttons' symbols) and the game's counters, each at a corner, the middle of the top or
@@ -161,7 +166,11 @@ The settings menu (F1, Back + Start) has these tabs:
 - **MODS**: Link's tunics in any color, each with a cap of its own: the green, the blue and the red
   one in the game's color, one of twelve others, a random one or one you mix yourself. It shows at
   once, with texture packs too, on Link, in his paintings on the walls, on the map and the Gear
-  screen. Below it, game mods (in `user/mods/game/`).
+  screen. Below it, the randomizer (in the launcher): its options, a seed number to share a game or
+  any at random, **Make a seed** (about half a minute), and which game to play, the normal one or one
+  of your seeds. Begin a new file in a seed: its saves and quick save are its own
+  (`user/albw/randomizer/saves/`), and the normal game's are never touched. `spoiler.json` in the
+  seed's mod folder tells where everything is. Then game mods (in `user/mods/game/`).
 - **CONTROLS** and **REPORT** (your session logs, and the bug report form).
 
 ## Saves
@@ -188,7 +197,7 @@ browser and the logs folder beside it. Please check the open issues first, and r
 per issue. What to have at hand:
 
 - **The version**: at the bottom of the launcher's GAME tab and on the log's first line, e.g.
-  "A Link Between Screens 0.0.5". Newer versions may already fix it: the launcher offers updates.
+  "A Link Between Screens 0.0.6". Newer versions may already fix it: the launcher offers updates.
 - **Your game**: the USA or the European release (the log's `game:` line names it).
 - **What happened and where**: Hyrule or Lorule, the area or dungeon and its floor (or a menu,
   a cutscene, the launcher) and the moment, whether it happens every time, and how to get there.
@@ -278,7 +287,11 @@ A Link Between Screens is built on [3DNewLand](https://github.com/gminustwo/3DNe
 [msr2ds](https://github.com/gminustwo/msr2ds), the native *Super Mario 3D Land* and *Metroid:
 Samus Returns* ports: their recompiler, 3DS runtime, renderer, launcher and menus. The ALBW 4K
 texture pack the TEXTURES tab downloads is Henriko Magnifico's; it comes from their server and is
-not part of A Link Between Screens. The controller rumble is by
+not part of A Link Between Screens. The randomizer is the [A Link Between Worlds
+Randomizer](https://github.com/rickfay/z17-randomizer) by rickfay and its contributors, built on
+Tocapa's original (GPL-2.0): a program of its own that the launcher downloads from its releases, not
+part of A Link Between Screens either. Problems with a seed's items or logic are for its page;
+problems with running it here are for ours. The controller rumble is by
 [@AbstractMonkey](https://github.com/AbstractMonkey), from
 [albw-native](https://github.com/spacestate1/albw-native)
 ([PR #49](https://github.com/spacestate1/albw-native/pull/49), MIT).

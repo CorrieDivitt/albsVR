@@ -1099,6 +1099,7 @@ namespace {
 struct Slot { float x, y, r; };
 constexpr Slot kSlots[3] = {{289.f, 72.f, 36.f}, {289.f, 137.f, 36.f}, {299.f, 191.f, 22.f}};   // X, Y, B (touch-screen pixels, y down)
 constexpr float kSlotScale = .6f;   // a slot's size on the top screen: 60% of the touch screen's (the X ring ~30 pixels)
+constexpr float kBadgeOver = 8.f;   // how far a slot's button badge stands above its ring (touch-screen pixels, its shadow too)
 }
 extern "C" int albw_hud_group(uint32_t key, const float b[4]) {
     if ((key == kRupeeIcon || key == kFont) && b[0] > .7f && b[3] < -.55f) return PieceAt(P::HudRupees) < 0 ? -1 : 0;
@@ -1144,11 +1145,13 @@ extern "C" void albw_hud_anchor(int group, const float ref[4], float h, float wy
         const float ring = 2.f * 25.f * kSlotScale / 120.f;                // the X ring's height (clip)
         const float ring_w = 2.f * 25.f * kSlotScale / 200.f * uy;         // ...and width (clip, across)
         const float pitch = 70.f * kSlotScale / 200.f * uy;                // slot to slot (clip, across)
+        // the row as high as its badges reach: placed by the rings alone, the view's top edge cut the letters off (#9)
+        const float row = ring + kBadgeOver * kSlotScale / 120.f;
         float bottom = 0.f, right = 0.f;
-        PlaceBox(P::HudItems, pitch + ring_w, ring, &bottom, &right);
+        PlaceBox(P::HudItems, pitch + ring_w, row, &bottom, &right);
         *dx0 = bottom + ring * .5f - h * .5f;   // (each slot's middle on the row's)
         *dy0 = right + static_cast<float>(2 - group) * pitch;   // (Y's right edge the row's, X's a pitch in)
-        albw_hud_note(P::HudItems, ring);
+        albw_hud_note(P::HudItems, row);
         return;
     }
     PlaceBox(P::HudRupees, wy, h, dx0, dy0);
@@ -1484,8 +1487,21 @@ bool TurnedProjection(uint32_t a) {   // a world camera's projection at the 3DS'
     return Fs(rd32(a)) == 0.f && Fs(rd32(a + 0x14)) == 0.f && p01 > 0.f && p10 < 0.f && std::fabs(p01 / -p10 - 400.f / 240.f) < .01f;
 }
 std::atomic<uint32_t> culling_widened{0};
+// the world camera as the game last culled with it: its place and the way back from what it looks at (r3: its turned
+// axes and its place, 3 x 4), and how many times it was seen (neighbours.cpp; on the game's thread, as that)
+float world_cam[6];
+unsigned world_cam_seen;
 void WidenCulling(CPU* c) {
     const float g = WideGain(), z = ZoomOut(), across = g * z, up = z;
+    if (TurnedProjection(c->r[1]) && c->r[3] >= 0x00100000u && k_region_state(c->r[3]) && k_region_state(c->r[3] + 47)) {
+        float m[12];
+        for (uint32_t i = 0; i < 12; i++) m[i] = Fs(rd32(c->r[3] + 4 * i));
+        const float len = m[2] * m[2] + m[6] * m[6] + m[10] * m[10];
+        if (std::fabs(len - 1.f) < .01f) {
+            for (int i = 0; i < 3; i++) { world_cam[i] = m[4 * i + 3]; world_cam[3 + i] = m[4 * i + 2]; }
+            world_cam_seen++;
+        }
+    }
     if (!(across > 1.f) || !TurnedProjection(c->r[1]) || !TurnedProjection(c->r[2])) return;
     const float k = 1.f / (across * 1.04f), kv = up > 1.f ? 1.f / (up * 1.04f) : 1.f;
     uint32_t copy = (c->r[13] - 0x400u) & ~15u;
@@ -1525,6 +1541,11 @@ void FrustumHook(CPU* c) {
     c->s[3] = Ws(mid + half);
 }
 }  // namespace
+// neighbours.cpp: the world camera's place (3) and the way back from what it looks at (3), and how many times it was seen
+extern "C" unsigned albw_world_camera(float out[6]) {
+    std::memcpy(out, world_cam, sizeof world_cam);
+    return world_cam_seen;
+}
 // pica_sw.c screen_quad_probe: the camera zoom's frustum scale now (1/zoom; 1 when none), a layer about the camera put back
 // at the 3DS's framing by it
 extern "C" float albw_zoom_factor(void) { return ZoomFactor(); }

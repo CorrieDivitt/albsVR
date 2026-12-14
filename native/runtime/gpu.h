@@ -74,6 +74,8 @@ int  video_frame(void);                                        /* present curren
 const char *video_end_reason(void);                            /* ...picture could not be shown again: why (else NULL) */
 int  video_gpu_memory(uint64_t *used, uint64_t *budget, uint64_t *size);   /* the GPU's memory in bytes: this program's
                                                                   use, the driver's budget, the heaps (0: not known) */
+int  video_display_count(void);                                /* the displays connected, and each one's name and size (the Display row) */
+void video_display_name(int i, char *out, size_t size, int *w, int *h);
 int  video_stereo(void);                                       /* stereoscopic 3D shown now (both eyes): its mode, else 0 */
 void video_shutdown(void);
 #ifdef ALBW_DRM_LEASE

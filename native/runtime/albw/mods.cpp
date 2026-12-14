@@ -298,6 +298,8 @@ std::vector<GameMod> GameMods() {
 
 std::string Describe(const GameMod& mod) {
     if (mod.path.empty()) return "no mod files found: a mod has romfs, exefs or a code patch";
+    if (const std::string seed = ReadText(P(mod.path) / SeedMarker); !seed.empty())   // (made by the launcher's randomizer)
+        return "a randomizer seed, with its own saves: " + JsonString(seed, "hash");
     const fs::path folder = P(mod.path);
     const auto has = [&](const char* file) { return Exists(folder / file) || Exists(folder / "exefs" / file); };
     std::vector<std::string> parts;
@@ -320,6 +322,12 @@ std::string Describe(const GameMod& mod) {
         return (seed.empty() ? std::string("Randovania seed") : "Randovania seed " + seed) + ", for a new file: " + joined;
     }
     return joined;
+}
+
+std::string SeedTitle(const GameMod& mod) {
+    if (mod.path.empty()) return {};
+    const std::string seed = ReadText(P(mod.path) / SeedMarker);
+    return seed.empty() ? std::string() : JsonString(seed, "seed") + ": " + JsonString(seed, "hash");
 }
 
 bool IsRandomizer(const GameMod& mod) {

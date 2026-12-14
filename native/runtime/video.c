@@ -185,6 +185,7 @@ static int opt_free_look = 0;       /* right stick orbits the chase camera (free
 /* The Android app's game: a GPU driver the player installed (--gpu-driver=<its folder's name>, from the launcher's GPU
    driver; vk_load.c), else the system's. gpu_driver_off: it could not open the graphics, the system's opens them. */
 static char opt_gpu_driver[128];
+static char opt_display[160];   /* the display the game's window opens on, by its name (video_display_name); "": the system's main one */
 static int gpu_driver_off;
 #ifdef ALBW_VOLK   /* Vulkan's functions loaded at run time (vk_load.c) */
 int albw_vk_load(const char *driver, char *why, size_t why_n);
@@ -226,9 +227,50 @@ int video_option(const char *name, const char *value) {
     else if (!strcmp(name, "draw_distance")) { i = atoi(value); if (i < 1 || i > 4) return -1; opt_drawdist = i; drawdist_set(i); }
     else if (!strcmp(name, "free_look")) { opt_free_look = !strcmp(value, "1") || !strcmp(value, "on") || !strcmp(value, "true"); freelook_enable(opt_free_look); }
     else if (!strcmp(name, "bottom_display")) opt_bottom_display = !strcmp(value, "1") || !strcmp(value, "on") || !strcmp(value, "true");
+    else if (!strcmp(name, "display")) { if (strlen(value) >= sizeof opt_display) return -1; snprintf(opt_display, sizeof opt_display, "%s", value); }
     else if (!strcmp(name, "gpu_driver")) { if (strlen(value) >= sizeof opt_gpu_driver || strchr(value, '/')) return -1; snprintf(opt_gpu_driver, sizeof opt_gpu_driver, "%s", value); }
     else return -1;
     return 0;
+}
+
+/* The displays, for the Display tab's Display row (discussion #10: the game on a pair of AR glasses, say): each by its
+   name as the system gives it, a second one of the same name with " (2)" after it, so that the choice holds while
+   displays come and go (their numbers change then). Nothing to choose on a phone. */
+int video_display_count(void) {
+#ifdef __ANDROID__
+    return 1;
+#endif
+    /* PWR_TEST_DISPLAYS=<n> (a test): n displays more, which are not there */
+    static int fake = -1; if (fake < 0) { const char *e = getenv("PWR_TEST_DISPLAYS"); fake = e ? atoi(e) : 0; }
+    const int n = SDL_GetNumVideoDisplays();
+    return (n > 0 ? n : 1) + fake;
+}
+void video_display_name(int i, char *out, size_t size, int *w, int *h) {
+    SDL_DisplayMode m; *w = *h = 0;
+    const int n = SDL_GetNumVideoDisplays();
+    if (i >= n) { snprintf(out, size, "Test display%s%.0d%s", i > n ? " (" : "", i > n ? i - n + 1 : 0, i > n ? ")" : ""); *w = 1920; *h = 1080; return; }
+    if (!SDL_GetDesktopDisplayMode(i, &m)) { *w = m.w; *h = m.h; }
+    const char *name = SDL_GetDisplayName(i); if (!name || !*name) name = "Display";
+    int same = 1;
+    for (int j = 0; j < i; j++) { const char *o = SDL_GetDisplayName(j); if (!strcmp(o && *o ? o : "Display", name)) same++; }
+    if (same > 1) snprintf(out, size, "%s (%d)", name, same); else snprintf(out, size, "%s", name);
+}
+/* the chosen display's number now, or -1: none chosen, or it is not connected */
+static int display_chosen(void) {
+    if (!opt_display[0] || albw_overlay_launcher_mode()) return -1;
+    const int n = SDL_GetNumVideoDisplays();
+    for (int i = 0; i < n; i++) { char name[160]; int w, h; video_display_name(i, name, sizeof name, &w, &h); if (!strcmp(name, opt_display)) return i; }
+    return -1;
+}
+/* where the window is made: the middle of the chosen display (a fullscreen one fills the display it is on) */
+static int window_place(void) {
+    const int d = display_chosen();
+    if (d < 0) {
+        static int told;   /* (the window may be made more than once: Vulkan tried, then OpenGL) */
+        if (opt_display[0] && !albw_overlay_launcher_mode() && !told++) fprintf(stderr, "video: the display chosen for the game, %s, is not connected: the main one\n", opt_display);
+        return SDL_WINDOWPOS_CENTERED;
+    }
+    return SDL_WINDOWPOS_CENTERED_DISPLAY(d);
 }
 
 /* The window and its display, for the log: once the graphics are open, and at each change of the window's mode after that
@@ -242,13 +284,14 @@ static void display_line(void) {
     int ww = 0, wh = 0; SDL_GetWindowSize(win, &ww, &wh);
     char dpi[32] = ""; float ddpi = 0;
     if (d >= 0 && !SDL_GetDisplayDPI(d, &ddpi, NULL, NULL) && ddpi > 0) snprintf(dpi, sizeof dpi, ", %.0f%% scaling", ddpi / 96.f * 100.f);
-    fprintf(stderr, "video: display: the window %s, %dx%d; the display %dx%d at %d Hz (%d of %d)%s; layout %s, window aspect %.2f\n",
+    const char *name = d >= 0 ? SDL_GetDisplayName(d) : NULL;
+    fprintf(stderr, "video: display: the window %s, %dx%d; the display %dx%d at %d Hz (%d of %d%s%s)%s; layout %s, window aspect %.2f\n",
 #ifdef __ANDROID__
             "the whole screen",
 #else
             opt_fs == 1 ? "borderless fullscreen" : opt_fs == 2 ? "exclusive fullscreen" : "windowed",
 #endif
-            ww, wh, dm.w, dm.h, dm.refresh_rate, d + 1, SDL_GetNumVideoDisplays(), dpi, layout_names[opt_layout], opt_window_aspect);
+            ww, wh, dm.w, dm.h, dm.refresh_rate, d + 1, SDL_GetNumVideoDisplays(), name ? ": " : "", name ? name : "", dpi, layout_names[opt_layout], opt_window_aspect);
 }
 static void apply_fullscreen(void) {
 #ifdef __ANDROID__
@@ -628,8 +671,9 @@ static void hdr_detect(void) {
 /* HDR wanted now: the player's setting, on a display in HDR mode */
 static int hdr_wanted(void) { float pk, pp; return albw_hdr(&pk, &pp) && hdr_option == 2 && gpu_ok && vk13; }
 /* stereoscopic 3D wanted now: the player's setting, with the GPU presenter and the hardware renderer (the right eye's
-   picture is pica_vk's scan-out image) */
-static int stereo_wanted(void) { float d; int s; return gpu_ok && vk_hw ? albw_stereo(&d, &s) : 0; }
+   picture is pica_vk's scan-out image). The launcher stays flat (#11): side by side, its small window had two narrow
+   copies of itself; the game's window turns to 3D as it opens. */
+static int stereo_wanted(void) { float d; int s; return gpu_ok && vk_hw && !albw_overlay_launcher_mode() ? albw_stereo(&d, &s) : 0; }
 int video_stereo(void) { return stereo_mode; }
 /* one eye's window: its width in swapchain pixels */
 static uint32_t eye_w(void) { return stereo_mode == 2 ? (sc_extent.width > 1 ? sc_extent.width / 2 : 1) : sc_extent.width; }
@@ -773,7 +817,7 @@ static int create_swapchain(void) {
             if (stereo_mode) fprintf(stderr, "video: stereoscopic 3D: side by side at %s width, each eye %ux%u%s\n", stereo_mode == 2 ? "full" : "half", ew, eh,
                                      eye_band() ? " (the window's picture at half size, in the middle of its half)" : "");
             else if (told > 0) fprintf(stderr, "video: stereoscopic 3D off\n");
-            else if (told < 0) { float d; int s; if (albw_stereo(&d, &s)) fprintf(stderr, "video: stereoscopic 3D chosen, not shown: it needs the hardware renderer\n"); }
+            else if (told < 0 && !albw_overlay_launcher_mode()) { float d; int s; if (albw_stereo(&d, &s)) fprintf(stderr, "video: stereoscopic 3D chosen, not shown: it needs the hardware renderer\n"); }
             told = stereo_mode;
         }
         if (hdr_mode || stereo_mode) {   /* HDR, stereo: the interface layer, views of the swapchain images (hdr.frag draws into them), the pipeline for this format */
@@ -1022,7 +1066,7 @@ static int vk_open(int win_w, int win_h, int probe) {
 #else
     const Uint32 win_flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE;
 #endif
-    win = SDL_CreateWindow("A Link Between Screens", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, win_w, win_h, win_flags | hidden_until_fullscreen());
+    win = SDL_CreateWindow("A Link Between Screens", window_place(), window_place(), win_w, win_h, win_flags | hidden_until_fullscreen());
     if (!win) {   /* no Vulkan library at all (vulkan-1.dll comes with the graphics driver) */
         fprintf(stderr, "video: SDL_CreateWindow: %s\n", SDL_GetError());
         snprintf(init_error, sizeof init_error, "%s", SDL_GetError());
@@ -1330,7 +1374,7 @@ static int gl_open(int win_w, int win_h) {
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
-    win = SDL_CreateWindow("A Link Between Screens", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, win_w, win_h,
+    win = SDL_CreateWindow("A Link Between Screens", window_place(), window_place(), win_w, win_h,
                            SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | hidden_until_fullscreen());
     if (!win) { snprintf(gl_error, sizeof gl_error, "%s", SDL_GetError()); fprintf(stderr, "video: OpenGL window: %s\n", gl_error); return -1; }
     SDL_SetWindowMinimumSize(win, BOT_W, SCR_H);
@@ -1534,6 +1578,16 @@ static void fill(uint8_t *px, int pw, int x0, int y0, int w, int h, uint32_t rgb
 }
 
 void video_set_fullscreen(int on) { opt_fs = on ? fs_last : 0; apply_fullscreen(); }
+/* the Display row's choice while the game runs: its window goes there at once ("": it stays where it is) */
+void video_set_display(const char *name) {
+    if (video_option("display", name)) return;
+    const int d = win ? display_chosen() : -1;
+    if (d < 0 || d == SDL_GetWindowDisplayIndex(win)) return;
+    if (opt_fs) SDL_SetWindowFullscreen(win, 0);   /* (a fullscreen window keeps its display) */
+    SDL_SetWindowPosition(win, SDL_WINDOWPOS_CENTERED_DISPLAY(d), SDL_WINDOWPOS_CENTERED_DISPLAY(d));
+    if (opt_fs) apply_fullscreen(); else if (display_told) display_line();
+    if (gpu_ok) hdr_detect();   /* that display's HDR */
+}
 /* the launcher (albw/launcher.cpp): its window hides while the game runs; the file dialog's owner */
 int video_gl(void) { return use_gl; }
 void video_show(int on) { if (!win) return; if (on) { SDL_ShowWindow(win); SDL_RaiseWindow(win); } else SDL_HideWindow(win); }
@@ -2653,7 +2707,7 @@ int video_frame(void) {
 #ifdef ALBW_OPENGL
     if (use_gl) {
         static int told; float d; int s;
-        if (!told && albw_stereo(&d, &s)) { told = 1; fprintf(stderr, "video: stereoscopic 3D chosen, not shown: it needs Vulkan\n"); }
+        if (!told && !albw_overlay_launcher_mode() && albw_stereo(&d, &s)) { told = 1; fprintf(stderr, "video: stereoscopic 3D chosen, not shown: it needs Vulkan\n"); }
         return gl_frame(dw, dh, &top, &bottom);
     }
 #endif

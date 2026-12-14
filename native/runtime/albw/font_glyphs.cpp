@@ -372,6 +372,28 @@ extern "C" int albw_font_sheet(const uint8_t* level0, uint32_t w, uint32_t h, in
     for (const uint64_t s : kSheets) if (k == s) return 1;
     return 0;
 }
+// ---- the outline of a pack's letters (2026-12-13, issue #9: "a weird shadow behind all the text") ----
+// The game's letters stand at full opacity in an outline of level 8 of 15 (136 of 255), and its text's shader takes that
+// level as the border: below it is outline, above it the letter's color comes in. ALBW 4K draws its outline at about 176,
+// so a third of the letter's color lay around each letter and filled its holes. The pack's level, the commonest one
+// between clear and full, is brought to the game's as the sheet is decoded (textures.cpp, on its workers).
+extern "C" void albw_font_sheet_outline(uint64_t hash, uint8_t* rgba, std::size_t pixels) {
+    static const bool off = std::getenv("PWR_ALBW_NO_FONTOUTLINE") != nullptr;   // (a test: as before)
+    bool sheet = false;
+    for (const uint64_t s : kSheets) sheet |= hash == s;
+    if (!sheet || off) return;
+    std::size_t count[256] = {};
+    for (std::size_t i = 0; i < pixels; i++) count[rgba[i * 4 + 3]]++;
+    int level = 48;
+    for (int a = 48; a < 240; a++) if (count[a] > count[level]) level = a;
+    constexpr int kGame = 136;
+    if (count[level] < pixels / 500 || std::abs(level - kGame) < 8) return;   // (no outline of one level, or the game's)
+    uint8_t to[256];
+    for (int a = 0; a < 256; a++)
+        to[a] = static_cast<uint8_t>(a <= level ? (a * kGame + level / 2) / level : kGame + ((a - level) * (255 - kGame) + (255 - level) / 2) / (255 - level));
+    for (std::size_t i = 0; i < pixels; i++) rgba[i * 4 + 3] = to[rgba[i * 4 + 3]];
+    std::fprintf(stderr, "albw: the texture pack's font: its letters' outline brought to the game's (%d to %d of 255)\n", level, kGame);
+}
 extern "C" unsigned albw_font_version(void) { return version.load(std::memory_order_relaxed); }
 
 // ---- the characters a pack's sheet lacks (2026-12-12, the user's state: a signpost's arrows) ----
@@ -463,7 +485,7 @@ extern "C" void albw_font_sheet_fill(const uint8_t* level0, uint32_t gw, uint32_
     const std::vector<Taps> soft = TapsOf(k, 1.f, 0.f), sharp = TapsOf(k, 1.f / 3.f, 1.f / 3.f);
     std::atomic<std::size_t> next{0};
     const auto work = [&] {
-        constexpr float kHalo = 8.f / 15.f, kPackHalo = .69f, kEdge = .14f;
+        constexpr float kHalo = 8.f / 15.f, kPackHalo = kHalo, kEdge = .14f;   // (the pack's outline at the game's level: albw_font_sheet_outline)
         float halo[kCellH][kCellW], body[kCellH][kCellW];
         std::vector<float> tmp, ha, bo;
         std::vector<uint8_t> row(static_cast<std::size_t>(kCellW) * k * 4);
