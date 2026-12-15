@@ -60,9 +60,10 @@ ultrawide, at up to 144 FPS and 4K, with HDR, texture packs and save states.
   the TEXTURES tab downloads its 4K or its 1080p version and puts it in place.
 - Widescreen, 16:10 and ultrawide views, the whole view drawn (the game culls for it: no
   pop-in at the sides), the HUD kept at its shape in the corners or hidden; a camera zoom (pulled
-  back to show more of the world, 0.7 by default and down to 0.5, or closer); past the edge of
-  the overworld area you're in, the land of the areas around it is drawn (their terrain: no
-  people or enemies), where the 3DS would never show it; a 4:3 mode;
+  back to show more of the world, 0.7 by default and down to 0.5, or closer); the camera stops at
+  the edge of the overworld area you're in, as the 3DS's does, so the wider view never shows past
+  it (on by default; off, the land of the areas around it is drawn there: their terrain, no
+  people or enemies); a 4:3 mode;
   stereoscopic 3D (side by side), V-Sync, an FPS counter. The new game's opening nightmare is shown
   at 16:9 at most: its backdrop doesn't reach further.
 - A launcher, a settings menu in the game's colors (F1, or Back + Start on a controller),
@@ -143,7 +144,8 @@ The settings menu (F1, Back + Start) has these tabs:
 - **GAME**: volume, Discord Rich Presence, 3DS mode (from the next start), quick save and load,
   restart, quit. In the launcher: the game file, the native code, the language, saves import, updates.
 - **DISPLAY**: video presets, fullscreen, the display the game opens on (with two or more
-  connected), widescreen, ultrawide, fill 16:10, 4:3 mode, camera zoom, HDR, stereoscopic 3D,
+  connected), widescreen, ultrawide, fill 16:10, 4:3 mode, camera zoom, keep the view in the
+  area, HDR, stereoscopic 3D,
   FXAA, smooth texture packs, brightness, contrast and saturation, internal resolution,
   anisotropic filtering, upscaling, frame rate (60, 90, 120, 144), V-Sync, the FPS counter, the
   menu's size; for slower computers, power-saving waits, drawing only the 3DS's view and the

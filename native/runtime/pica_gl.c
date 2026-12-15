@@ -1675,8 +1675,8 @@ static void pica_gl_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
             if (!shadow && pica_screen_quad()) {
                 /* a flat quad over the whole screen, or over the camera's whole picture (pica_sw.c screen_quad_probe):
                    across the whole view */
-                extern float pica_screen_quad_k(void);
-                msx = msy = pica_screen_quad_k();
+                extern void pica_screen_quad_place(float *kx, float *ky, float *ox, float *oy);
+                pica_screen_quad_place(&msx, &msy, &mox, &moy);   /* (one about the projection's middle: back on the view's) */
             } else if (depth && !shadow) {
                 albw_world_scale(&msx, &msy);
                 float lens_g = 0.f;   /* (its shake kept at the game's own: pica_world_lens, after the scale) */
