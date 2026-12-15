@@ -73,9 +73,6 @@ inline std::atomic<float> zoom{1.f};
 /// The scale in effect, set by the renderer each frame: the zoom in play, eased in and out, and
 /// 1 on the title screens (renderer_vulkan.cpp DrawAlbwScreens).
 inline std::atomic<float> world_zoom{1.f};
-/// alinkbetweenscreens: a view wider or taller than the 3DS's stops at an overworld area's edge as the 3DS's does, so it
-/// never shows past it (screen.cpp HoldShift; DISPLAY's "Keep the view in the area").
-inline std::atomic<bool> camera_limit{true};
 /// alinkbetweenscreens: the game draws everything a view wider than the 3DS's shows (widescreen, ultrawide,
 /// a zoom below 1), its camera's field of view widened for it (camera_fov.cpp). Off (the menu's
 /// "Draw only the 3DS's view"), as in the emulator-based 1.x: it draws what the 3DS's own view

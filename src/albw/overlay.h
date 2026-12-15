@@ -35,7 +35,6 @@ struct PlayerSettings {
     bool fill_16_10 = true;  ///< With widescreen: the view fills a window taller than 16:9, down to 16:10 (never on without it)
     bool aspect_4_3 = false; ///< alinkbetweenscreens: 4:3 mode (Presentation::aspect_4_3), in place of widescreen while on
     float camera_zoom = .7f; ///< The view in play: below 1 wider, above 1 closer (0.7: pulled back, the default since 2026-12-09)
-    bool camera_limit = true; ///< The view stops at an overworld area's edge, as the 3DS's does (Presentation::camera_limit)
     bool wide_culling = true; ///< alinkbetweenscreens: the game draws all of a wider view (Presentation::wide_culling)
     float hud_scale = .6f;
     float hud_opacity = 1.f;
