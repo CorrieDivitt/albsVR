@@ -2539,8 +2539,8 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
             if (!shadow && pica_screen_quad()) {
                 /* a flat quad over the whole screen, or over the camera's whole picture (pica_sw.c screen_quad_probe):
                    across the whole view */
-                extern void pica_screen_quad_place(float *kx, float *ky, float *ox, float *oy);
-                pica_screen_quad_place(&msx, &msy, &mox, &moy);   /* (one about the projection's middle: back on the view's) */
+                extern float pica_screen_quad_k(void);
+                msx = msy = pica_screen_quad_k();
             } else if (depth && !shadow) {
                 {   /* PWR_ALBW_CFDUMP=<n> (a test): the float uniforms of n world draws, a second apart */
                     static int left = -1; static double last;
