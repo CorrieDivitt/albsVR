@@ -4,7 +4,7 @@
 # Compilers: GCC or Clang (MinGW-w64 on Windows). Needs SDL2, Vulkan headers and loader, glslc.
 cmake_minimum_required(VERSION 3.16)
 project(albw_native C CXX)
-set(ALBW_NATIVE_VERSION "0.0.6b")   # the launcher shows it; the native code's module.json records it
+set(ALBW_NATIVE_VERSION "0.0.6c")   # the launcher shows it; the native code's module.json records it
 # Where the launcher looks for newer releases (GitHub owner/repository; its releases must be public): their packages,
 # as tools/package names them, update the installation in place (launcher.cpp). A plain variable, not a cache entry: a build
 # folder configured under the project's first name kept that one, and the Windows releases through 0.0.3 asked GitHub for
@@ -192,7 +192,7 @@ set(ALBW_NATIVE_SOURCES
   runtime/main.c runtime/frame_interp.c runtime/kernel.c runtime/services.c runtime/sysdata.c runtime/fs.c runtime/dump.c runtime/gsp.c runtime/pica.c runtime/video.c
   runtime/dsp.c runtime/pica_sw.c runtime/input.c runtime/pica_vk.c runtime/pica_vsgen.c runtime/runtime.c
   runtime/stubs.c runtime/interp.c runtime/interp_full.c runtime/dispatch.cpp runtime/state.c runtime/state_saves.cpp runtime/vk_push.c runtime/vk_rp.c runtime/vk_diag.c
-  runtime/log.c runtime/release.c runtime/soc.c
+  runtime/log.c runtime/release.c runtime/soc.c runtime/steam_pads.c
   runtime/albw/settings.cpp runtime/albw/patches.cpp runtime/albw/gx_trace.cpp runtime/albw/sound_fixes.cpp runtime/albw/screen.cpp runtime/albw/font_glyphs.cpp runtime/albw/cheats.cpp runtime/albw/camera_fov.cpp runtime/albw/draw_lists.cpp runtime/albw/glyphs.cpp runtime/albw/rumble_glue.cpp runtime/albw/neighbours.cpp runtime/albw/tunic_colors.cpp
   third_party/albw-native/rumble.c third_party/albw-native/rumble_hooks.c third_party/albw-native/bch.c third_party/albw-native/texture_size.c
   runtime/albw/textures.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/common/cityhash.cpp

@@ -33,6 +33,7 @@
 #include <vulkan/vulkan_metal.h>   /* VK_EXT_metal_objects: the window's drawable taken outside the queue (video_frame) */
 #endif
 #include "albw/overlay_host.h"
+#include "steam_pads.h"
 #include "vk_push.h"
 #include "vk_rp.h"
 #include "vk_wait.h"
@@ -1482,6 +1483,7 @@ int video_init(int scale) {
 #ifdef _WIN32
     SDL_SetHint(SDL_HINT_JOYSTICK_THREAD, "1");   /* the device notifications on SDL's thread (pad_thread_main) */
 #endif
+    if (!g_input_none) steam_pads_prepare();   /* Steam Input's virtual controllers, when a launcher left out Steam's settings (#18) */
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | (g_input_none ? 0 : SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK))) { fprintf(stderr, "video: SDL_Init: %s\n", SDL_GetError()); return -1; }
     if (!g_input_none) pad_thread_start();
     static const int cw[L_COUNT] = { TOP_W, TOP_W + BOT_W, TOP_W + BOT_W / 2, TOP_W, BOT_W, 0, TOP_W }, chh[L_COUNT] = { 2 * SCR_H, SCR_H, SCR_H, SCR_H, SCR_H, SCR_H, 2 * SCR_H };
@@ -1793,14 +1795,15 @@ static int select_acts(int button, int down) {
 /* A controller, for the log (2026-11-19): its maker and product ids, how it is connected (from the system's device path:
    Windows names Bluetooth's HID service in it, and USB's; XInput says neither), Steam Input's virtual pad (the real one
    behind it), and whether it has a gyro. The path itself is not logged: a Bluetooth one holds the pad's address. */
-static void pad_describe(SDL_Joystick *j, int gyro, char *out, size_t n) {
+static void pad_describe(SDL_Joystick *j, int gyro, int steam, char *out, size_t n) {
     const unsigned vid = SDL_JoystickGetVendor(j), pid = SDL_JoystickGetProduct(j);
     const char *path = SDL_JoystickPath(j); char p[512] = "";
     if (path) { snprintf(p, sizeof p, "%s", path); for (char *c = p; *c; c++) *c = (char)toupper((unsigned char)*c); }
     /* (SDL names a Steam Input pad after the one behind it, from Steam's virtualgamepadinfo.txt: its ids are that pad's,
        its path still Steam's virtual pad's, and its buttons are the Steam layout's: 2026-12-11, a Steam Controller's
        Menu button sent RT, and Back + Start did nothing) */
-    const char *how = (vid == 0x28DE && pid == 0x11FF) || strstr(p, "VID_28DE&PID_11FF") ? "Steam Input's virtual pad (the real one is behind Steam; its buttons are the Steam layout's)"
+    /* (steam: SDL tied it to a slot of Steam's file of its virtual controllers, which Linux's device path can't tell) */
+    const char *how = steam || (vid == 0x28DE && pid == 0x11FF) || strstr(p, "VID_28DE&PID_11FF") ? "Steam Input's virtual pad (the real one is behind Steam; its buttons are the Steam layout's)"
                     : strstr(p, "{00001124-") || strstr(p, "BTHENUM") || strstr(p, "_VID&0002") ? "Bluetooth"
                     : strstr(p, "{00001812-") || strstr(p, "BTHLE") ? "Bluetooth LE"
                     : strstr(p, "XINPUT") ? "XInput (USB, Bluetooth or a receiver: Windows does not say)"
@@ -1827,7 +1830,13 @@ static void pad_open(int idx) {
             int t = (int)SDL_GameControllerGetType(gcs[i]);
             gcs_id[i] = id; gcs_type[i] = t;
             for (int a = 0; a < SDL_CONTROLLER_AXIS_MAX; a++) gcs_axis[i][a] = SDL_GameControllerGetAxis(gcs[i], (SDL_GameControllerAxis)a);
-            char about[200]; pad_describe(SDL_GameControllerGetJoystick(gcs[i]), SDL_GameControllerHasSensor(gcs[i], SDL_SENSOR_GYRO), about, sizeof about);
+            char about[200]; pad_describe(SDL_GameControllerGetJoystick(gcs[i]), SDL_GameControllerHasSensor(gcs[i], SDL_SENSOR_GYRO),
+#if SDL_VERSION_ATLEAST(2, 30, 0)
+                                       SDL_GameControllerGetSteamHandle(gcs[i]) != 0,
+#else
+                                       0,
+#endif
+                                       about, sizeof about);
             fprintf(stderr, "pwr: controller opened: %s (%s; %s)\n", SDL_GameControllerName(gcs[i]), t >= 0 && t < (int)(sizeof types / sizeof *types) ? types[t] : "?", about);
             if (!gc) pad_used(gcs[i]);   /* the first one names the buttons until another is used */
             return;
@@ -1839,7 +1848,7 @@ static void pad_open(int idx) {
         joy_id = SDL_JoystickInstanceID(joy);
         joy_naxes = SDL_JoystickNumAxes(joy); if (joy_naxes > 8) joy_naxes = 8;
         for (int a = 0; a < joy_naxes; a++) joy_axis[a] = SDL_JoystickGetAxis(joy, a);
-        char about[200]; pad_describe(joy, 0, about, sizeof about);
+        char about[200]; pad_describe(joy, 0, 0, about, sizeof about);
         fprintf(stderr, "pwr: controller opened: %s (joystick, %d buttons, %d axes, %d hats; %s)\n", SDL_JoystickName(joy), SDL_JoystickNumButtons(joy),
                 SDL_JoystickNumAxes(joy), SDL_JoystickNumHats(joy), about);
     }
@@ -2424,6 +2433,18 @@ int video_frame(void) {
         SDL_JoystickUpdate();   /* (not by SDL_PollEvent: video_init) */
     }
 #endif
+    {   /* no controller 3 s after the start: the log says so, and what the system has (steam_pads.c; #18's log had no word of it) */
+        static double pads_t0; static int pads_checked;
+        if (!pads_checked && !g_input_none && !getenv("PWR_TEST_PAD")) {
+            if (pads_t0 == 0) pads_t0 = now_s();
+            else if (now_s() - pads_t0 > 3.0) {
+                int any = gc || joy;
+                for (int i = 0; i < MAX_PADS; i++) any |= gcs[i] != NULL;
+                if (!any) steam_pads_none();
+                pads_checked = 1;
+            }
+        }
+    }
     while (stage_set(STAGE_MAIN, "reading the window's messages (SDL_PollEvent)"), SDL_PollEvent(&e)) {
         stage_set(STAGE_MAIN, "handling a window or controller event");
         if (e.type == SDL_QUIT) return 0;
