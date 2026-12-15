@@ -682,6 +682,7 @@ void PlayerSettings::Publish() const {
     P::fill_16_10 = s.fill_16_10;
     P::aspect_4_3 = s.aspect_4_3;
     P::zoom = s.camera_zoom;
+    P::camera_limit = s.camera_limit;
     P::wide_culling = s.wide_culling;
     P::hud_scale = s.hud_scale;
     P::hud_opacity = s.hud_opacity;
@@ -2473,6 +2474,11 @@ void Overlay::DrawMenu(float scale, bool appearing) {
             player_changed |= ImGui::SliderFloat("##zoom", &p.camera_zoom, CameraZoomMin, CameraZoomMax, "%.2f");
             Note("In play, below 1 the camera pulls back and shows more of the world around Link; above 1 it comes "
                  "closer. 1 is the 3DS's own view. Menus, the title and the file select keep the game's framing.");
+            row("Keep the view in the area");
+            player_changed |= OnOff("##camlimit", &p.camera_limit);
+            Note("Out in Hyrule and Lorule, the camera stops at an area's edge as the 3DS's does, so a wider or "
+                 "pulled-back view never shows past it, where the game has no scenery (bare ground, trees cut off). "
+                 "Off, the camera keeps to the game's own stops and the land past the edge is filled in.");
             ImGui::EndDisabled();
             if (e.hdr_option) {
                 row("HDR");

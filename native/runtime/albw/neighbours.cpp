@@ -688,6 +688,18 @@ void FrameHook(CPU* c) {
     if (areas_state.load() != 2) return;
     const uint32_t ppos = rd32(pd + 0x1C);
     if (ppos < 0x00100000u || !k_region_state(ppos)) return;
+    {   // PWR_TEST_LINK_AT=<frames>,<x>,<z> (a test): Link put there that many frames after a save state loads
+        static const char* at_env = std::getenv("PWR_TEST_LINK_AT");
+        static unsigned loads_seen = albw_state_loads(), since = 0;
+        if (at_env && albw_state_loads() != loads_seen) {
+            float fx, fz; unsigned frames;
+            if (std::sscanf(at_env, "%u,%f,%f", &frames, &fx, &fz) == 3 && ++since == frames) {
+                std::memcpy(g_mem + ppos, &fx, 4); std::memcpy(g_mem + ppos + 8, &fz, 4);
+                std::fprintf(stderr, "test: Link put at %.2f %.2f\n", fx, fz);
+                loads_seen = albw_state_loads();
+            }
+        }
+    }
     float lx, ly, lz;
     std::memcpy(&lx, g_mem + ppos, 4);
     std::memcpy(&ly, g_mem + ppos + 4, 4);
@@ -707,6 +719,17 @@ void FrameHook(CPU* c) {
             vz = cam[2] - cam[5] * d;
             half_z = d * .17633f * out;                    // (tan 10 degrees)
             half_x = half_z * (400.f / 240.f) * wide;
+        }
+    }
+    {   // PWR_ALBW_CAMLOG=1: the camera's ground view against the area's square, each frame (a test)
+        static const bool camlog = std::getenv("PWR_ALBW_CAMLOG") != nullptr;
+        if (camlog) {
+            const Area* cur = nullptr;
+            for (const Area& a : areas) if (a.course == course && a.scene == scene) cur = &a;
+            const float d = cam[4] > .5f ? (cam[1] - ly) / cam[4] : 0.f, h3z = d * .17633f, h3x = h3z * (400.f / 240.f);
+            std::fprintf(stderr, "camlog: f %u c %d s %d p %d link %.2f %.2f %.2f view %.2f %.2f h3ds %.2f %.2f hview %.2f %.2f area %.2f..%.2f %.2f..%.2f cam %.2f %.2f %.2f back %.3f %.3f %.3f\n",
+                         frame_no, course, scene, pending, lx, ly, lz, vx, vz, h3x, h3z, half_x, half_z, cur ? cur->x - cur->hx : 0.f, cur ? cur->x + cur->hx : 0.f,
+                         cur ? cur->z - cur->hz : 0.f, cur ? cur->z + cur->hz : 0.f, cam[0], cam[1], cam[2], cam[3], cam[4], cam[5]);
         }
     }
     // wanted: this course's other areas whose square reaches into that view or about Link, with the land a little further
@@ -773,6 +796,31 @@ void MainLoopHook(CPU* c) {
 
 // pica_vk.c: a draw whose vertices are in the block (a neighbour's terrain): drawn behind the game's own
 extern "C" int albw_neighbour_draw(uint32_t va) { return va >= kHeaps && va < kBlock + kBlockSize; }
+
+// screen.cpp (the view kept in the area): the overworld area Link is in, as its square (x0, x1, z0, z1), Link's height
+// and a number for the area; 0 when there is none to keep to: off the overworld, a scene change pending, Octoball
+// Derby's batting, 3DS mode, the areas not read yet (asked for here, so also with the neighbours off). The game's thread.
+extern "C" int albw_area_square(float sq[4], float* link_y, int* key) {
+    if (P::original.load(std::memory_order_relaxed)) return 0;
+    const uint32_t sm = rd32(kSceneMgr), pd = rd32(kPlayerData);
+    if (sm < 0x00100000u || !k_region_state(sm) || pd < 0x00100000u || !k_region_state(pd)) return 0;
+    const int course = static_cast<int8_t>(g_mem[sm + SmCourse]), pending = static_cast<int8_t>(g_mem[sm + SmPending]);
+    const int scene = static_cast<int32_t>(rd32(sm + SmScene));
+    if ((course != 0 && course != 1) || pending != -1 || (course == 1 && scene == 37)) return 0;
+    if (areas_state.load() == 0 && !areas_state.exchange(1)) std::thread(ReadAreas).detach();
+    if (areas_state.load() != 2) return 0;
+    const uint32_t ppos = rd32(pd + 0x1C);
+    if (ppos < 0x00100000u || !k_region_state(ppos)) return 0;
+    std::memcpy(link_y, g_mem + ppos + 4, 4);
+    std::lock_guard<std::mutex> g(areas_lock);
+    for (const Area& a : areas)
+        if (a.course == course && a.scene == scene && a.hx > 0.f && a.hz > 0.f) {
+            sq[0] = a.x - a.hx; sq[1] = a.x + a.hx; sq[2] = a.z - a.hz; sq[3] = a.z + a.hz;
+            *key = course * 1000 + scene;
+            return 1;
+        }
+    return 0;
+}
 
 // screen.cpp (at the start): the frame hook, where the game's code is as albw-native knows it
 extern "C" void albw_neighbours_install(void) {

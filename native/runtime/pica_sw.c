@@ -1138,7 +1138,9 @@ float pica_world_aspect(void) {
     for (int pass = 0; pass < 2; pass++)
         for (int k = pass ? 0 : last; k + 3 < 96; k++) {
             const V4 *a = &pica_vs_cf[k], *b = &pica_vs_cf[k + 1], *d = &pica_vs_cf[k + 3];
-            if (a->x == 0.f && a->y > 0.f && fabsf(a->z) < .25f && a->w == 0.f && b->x < 0.f && b->y == 0.f && fabsf(b->z) < .25f && b->w == 0.f &&
+            /* (the off-centre terms: an eye's, a shake's, and the view kept in the area's shift, up to the view's
+               half past the 3DS's at the widest and furthest out: albw/screen.cpp HoldShift) */
+            if (a->x == 0.f && a->y > 0.f && fabsf(a->z) < 2.5f && a->w == 0.f && b->x < 0.f && b->y == 0.f && fabsf(b->z) < 2.5f && b->w == 0.f &&
                 d->x == 0.f && d->y == 0.f && d->z == -1.f && d->w == 0.f) { last = k; world_lens_x = a->z; world_lens_y = b->z; return a->y / -b->x; }
             if (!pass) break;
         }
@@ -2083,6 +2085,8 @@ static int screen_quad_probe_last;   /* (pica_screen_quad: the draw being sent i
    user's clip at 21:9, 2026-12-09; at 5:3 a sliver of it at the right edge). Such a draw (at most 8 vertices, every one at
    one w, together covering the 3DS's screen) is shaded on the CPU and laid across the whole view (pica_screen_quad). */
 static float screen_quad_k = 1.f;   /* (its scale across the view: 1 for one over the whole screen) */
+static float screen_quad_ox, screen_quad_oy;   /* (its offset back onto the view's middle, clip units times w: below) */
+static float screen_quad_ky = -1.f;           /* (its scale up the clip's y when not screen_quad_k's: a sheet about the camera) */
 /* ...and a flat quad made to cover the camera's whole picture, centered on it and the same fraction of the screen both
    ways (x and y in clip units), with or without depth test: the Hint Glasses' tint (4 vertices at one w, no depth test,
    2026-12-10, the user's clip at 1:41). The camera's zoom (albw/screen.cpp ZoomOut, its frustum widened) shrank it to that
@@ -2091,13 +2095,14 @@ static float screen_quad_k = 1.f;   /* (its scale across the view: 1 for one ove
 static int screen_quad_probe(void) {
     {   /* PWR_SQPROBE=1 (a test): each top-screen world draw's extent in clip units, its vertices and w, once per
            shader, texture and vertex count (what a layer over the picture is that screen_quad_probe does not take) */
-        static int on = -1; if (on < 0) on = getenv("PWR_SQPROBE") != NULL;
+        /* (PWR_SQPROBE=2: only those larger than the screen, again each time their extent changes by a tenth) */
+        static int on = -1; if (on < 0) { const char *e = getenv("PWR_SQPROBE"); on = e ? atoi(e) > 1 ? 2 : 1 : 0; }
         static uint64_t seen[256]; static int ns;
-        if (on && albw_single() && nvlist && nvlist <= 4096 && f24(R(0x041)) == 120.f && f24(R(0x043)) == 200.f && !pica_overlay_replaying() && ns < 256) {
-            const uint64_t key = (uint64_t)(R(0x2BA) & 0xffff) << 48 ^ (uint64_t)R(0x085) << 16 ^ nvlist;
-            int dup = 0; for (int i = 0; i < ns; i++) dup |= seen[i] == key;
+        if (on && albw_single() && nvlist && nvlist <= 4096 && f24(R(0x041)) == 120.f && f24(R(0x043)) == 200.f && !pica_overlay_replaying() && (ns < 256 || on == 2)) {
+            uint64_t key = (uint64_t)(R(0x2BA) & 0xffff) << 48 ^ (uint64_t)R(0x085) << 16 ^ nvlist;
+            int dup = 0; if (on == 1) for (int i = 0; i < ns; i++) dup |= seen[i] == key;
             if (!dup) {
-                seen[ns++] = key;
+                if (on == 1) seen[ns++] = key;
                 job_shade(0, 1);
                 float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f, w0 = 1e30f, w1 = 0.f; int bad = 0;
                 for (uint32_t i = 0; i < nvlist; i++) {
@@ -2107,7 +2112,14 @@ static int screen_quad_probe(void) {
                     if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
                     if (v->pos.w < w0) w0 = v->pos.w; if (v->pos.w > w1) w1 = v->pos.w;
                 }
+                if (on == 2) {
+                    if (!(x1 - x0 > 2.2f || y1 - y0 > 2.2f) || w1 > 200.f) dup = 1;
+                    key ^= (uint64_t)(int)(x0 * 10.f) * 0x9E3779B97F4A7C15ull ^ (uint64_t)(int)(y1 * 10.f) * 0xC2B2AE3D27D4EB4Full;
+                    for (int i = 0; i < ns && !dup; i++) dup |= seen[i] == key;
+                    if (!dup) seen[ns++ & 255] = key;
+                }
                 extern uint32_t pica_tex_key(void);
+                if (!dup)
                 fprintf(stderr, "sqprobe: vs %x tex %08x key %08x %ux%u fmt %u, %u vertices (%d behind), x %.3f..%.3f y %.3f..%.3f w %.2f..%.2f, depth %u blend %08x cb %08x param %08x lod %08x units %x (0x080 %08x); 1: %08x %ux%u fmt %u param %08x lod %08x; 2: %08x %ux%u fmt %u param %08x lod %08x\n",
                         R(0x2BA) & 0xffff, R(0x085) << 3, (R(0x080) & 1) ? pica_tex_key() : 0u, R(0x082) >> 16, R(0x082) & 0xffff, R(0x08E) & 15, nvlist, bad,
                         x0, x1, y0, y1, w0, w1, R(0x107) & 1, R(0x101), (R(0x11D) & 0x0fffffffu) << 3, R(0x083), R(0x084), R(0x080) & 7, R(0x080),
@@ -2161,20 +2173,42 @@ static int screen_quad_probe(void) {
         if (v->pos.w < w0) w0 = v->pos.w; if (v->pos.w > w1) w1 = v->pos.w;
     }
     const int flat = w1 <= w0 * 1.01f, curved = nvlist > 8;
-    screen_quad_k = 1.f;
-    const int whole = !curved && depth && x0 <= -.99f && x1 >= .99f && y0 <= -.99f && y1 >= .99f && flat;
+    screen_quad_k = 1.f; screen_quad_ky = -1.f; screen_quad_ox = screen_quad_oy = 0.f;
+    /* The view kept in the area (albw/screen.cpp HoldShift) moves the world's projection off its middle: a layer about
+       the game's camera (its haze over the overworld, a fissure's swirl) is then centered on the projection's middle,
+       minus its off-centre terms in clip units, and its edge showed in the view held at an area's edge (2026-12-14: the
+       haze's, a seam down the right of the field west of Link's house). Such a layer is measured from that middle and
+       drawn back onto the view's (screen_quad_ox, _oy: times its scale), as it is on the 3DS: with the camera. Only the
+       hold's part of the terms is taken back out (hx, hy): an eye's (stereoscopic 3D) stays, and with it the layer's depth. */
+    float lx = 0.f, ly = 0.f, hx_ = 0.f, hy_ = 0.f;
+    if (pica_world_aspect() > 0.f) { lx = world_lens_x; ly = world_lens_y; }
+    { extern void albw_hold_clip(float *x, float *y); albw_hold_clip(&hx_, &hy_); }
+    {   static int lg = -1; if (lg < 0) lg = getenv("PWR_ALBW_HOLDLOG") != NULL;   /* (a test: the two, once a second) */
+        if (lg && (lx != 0.f || ly != 0.f)) {
+            static double last; struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); const double now = (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+            if (now - last > 1.0) { last = now; fprintf(stderr, "holdlog: the world projection's off-centre terms %.4f %.4f, the hold's %.4f %.4f\n", lx, ly, hx_, hy_); }
+        } }
+    const int off_mid = lx != 0.f || ly != 0.f;
+    int whole = !curved && depth && x0 <= -.99f && x1 >= .99f && y0 <= -.99f && y1 >= .99f && flat;
+    if (!whole && off_mid && !curved && depth && flat && x0 + lx <= -.99f && x1 + lx >= .99f && y0 + ly <= -.99f && y1 + ly >= .99f) {
+        whole = 1; screen_quad_ox = hx_; screen_quad_oy = hy_;
+    }
     {   static int told; if (whole && told < 3) { told++; fprintf(stderr, "pica: a flat quad over the whole top screen with depth test (x %.2f..%.2f y %.2f..%.2f, %u vertices): laid across the view\n", x0, x1, y0, y1, nvlist); } }
     if (whole) return 1;
     const float hx = (x1 - x0) * .5f, hy = (y1 - y0) * .5f;
     const int shape = curved ? w1 <= w0 * 1.5f : flat;
+    /* (about the screen's middle, or about the projection's: then its offset back) */
+    const int mid0 = fabsf(x0 + x1) < .02f && fabsf(y0 + y1) < .02f;
+    const int mid1 = !mid0 && off_mid && fabsf(x0 + x1 + 2.f * lx) < .02f && fabsf(y0 + y1 + 2.f * ly) < .02f;
     /* a curved one is put back at the 3DS's framing: as large as the camera zoom made it smaller (the fissure's two
        layers, 0.66 and 1.1 of the screen at zoom 0.6, both past the 3DS's edges at its own: one only filling the view
        left a box of it in the middle, and both were drawn once each frame, a mesh's two sizes) */
     if (curved) {
         extern float albw_zoom_factor(void);
         const float zf = albw_zoom_factor();
-        if (shape && w0 < 500.f && fabsf(x0 + x1) < .02f && fabsf(y0 + y1) < .02f && hx >= .3f && fabsf(hx - hy) < .03f * hx) {
+        if (shape && w0 < 500.f && (mid0 || mid1) && hx >= .3f && fabsf(hx - hy) < .03f * hx) {
             screen_quad_k = zf > 1.f ? zf : 2.f / (hx + hy) > 1.f ? 2.f / (hx + hy) : 1.f;
+            if (mid1) { screen_quad_ox = hx_ * screen_quad_k; screen_quad_oy = hy_ * screen_quad_k; }
             if (mslot >= 0) { mesh_key[mslot] = mkey; mesh_is[mslot] = 1; }
             static int told; if (told < 4) { told++; fprintf(stderr, "pica: a curved layer about the camera, %.3f of the screen (%u vertices): %.2f times larger, across the view\n", .5f * (hx + hy), nvlist, screen_quad_k); }
             return 1;
@@ -2184,14 +2218,43 @@ static int screen_quad_probe(void) {
     }
     { static int lg = -1; if (lg < 0) lg = getenv("PWR_SQLOG") != NULL; static unsigned nn;   /* (PWR_SQLOG=1: the curved ones looked at, a test) */
       if (lg && curved && w0 < 500.f && hx > .25f && nn++ < 400) fprintf(stderr, "sqlog: %u vertices x %.3f..%.3f y %.3f..%.3f w %.2f..%.2f tex %08x\n", nvlist, x0, x1, y0, y1, w0, w1, R(0x085) << 3); }
-    if (shape && w0 < 500.f && fabsf(x0 + x1) < .02f && fabsf(y0 + y1) < .02f && hx >= .3f && hx < .99f && fabsf(hx - hy) < .03f * hx) {
+    /* A flat sheet about the camera without depth test, as large as its picture or more, wherever its middle: the haze
+       over the overworld (4 vertices at the ground's depth, 1.76 of the 3DS's view both ways, drifting about the camera's
+       middle by up to a third of it; 2026-12-14). Drawn as the world's, the camera zoom and a wide view's squeeze made it
+       smaller than the view (1.15 of it at 16:9 and zoom 0.7, 0.88 at 21:9, less at zoom 0.5), and the view kept in the
+       area showed its edge: a seam down the picture. It is put back at the 3DS's framing (the zoom's scale, the view's
+       squeeze kept) about the projection's middle, and larger still where that would not cover the view. Likely the
+       Lost Woods' fog too (#19: its edges a lighter rectangle at 0.89 of the view, zoomed out). Not the clip's own
+       full-screen sheets (a fade, a dim: one ±1, at w 1). */
+    if (shape && !curved && !depth && nvlist == 4 && w0 > 1.5f && w0 < 500.f && fabsf(hx - hy) < .03f * hx &&
+        (hx >= .99f || !(mid0 || mid1)) && hx > .5f && hx < 4.f && !(fabsf(hx - 1.f) < .005f && mid0)) {   /* (a backdrop: hundreds of views) */
+        extern float albw_zoom_factor(void);
+        extern void albw_world_scale(float *sx, float *sy);
+        float vx = 1.f, vy = 1.f;
+        albw_world_scale(&vx, &vy);
+        const float zf = albw_zoom_factor(), cx = fabsf((x0 + x1) * .5f + lx), cy = fabsf((y0 + y1) * .5f + ly);
+        float kx = zf * vx, ky = zf * vy;
+        if (hx - cx > .05f && kx * (hx - cx) < 1.01f) kx = 1.01f / (hx - cx);
+        if (hy - cy > .05f && ky * (hy - cy) < 1.01f) ky = 1.01f / (hy - cy);
+        screen_quad_k = kx; screen_quad_ky = ky;
+        screen_quad_ox = hx_ * kx; screen_quad_oy = hy_ * ky;
+        static int told; if (told < 3) { told++; fprintf(stderr, "pica: a flat sheet about the camera, %.3f of the view (%u vertices at w %.1f, no depth test): %.2f x %.2f times larger, about the view's middle\n", hx, nvlist, w0, kx, ky); }
+        return 1;
+    }
+    if (shape && w0 < 500.f && (mid0 || mid1) && hx >= .3f && hx < .99f && fabsf(hx - hy) < .03f * hx) {
         screen_quad_k = 2.f / (hx + hy);
+        if (mid1) { screen_quad_ox = hx_ * screen_quad_k; screen_quad_oy = hy_ * screen_quad_k; }
         static int told; if (told < 3) { told++; fprintf(stderr, "pica: a flat quad over the camera's whole picture, %.3f of the screen (%u vertices, %s depth test): stretched across the view\n", .5f * (hx + hy), nvlist, depth ? "with" : "no"); }
         return 1;
     }
     return 0;
 }
 float pica_screen_quad_k(void) { return screen_quad_k; }
+/* the renderers: its scale (clip x, y) and its offset (times w) */
+void pica_screen_quad_place(float *kx, float *ky, float *ox, float *oy) {
+    *kx = screen_quad_k; *ky = screen_quad_ky > 0.f ? screen_quad_ky : screen_quad_k;
+    *ox = screen_quad_ox; *oy = screen_quad_oy;
+}
 /* pica.c, before a draw: whether it is the top screen's dim, the game's 8x8 black (dc38d7a7, L4) as one quad over its
    whole screen (a dialog's, the pause's over the Items and Gear screens). Shaded here to tell (only such a texture's
    draws are); the draw itself starts over after. */

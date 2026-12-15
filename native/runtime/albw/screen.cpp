@@ -1490,6 +1490,7 @@ std::atomic<uint32_t> culling_widened{0};
 // the world camera as the game last culled with it: its place and the way back from what it looks at (r3: its turned
 // axes and its place, 3 x 4), and how many times it was seen (neighbours.cpp; on the game's thread, as that)
 float world_cam[6];
+float world_m[12];   // (the whole of it: its right, up and back axes in the columns, its place last: the view kept in the area)
 unsigned world_cam_seen;
 void WidenCulling(CPU* c) {
     const float g = WideGain(), z = ZoomOut(), across = g * z, up = z;
@@ -1499,6 +1500,7 @@ void WidenCulling(CPU* c) {
         const float len = m[2] * m[2] + m[6] * m[6] + m[10] * m[10];
         if (std::fabs(len - 1.f) < .01f) {
             for (int i = 0; i < 3; i++) { world_cam[i] = m[4 * i + 3]; world_cam[3 + i] = m[4 * i + 2]; }
+            std::memcpy(world_m, m, sizeof m);
             world_cam_seen++;
         }
     }
@@ -1529,12 +1531,130 @@ void WidenCulling(CPU* c) {
 // ~170 against ~200, 2026-12-08.)
 const GameAddr kSetFrustum{0x494EAC}, kBuildProjection{0x57EFC0};
 bool wide_camera_test = false;
+
+// ---- the view kept in the area (DISPLAY's "Keep the view in the area": #17, #19, #9) ----
+// The game holds its camera so that the 3DS's view stays within the area's square (2026-12-14: walking west in
+// FieldLight26 it stopped with the view's edge at -32.08, the square's at -32; south at Lorule Castle at 32.29 against
+// 32). A wider view (the camera zoom, widescreen, Fill 16:10) reached past it, where the game has no scenery: the
+// neighbouring areas' ground without their trees and people, the area's own trees cut at its edge, the sky's blue. The
+// view is moved in instead, its frustum shifted at the near plane (0x494EAC's arguments, as the zoom's), per axis, with
+// the area's borders seen from the camera (the side ones at the view's middle row, as the game's own hold measures them;
+// the top and bottom ones exactly: a line across the ground, seen by a camera that isn't turned):
+//   - the game's camera in the area, the view reaching past a border: the view held at the border;
+//   - the game's camera within the 3DS's half view of a border (it scrolls to the next area, which shares the border):
+//     the shift goes over evenly from this area's hold to the next one's, met as the game's camera arrives there;
+//   - further past (a scene's camera elsewhere): the shift fades out over another half view.
+// An area narrower than the view: held as wide as the area, the rest past both sides alike. A change of area, of the
+// setting or of what the game shows eases the shift over (0.35 s): along the border the game's camera crosses the two
+// areas agree, across it the next area may hold the view elsewhere. Off the overworld, with a scene change pending, in
+// Octoball Derby's batting, with a turned camera (the game's aren't) or no camera this frame: none.
+// pica_sw.c pica_world_aspect takes the shifted projection (its off-centre terms grow with it); the layers about the
+// camera (screen_quad_probe) are measured from its middle. PWR_ALBW_HOLDLOG=1: the hold, twice a second.
+extern "C" int albw_area_square(float sq[4], float* link_y, int* key);   // neighbours.cpp
+std::atomic<float> hold_clip_x{0.f}, hold_clip_y{0.f};   // (the shift in the clip's units: pica_sw.c, the renderer's thread)
+struct ViewHold { float sx = 0.f, sy = 0.f; unsigned seen = ~0u, loads = ~0u; int key = -2; double last = 0.0, ease_until = 0.0, told = 0.0; };
+ViewHold hold;
+// one axis, in the near plane's units from the view's middle: the borders lo and hi, the 3DS's half view a3 and the
+// view's az
+float HoldAxis(float lo, float hi, float a3, float az) {
+    if (!(az > a3 + 1e-7f) || !(hi > lo) || !(a3 > 0.f)) return 0.f;
+    const float v = std::max(a3, std::min(az, (hi - lo) * .5f));   // (an area narrower than the view: as wide as it)
+    const float e = v - a3;                                          // the shift that holds the view at a border
+    if (!(e > 0.f)) return 0.f;
+    const float ulo = -lo, uhi = hi;                                 // the middle's way in from each border
+    if (ulo <= uhi) {
+        if (ulo >= a3) return std::max(0.f, v - ulo);
+        if (ulo >= -a3) return e * ulo / a3;                         // (e at a3 inside, -e at a3 past: the next area's hold)
+        return -e * std::max(0.f, 1.f - (-a3 - ulo) / (2.f * a3));
+    }
+    if (uhi >= a3) return -std::max(0.f, v - uhi);
+    if (uhi >= -a3) return -e * uhi / a3;
+    return e * std::max(0.f, 1.f - (-a3 - uhi) / (2.f * a3));
+}
+// the shift now (near-plane units, across and up), for the frustum's middle (mid, vmid), the 3DS's half view (h3, v3)
+// and the view's (hz, vz), the near plane at n
+void HoldShift(float n, float mid, float vmid, float h3, float v3, float hz, float vz, float* sx, float* sy) {
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    // once a frame, at its first frustum (the culling, which sees the camera, runs before them); the frame's others
+    // (an eye's, the passes') take the same shift
+    if (world_cam_seen == hold.seen) {
+        if (now - hold.last > .1) { hold.sx = hold.sy = 0.f; hold.key = -2; }   // (no camera of the game's for a while)
+        *sx = hold.sx; *sy = hold.sy;
+        return;
+    }
+    float tx = 0.f, ty = 0.f, sq[4], ly = 0.f;
+    int key = -1;
+    if (P::camera_limit.load(std::memory_order_relaxed) && P::enabled.load(std::memory_order_relaxed) &&
+        albw_area_square(sq, &ly, &key)) {
+        const float* m = world_m;
+        const float R[3] = {m[0], m[4], m[8]}, U[3] = {m[1], m[5], m[9]}, B[3] = {m[2], m[6], m[10]}, Pc[3] = {m[3], m[7], m[11]};
+        const float tc = B[1] > .5f ? (Pc[1] - ly) / B[1] : -1.f;   // (along the camera's view to Link's height)
+        if (!(std::fabs(B[0]) < .02f && std::fabs(R[1]) < .02f && tc > .5f && tc < 300.f && n > 0.f))
+            key = -3;   // (a scene's camera turned or looking up: no hold, eased out as for another area)
+        else {
+            const float gx = Pc[0] - B[0] * tc, gz = Pc[2] - B[2] * tc;   // the view's middle on the ground
+            bool ok = true;
+            const auto see = [&](float x, float z, float* ox, float* oy) {   // a point at Link's height in the near plane
+                const float v[3] = {x - Pc[0], ly - Pc[1], z - Pc[2]};
+                const float xc = R[0] * v[0] + R[1] * v[1] + R[2] * v[2], yc = U[0] * v[0] + U[1] * v[1] + U[2] * v[2];
+                const float zc = B[0] * v[0] + B[1] * v[1] + B[2] * v[2];
+                if (!(zc < -.01f)) { ok = false; return; }
+                *ox = n * xc / -zc; *oy = n * yc / -zc;
+            };
+            float x0, y0, x1, y1, xa, ya, xb, yb;
+            see(sq[0], gz, &x0, &y0); see(sq[1], gz, &x1, &y1);   // the side borders, at the view's middle row
+            see(gx, sq[2], &xa, &ya); see(gx, sq[3], &xb, &yb);   // the far and near ones
+            if (ok) {
+                tx = HoldAxis(std::min(x0, x1) - mid, std::max(x0, x1) - mid, h3, hz);
+                ty = HoldAxis(std::min(ya, yb) - vmid, std::max(ya, yb) - vmid, v3, vz);
+            }
+        }
+    }
+    if (key != hold.key || albw_state_loads() != hold.loads) {   // another area, or none: eased over; a state: at once
+        hold.ease_until = albw_state_loads() != hold.loads ? 0.0 : now + .35;
+        hold.key = key; hold.loads = albw_state_loads();
+    }
+    hold.seen = world_cam_seen;
+    if (now < hold.ease_until) {
+        const float k = 1.f - static_cast<float>(std::exp(-std::max(0.0, now - hold.last) / .07));
+        hold.sx += (tx - hold.sx) * k; hold.sy += (ty - hold.sy) * k;
+    } else { hold.sx = tx; hold.sy = ty; }
+    hold.last = now;
+    static bool first = true;
+    if (first && (tx != 0.f || ty != 0.f)) {
+        first = false;
+        std::fprintf(stderr, "albw: the view kept in the area (Keep the view in the area): held at an edge of area %d, %.0f%% of the view's half past the 3DS's\n",
+                     key, 100.f * (hz > 0.f ? (hz - h3) / hz : 0.f));
+    }
+    static const bool log = std::getenv("PWR_ALBW_HOLDLOG") != nullptr;
+    if (log && now - hold.told > .5) {
+        hold.told = now;
+        std::fprintf(stderr, "holdlog: area %d shift %.4f %.4f (target %.4f %.4f) of the view's half %.4f %.4f (the 3DS's %.4f %.4f)\n", key, hold.sx, hold.sy,
+                     tx, ty, hz, vz, h3, v3);
+    }
+    *sx = hold.sx; *sy = hold.sy;
+}
+
 void FrustumHook(CPU* c) {
     const float zf = ZoomFactor(), g = wide_camera_test ? WideGain() : 1.f, native = 400.f / 240.f;
-    if (zf == 1.f && g == 1.f) return;
     const float t = Fs(c->s[0]), b = Fs(c->s[1]), l = Fs(c->s[2]), r = Fs(c->s[3]);
     if (!(t - b > 0.f) || !(r - l > 0.f) || std::fabs((r - l) / (t - b) - native) > .01f) return;
-    const float mid = (l + r) * .5f, half = (r - l) * .5f * g * zf, vmid = (t + b) * .5f, vhalf = (t - b) * .5f * zf;
+    float mid = (l + r) * .5f, vmid = (t + b) * .5f;
+    const float half = (r - l) * .5f * g * zf, vhalf = (t - b) * .5f * zf;
+    // the view kept in the area: at the call that keeps the frustum (0x57EFC0 builds the projection from what it kept)
+    if (c->r[15] == static_cast<uint32_t>(kSetFrustum) && c->r[0] >= 0x00100000u && k_region_state(c->r[0] + 0x98)) {
+        const float n = Fs(rd32(c->r[0] + 0x94));   // (the near plane, kept beside the frustum: 0.2)
+        // the view's half in the frustum's units: the renderer squeezes the world's draws across (16:9 and wider) and up
+        // (16:10), showing that much more of what the frustum holds
+        float sx = 0.f, sy = 0.f;
+        HoldShift(n > .001f && n < 100.f ? n : 0.f, mid, vmid, (r - l) * .5f, (t - b) * .5f, half / P::ViewScale(), vhalf / P::ViewScaleV(), &sx, &sy);
+        mid += sx; vmid += sy;
+        // (in the projection the shaders get, turned for the top screen: the clip's x from the camera's up, its y from
+        // its right, negated; pica_sw.c takes this part of the off-centre terms back out of a layer about the camera)
+        hold_clip_x = vhalf > 0.f ? sy / vhalf : 0.f;
+        hold_clip_y = half > 0.f ? -sx / half : 0.f;
+    }
+    if (zf == 1.f && g == 1.f && mid == (l + r) * .5f && vmid == (t + b) * .5f) return;
     c->s[0] = Ws(vmid + vhalf);
     c->s[1] = Ws(vmid - vhalf);
     c->s[2] = Ws(mid - half);
@@ -1549,6 +1669,11 @@ extern "C" unsigned albw_world_camera(float out[6]) {
 // pica_sw.c screen_quad_probe: the camera zoom's frustum scale now (1/zoom; 1 when none), a layer about the camera put back
 // at the 3DS's framing by it
 extern "C" float albw_zoom_factor(void) { return ZoomFactor(); }
+// pica_sw.c screen_quad_probe: the view kept in the area's part of the world projection's off-centre terms (clip x, y)
+extern "C" void albw_hold_clip(float* x, float* y) {
+    *x = hold_clip_x.load(std::memory_order_relaxed);
+    *y = hold_clip_y.load(std::memory_order_relaxed);
+}
 extern "C" void albw_sm3dl_fixes_install(void) {
     { extern void albw_rumble_install(void); albw_rumble_install(); }   // (rumble_glue.cpp: the sound-effect cues)
     { extern void albw_neighbours_install(void); albw_neighbours_install(); }   // (neighbours.cpp: the terrain past the area)
