@@ -776,7 +776,7 @@ static int tex_upload_(Tex *t) {
    the copied memory rows end up at the top of the texture's image rows), recorded after the draws so far. tex_get uses
    it while the texture's guest bytes still hold what that copy wrote. */
 static void seal(void);
-typedef struct { uint32_t addr, w, h, fmt, span, checked_list, hgen; uint64_t hash; int valid, deferred; uint32_t cw, ch, batch; Img im; } CopyAlias;
+typedef struct { uint32_t addr, w, h, fmt, span, checked_list, hgen; uint64_t hash; int valid, deferred, opaque; uint32_t cw, ch, batch; Img im; } CopyAlias;
 /* deferred: its guest bytes are not written (only the image has the copy); cw x ch: the part written (a TextureCopy of a
    target: its width, the first ch memory rows), batch: the batch holding the GPU work */
 #define MAX_ALIAS 8
@@ -824,12 +824,21 @@ static void alias_writeback(CopyAlias *a, int can_flush) {
     /* image row j = memory row H - 1 - j (tex_upload's order); the copy wrote memory rows 0..ch-1, columns 0..cw-1 */
     static const uint8_t mx2[8] = { 0, 1, 4, 5, 16, 17, 20, 21 }, my2[8] = { 0, 2, 8, 10, 32, 34, 40, 42 };
     const uint8_t *src = mat_buf.ptr; uint8_t *base = g_mem + a->addr;
+    /* in the texture's own format: a 16-bit copy written as RGBA8 took twice its bytes and ran over what lies after it */
+    const uint32_t bpp = a->fmt == 0 ? 4 : a->fmt == 1 ? 3 : 2;
     for (uint32_t r2 = 0; r2 < a->ch; r2++) {
         const uint8_t *row = src + (size_t)(H - 1 - r2) * W * 4;
         for (uint32_t x = 0; x < a->cw; x++) {
-            uint8_t *q = base + (mx2[x & 7] + my2[r2 & 7] + (x & ~7u) * 8 + (r2 & ~7u) * W) * 4;
+            uint8_t *q = base + (mx2[x & 7] + my2[r2 & 7] + (x & ~7u) * 8 + (r2 & ~7u) * W) * bpp;
             const uint8_t *c = row + (size_t)x * 4;
-            q[0] = c[3]; q[1] = c[2]; q[2] = c[1]; q[3] = c[0];   /* RGBA8 in memory: A, B, G, R */
+            uint32_t v;
+            switch (a->fmt) {
+            case 0: q[0] = c[3]; q[1] = c[2]; q[2] = c[1]; q[3] = c[0]; break;   /* RGBA8 in memory: A, B, G, R */
+            case 1: q[0] = c[2]; q[1] = c[1]; q[2] = c[0]; break;                /* RGB8: B, G, R */
+            case 2: v = (uint32_t)(c[0] >> 3) << 11 | (uint32_t)(c[1] >> 3) << 6 | (uint32_t)(c[2] >> 3) << 1 | (c[3] >= 128); q[0] = (uint8_t)v; q[1] = (uint8_t)(v >> 8); break;   /* RGB5A1 */
+            case 3: v = (uint32_t)(c[0] >> 3) << 11 | (uint32_t)(c[1] >> 2) << 5 | (uint32_t)(c[2] >> 3); q[0] = (uint8_t)v; q[1] = (uint8_t)(v >> 8); break;   /* RGB565 */
+            default: v = (uint32_t)(c[0] >> 4) << 12 | (uint32_t)(c[1] >> 4) << 8 | (uint32_t)(c[2] >> 4) << 4 | (uint32_t)(c[3] >> 4); q[0] = (uint8_t)v; q[1] = (uint8_t)(v >> 8); break;   /* RGBA4 */
+            }
         }
     }
     rt_mem_written(a->addr, a->addr + a->span);
@@ -855,17 +864,33 @@ int pica_vk_texture_copy(uint32_t in, uint32_t out, uint32_t size, uint32_t in_l
     for (int i = 0; i < nsurf; i++) if (!surfs[i].depth && !surfs[i].sub && surfs[i].addr == in && surfs[i].synced && surf_size(&surfs[i]) == size) { s = &surfs[i]; break; }
     if (!s) return 0;
     uint32_t bpp = surf_bpp(s), iw = (in_line & 0xffff) * 16, ig = (in_line >> 16) * 16, ow = (out_line & 0xffff) * 16, og = (out_line >> 16) * 16;
-    if (iw != s->w * 8 * bpp || ig || ow != iw || (iw + og) % (8 * bpp)) return 0;   /* whole tile rows, repacked with a gap */
-    uint32_t W = (iw + og) / (8 * bpp), H = 8; while (H < s->h) H <<= 1;   /* the texture's shape: its width from the stride, power-of-two height */
-    uint32_t S = (uint32_t)cur_scale, span = (s->h / 8) * (iw + og);
+    /* whole tile rows, repacked with a gap: read a tile row at a time (Samus Returns), or as one run (A Link Between
+       Worlds' Gear screen copies its top screen whole that way, for the picture of the view it shows behind itself: it came
+       from the 1x bytes, blocky at a high internal resolution, #9) */
+    const uint32_t row = s->w * 8 * bpp;
+    if (ig || ow != row || iw % row || (row + og) % (8 * bpp)) return 0;
+    uint32_t W = (row + og) / (8 * bpp), H = 8; while (H < s->h) H <<= 1;   /* the texture's shape: its width from the stride, power-of-two height */
+    uint32_t S = (uint32_t)cur_scale, span = (s->h / 8) * (row + og);
     CopyAlias *a = NULL;
     for (int i = 0; i < MAX_ALIAS && !a; i++) if (aliases[i].im.img && aliases[i].addr == out) a = &aliases[i];
     for (int i = 0; i < MAX_ALIAS && !a; i++) if (!aliases[i].im.img) a = &aliases[i];
     if (!a) a = &aliases[alias_seq++ % MAX_ALIAS];
+    /* A target without alpha (RGB8, RGB565: A Link Between Worlds' top screen) is sampled as opaque, as its bytes are; its
+       image keeps whatever alpha the draws left (the image is RGBA8), and the Gear screen's picture of the view, drawn
+       with it, let the buffer's old picture through: a ghost of the touch screen over the view (#9, 2026-12-16) */
+    const int opaque = s->fmt == 1 || s->fmt == 3;
     int fresh = 0;
-    if (!a->im.img || a->w != W || a->h != H) {
+    if (!a->im.img || a->w != W || a->h != H || a->opaque != opaque) {
         if (a->im.img) img_retire(&a->im);
         if (img_create(&a->im, W * S, H * S, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) { memset(a, 0, sizeof *a); return 0; }
+        if (opaque) {   /* its view reads alpha as 1 */
+            vkDestroyImageView(dev, a->im.view, NULL);
+            VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = a->im.img, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                .format = VK_FORMAT_R8G8B8A8_UNORM, .components = { VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_ONE },
+                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+            if (vkCreateImageView(dev, &vi, NULL, &a->im.view)) { a->im.view = VK_NULL_HANDLE; img_retire(&a->im); memset(a, 0, sizeof *a); return 0; }
+        }
+        a->opaque = opaque;
         fresh = 1;
     }
     begin_batch();
@@ -925,9 +950,10 @@ int pica_vk_transfer_gpu(uint32_t in, uint32_t out, uint32_t in_dim, uint32_t ou
     for (int k = 0; k < MAX_ALIAS && !a; k++) { CopyAlias *c = &aliases[alias_seq++ % MAX_ALIAS]; if (c != src) a = c; }
     if (!a) return 0;
     int fresh = 0;
-    if (!a->im.img || a->w != ow || a->h != oh) {
+    if (!a->im.img || a->w != ow || a->h != oh || a->opaque) {   /* (not a view that reads alpha as 1: pica_vk_texture_copy) */
         if (a->im.img) img_retire(&a->im);
         if (img_create(&a->im, ow * S, oh * S, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) { memset(a, 0, sizeof *a); return 0; }
+        a->opaque = 0;
         fresh = 1;
     }
     begin_batch();
