@@ -11,6 +11,7 @@
 
 #include <array>
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -100,6 +101,13 @@ struct PlayerSettings {
     /// once (as alinkbetweenscreens-direct); the launcher still opens when the game can't start, a newer release waits, the game
     /// crashed or its menu's Quit to the launcher asked (native/runtime/albw/launcher.cpp). Off by default.
     bool skip_launcher = false;
+    // Online co-op (native/runtime/coop_net.h): the CO-OP tab's
+    int online_mode = 0;         ///< How players connect: 0 the private relay, 1 direct when possible, 2 LAN or address
+    std::string online_name;     ///< This player's name, as the others see it ("": Player)
+    bool online_public = false;  ///< Rooms hosted here are in the public list
+    bool online_names = true;    ///< The others' names over their Links
+    std::string online_code;     ///< The room code last typed
+    std::string online_address;  ///< The host's address last typed
     // The video settings the player last set by hand, which no preset makes (the Display tab's Custom): kept when a
     // preset replaces them, so Custom brings them back
     bool custom_video = false; ///< The values below are the player's (none yet: Custom is not offered)
@@ -579,6 +587,8 @@ private:
     /// Beside the pause menu and file select: the controls the game only offers by touch, and
     /// how to reach them with touch mode; in touch mode, its own controls.
     void DrawControlHints(float width, float height);
+    void DrawCoop(float scale, float width, float height);   ///< Online co-op over the game: the others' names, who came and went, the room's code
+    bool DrawCoopTab(PlayerSettings& p, bool launcher, float label_width, float scale, const std::function<void()>& default_focus);
     void DrawMenu(float scale, bool appearing);
     void DrawNamePrompt(float scale, bool appearing);
     void DrawHint(float scale, float width, float height);
@@ -619,6 +629,7 @@ private:
     bool was_visible = false;
     float fps = 0.f;
     std::atomic<float> fps_bottom{0.f};
+    std::deque<std::pair<double, std::string>> coop_notices;   ///< Online co-op's news and when each goes (the drawing thread's)
     int hint_set = -1;      ///< Control hints shown (or fading out), an index in the hint sets
     float hint_alpha = 0.f;
     std::uint64_t fps_frames = 0; ///< Game frames when the count started

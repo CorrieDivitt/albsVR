@@ -7,6 +7,7 @@
 # emulator-based build's externals/sdl2/SDL is one); zstd the same way (libzstd-dev, or the third argument: the
 # emulator-based build's externals/zstd). LINUXDEPLOY: the linuxdeploy AppImage (it collects libpng and
 # the others the program links; the system keeps glibc, the Vulkan loader, X11, Wayland and the sound servers).
+# ALBW_NETDEPS: online co-op's libraries (tools/build_netdeps.sh; default ~/albs-netdeps, built there when missing).
 # ALBW_JOBS: parallel compiles (default 8). The AppImage holds the program, recomp/ (the recompiler: the launcher
 # builds the native code from the player's dump with it), recomplauncher.json (RecompLauncher's profile) and the
 # licenses. No game code or data.
@@ -24,8 +25,10 @@ version="$(sed -n 's/^set(ALBW_NATIVE_VERSION "\([^"]*\)").*/\1/p' "$root/native
 [ -n "$version" ] || { echo "no ALBW_NATIVE_VERSION in native/CMakeLists.txt" >&2; exit 1; }
 [ -x "$linuxdeploy" ] || { echo "no linuxdeploy at $linuxdeploy (set LINUXDEPLOY)" >&2; exit 1; }
 
+netdeps="${ALBW_NETDEPS:-$HOME/albs-netdeps}"
+JOBS="$jobs" bash "$root/tools/build_netdeps.sh" "$netdeps"
 cmake -S "$root/native" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release ${sdl:+-DALBW_SDL2_SOURCE="$sdl"} \
-      ${zstd:+-DALBW_ZSTD_SOURCE="$zstd"}
+      ${zstd:+-DALBW_ZSTD_SOURCE="$zstd"} -DALBW_NETDEPS="$netdeps"
 ninja -C "$build" -j "$jobs" alinkbetweenscreens
 
 appdir="$build/AppDir"
@@ -53,6 +56,8 @@ cp "$root/license.txt" "$appdir/usr/share/doc/alinkbetweenscreens/LICENSE-GPL-2.
 cp "$root/externals/albw-imgui/LICENSE.txt" "$appdir/usr/share/doc/alinkbetweenscreens/LICENSE-Dear-ImGui.txt"
 cp "$root/native/runtime/shaders/fsr/LICENSE-AMD-FidelityFX.txt" "$appdir/usr/share/doc/alinkbetweenscreens/"
 cp "$root/native/runtime/drm_lease/LICENSE-MHGU-Recomp.txt" "$appdir/usr/share/doc/alinkbetweenscreens/"   # the leased second display, MIT
+cp "$root/native/third_party/albw-coop/LICENSE" "$appdir/usr/share/doc/alinkbetweenscreens/LICENSE-ALBW-co-op.txt"   # online co-op's Links, MIT
+for f in "$netdeps"/licenses/*; do cp "$f" "$appdir/usr/share/doc/alinkbetweenscreens/LICENSE-online-$(basename "$f")"; done   # online co-op's libraries
 if [ -n "$zstd" ]; then cp "$zstd/LICENSE" "$appdir/usr/share/doc/alinkbetweenscreens/LICENSE-zstd.txt"   # zstd, BSD
 elif [ -f /usr/share/doc/libzstd1/copyright ]; then cp /usr/share/doc/libzstd1/copyright "$appdir/usr/share/doc/alinkbetweenscreens/LICENSE-zstd.txt"; fi
 cp "$root/tools/package/alinkbetweenscreens.png" "$appdir/usr/share/icons/hicolor/512x512/apps/alinkbetweenscreens.png"

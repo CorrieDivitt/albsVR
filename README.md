@@ -101,6 +101,22 @@ English, French or Spanish: the launcher's **Language** (GAME tab). Both read th
 a file from one continues in the other; save states load only into the release that made them.
 The Japanese release is not supported yet: the launcher says so when it sees it.
 
+## Online co-op (experimental)
+
+Play with up to three friends. Everyone plays their own game with their own save, and in the same area you see each
+other's Link: where they are, what they do, their gear and their tunic's colors. Items, enemies and story progress are
+not shared yet. The North American and European releases can play together.
+
+In the game, open the menu (F1, or Back + Start) and the **CO-OP** tab:
+
+- **Host a room** gives you a room code. Your friends type it in their CO-OP tab and choose **Join**.
+- **Private relay** (the default) needs no router setup, and nobody sees your address. **Direct when possible** connects the
+  players' computers to each other where it can, which is faster but shows them each other's address.
+- **LAN or address** uses no service: your friends join by the host's address, on your network, over a VPN such as
+  Tailscale, or with UDP port 24874 forwarded to the host.
+
+Everyone needs the same version. Frame rate, resolution and screen shape can differ.
+
 ## Controls
 
 | Action | Controller | Keyboard |
@@ -244,6 +260,9 @@ No dump is needed to build: the program holds nothing from the game. It needs CM
 GCC or Clang, SDL2, the Vulkan headers and loader, glslc (or glslangValidator), zstd, and
 libpng with zlib. The version is `ALBW_NATIVE_VERSION` in `native/CMakeLists.txt`.
 
+Online co-op's room codes need libdatachannel: `tools/build_netdeps.sh <folder>` builds it (pinned sources), and
+`-DALBW_NETDEPS=<folder>` gives it to CMake. Without it, co-op connects by address only.
+
 ### Windows (MSYS2 UCRT64)
 
 ```sh
@@ -293,12 +312,14 @@ downloads from its releases, not part of A Link Between Screens. Problems with a
 logic are for its page; problems with running it here are for ours. The controller rumble is by
 [@AbstractMonkey](https://github.com/AbstractMonkey), from
 [albw-native](https://github.com/spacestate1/albw-native)
-([PR #49](https://github.com/spacestate1/albw-native/pull/49), MIT).
+([PR #49](https://github.com/spacestate1/albw-native/pull/49), MIT). Online co-op draws the other
+players the way [ALBW](https://github.com/Benjifilly/ALBW) by Benjifilly (MIT) found to do it, and
+connects them with [libdatachannel](https://github.com/paullouisageneau/libdatachannel).
 
 ## License
 
 `native/` is GPL-3.0-or-later (`native/LICENSE`); `src/` and `tools/` are GPL-2.0-or-later
 (`license.txt`). Dear ImGui, AMD FidelityFX FSR 1 and albw-native's rumble
-(`native/third_party/albw-native/LICENSE`) are MIT. *The Legend of Zelda: A Link
+(`native/third_party/albw-native/LICENSE`) and ALBW (`native/third_party/albw-coop/LICENSE`) are MIT. *The Legend of Zelda: A Link
 Between Worlds* belongs to Nintendo; this project contains none of it and is not affiliated with
 Nintendo.

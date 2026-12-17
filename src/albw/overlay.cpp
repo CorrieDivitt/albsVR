@@ -26,6 +26,8 @@
 #include "albw/cheats.h"
 #include "albw/frame_rate.h"
 #include "albw/overlay.h"
+#include "coop_net.h"
+#include "../../native/runtime/albw/coop.h"
 #include "albw/presentation.h"
 
 namespace ALBW {
@@ -1148,6 +1150,7 @@ void Overlay::BuildFrame(std::uint32_t width, std::uint32_t height, void (*new_f
     if (!show) {
         DrawControlHints(static_cast<float>(width), static_cast<float>(height));
     }
+    if (!launching) DrawCoop(scale, static_cast<float>(width), static_cast<float>(height));
     if (GetPlayerSettings().show_fps && !launching) {
         DrawFps(scale, static_cast<float>(width));
     } else {
@@ -1192,6 +1195,184 @@ void Overlay::DrawHint(float scale, float width, float height) {
     draw->AddText(ImGui::GetFont(), size, pos, IM_COL32(255, 247, 230, static_cast<int>(255 * alpha)),
                   label);
     (void)width;
+}
+
+// ---- online co-op (native/runtime/coop_net.cpp, albw/coop.cpp) ----
+/// A text field chosen with the pad's choosing button starts typing (ImGui types only on the pad's top face button: the
+/// Steam Deck's keyboard never came up)
+static void ChooseToType() {
+    const ImGuiKey choose = ImGui::GetIO().ConfigNavSwapGamepadButtons ? ImGuiKey_GamepadFaceRight : ImGuiKey_GamepadFaceDown;
+    if (ImGui::IsItemFocused() && !ImGui::IsItemActive() && ImGui::IsKeyPressed(choose, false)) ImGui::SetKeyboardFocusHere(-1);
+}
+
+/// Over the game: the others' names over their Links (an arrow at the edge for one out of view), who came and went, and
+/// the room's code while its host waits for someone
+void Overlay::DrawCoop(float scale, float width, float height) {
+    if (!CoopNet::Active() && coop_notices.empty()) return;
+    auto* draw = ImGui::GetBackgroundDrawList();
+    ImFont* font = Theme::title_font ? Theme::title_font : ImGui::GetFont();
+    const auto text = [&](float size, ImVec2 at, ImU32 color, const std::string& s, float alpha) {
+        const ImU32 shade = IM_COL32(20, 10, 4, static_cast<int>(230 * alpha));
+        const float o = std::max(1.f, size * .055f);
+        for (int i = 0; i < 8; ++i) draw->AddText(font, size, {at.x + o * std::cos(i * .785f), at.y + o * std::sin(i * .785f)}, shade, s.c_str());
+        draw->AddText(font, size, at, color, s.c_str());
+    };
+    const CoopNet::Status st = CoopNet::GetStatus();
+    if (GetPlayerSettings().online_names) {
+        for (const Coop::Tag& t : Coop::Tags(width, height)) {
+            const float size = std::max(height * .031f, 14.f), alpha = t.paused ? .55f : t.on_screen ? 1.f : .8f;
+            const std::string label = t.paused ? t.name + " (paused)" : t.name;
+            const ImVec2 w = font->CalcTextSizeA(size, FLT_MAX, 0.f, label.c_str());
+            // (his tunic's color, lightened so a dark one still reads)
+            const auto light = [&](int shift) { const float c = static_cast<float>(t.color >> shift & 255); return static_cast<int>(c + (255.f - c) * .68f); };
+            const ImU32 color = IM_COL32(light(16), light(8), light(0), static_cast<int>(255 * alpha));
+            const float x = std::clamp(t.x - w.x * .5f, 4.f, std::max(4.f, width - w.x - 4.f)), y = std::clamp(t.on_screen ? t.y - w.y : t.y - w.y * .5f, 4.f, height - w.y - 4.f);
+            text(size, {x, y}, color, label, alpha);
+            if (!t.on_screen) {   // the way to him
+                const float a = std::atan2(t.dy * height, t.dx * width), r = size * .42f;
+                const ImVec2 c{x + w.x * .5f + std::cos(a) * (w.x * .5f + size * .7f), y + w.y * .5f + std::sin(a) * (w.y * .5f + size * .5f)};
+                const auto at = [&](float d, float k) { return ImVec2{c.x + std::cos(a + d) * r * k, c.y + std::sin(a + d) * r * k}; };
+                draw->AddTriangleFilled(at(0.f, 1.f), at(2.5f, 1.f), at(-2.5f, 1.f), color);
+            }
+        }
+    }
+    for (std::string s; !(s = CoopNet::TakeNotice()).empty();) coop_notices.push_back({previous_time + 5.0, s});
+    while (!coop_notices.empty() && coop_notices.front().first < previous_time) coop_notices.pop_front();
+    float y = height * .16f;
+    const auto card = [&](const std::string& s, float size, float alpha) {
+        const ImVec2 w = font->CalcTextSizeA(size, FLT_MAX, 0.f, s.c_str());
+        const float pad = size * .5f;
+        const ImVec2 a{(width - w.x) * .5f - pad, y}, b{(width + w.x) * .5f + pad, y + w.y + pad};
+        draw->AddRectFilled(a, b, IM_COL32(30, 17, 10, static_cast<int>(205 * alpha)), pad * .5f);
+        draw->AddRect(a, b, Theme::Fade(Theme::Cyan, .6f * alpha), pad * .5f, 0, std::max(1.f, scale));
+        draw->AddText(font, size, {a.x + pad, a.y + pad * .5f}, IM_COL32(255, 247, 230, static_cast<int>(255 * alpha)), s.c_str());
+        y = b.y + pad * .6f;
+    };
+    if (st.phase == CoopNet::InRoom && st.host && CoopNet::OthersHere() == 0) {
+        const std::string& give = st.mode == CoopNet::Address ? st.address : st.code;
+        if (!give.empty()) card((st.mode == CoopNet::Address ? "Your address  " : "Room code  ") + give, 22.f * scale, 1.f);
+    }
+    for (const auto& n : coop_notices) card(n.second, 18.f * scale, static_cast<float>(std::clamp((n.first - previous_time) * 2.0, 0.0, 1.0)));
+}
+
+/// The CO-OP tab: this player's name, how to connect, hosting and joining a room (in the game), and who is in it. Returns
+/// whether a setting changed.
+bool Overlay::DrawCoopTab(PlayerSettings& p, bool in_launcher, float label_width, float scale, const std::function<void()>& default_focus) {
+    bool changed = false;
+    const auto row = [&](const char* label) { Label(label, label_width); ImGui::SetNextItemWidth(-FLT_MIN); };
+    const ImVec2 button{-FLT_MIN, 0.f};
+    const CoopNet::Status st = CoopNet::GetStatus();
+    const auto field = [&](const char* id, const char* hint, std::string& value, int most, ImGuiInputTextFlags flags) {   // kept as typed
+        char b[64];
+        std::snprintf(b, sizeof b, "%s", value.c_str());
+        const bool typed = ImGui::InputTextWithHint(id, hint, b, static_cast<std::size_t>(std::min(most + 1, 64)), flags);
+        ChooseToType();
+        if (typed) { value = b; changed = true; }
+    };
+    const auto status_line = [&] {
+        if (st.message.empty()) return;
+        ImGui::PushTextWrapPos(0.f);
+        ImGui::TextColored({1.f, .62f, .4f, 1.f}, "%s", st.message.c_str());
+        ImGui::PopTextWrapPos();
+    };
+    const auto settings = [&] {
+        CoopNet::Settings s;
+        s.mode = p.online_mode;
+        s.listed = p.online_public;
+        s.name = p.online_name;
+        return s;
+    };
+    if (st.phase == CoopNet::Off || in_launcher) {
+        Note("Play with up to three friends online. Everyone plays their own game and save; in the same area, you see each other's Link. "
+             "Items, enemies and story progress aren't shared yet.");
+        ImGui::Spacing();
+        status_line();   // (why the last room ended: at the top, in sight)
+        row("Your name");
+        field("##coopname", "Player", p.online_name, CoopNet::kNameMax, 0);
+        default_focus();
+        row("Connection");
+        static constexpr const char* modes[] = {"Private relay", "Direct when possible", "LAN or address"};
+        if (ImGui::Combo("##coopmode", &p.online_mode, modes, 3)) changed = true;
+        Note(p.online_mode == 0   ? "A room code to give your friends. Play goes through our relay: no router setup, and nobody sees your address."
+             : p.online_mode == 1 ? "A room code too, but the players' computers connect to each other where they can: faster, and they can see each other's address."
+                                  : "No room service: friends on your network, on a VPN like Tailscale, or with UDP port 24874 forwarded to the host.");
+        if (p.online_mode != 2 && !CoopNet::RoomsAvailable()) Note("This build has no room codes: choose LAN or address.");
+        row("Names over players");
+        changed |= OnOff("##coopnames", &p.online_names);
+        ImGui::Spacing();
+        if (in_launcher) { Note("Host or join a room from this tab in the game: F1, or Back + Start."); return changed; }
+        if (ImGui::Button("Host a room", button)) CoopNet::Host(settings());
+        if (p.online_mode != 2) {
+            row("Show my room in the public list");
+            changed |= OnOff("##cooppublic", &p.online_public);
+        }
+        ImGui::Spacing();
+        if (p.online_mode == 2) {
+            row("Host's address");
+            field("##coopaddress", "192.168.1.20", p.online_address, 60, 0);
+        } else {
+            row("Room code");
+            field("##coopcode", "a friend's code", p.online_code, 7, ImGuiInputTextFlags_CharsUppercase | ImGuiInputTextFlags_CharsNoBlank);
+        }
+        const std::string to = p.online_mode == 2 ? p.online_address : CoopNet::CleanCode(p.online_code);
+        ImGui::BeginDisabled(to.empty());
+        if (ImGui::Button("Join", button)) CoopNet::Join(settings(), to);
+        ImGui::EndDisabled();
+        if (p.online_mode != 2 && CoopNet::RoomsAvailable()) {
+            ImGui::Spacing();
+            ImGui::SeparatorText("Public rooms");
+            const std::vector<CoopNet::Room> rooms = CoopNet::PublicRooms();
+            if (rooms.empty()) Note("None right now.");
+            for (std::size_t i = 0; i < rooms.size() && i < 20; ++i) {
+                char line[96];
+                std::snprintf(line, sizeof line, "%s's room    %d of %d players###room%zu", rooms[i].name.c_str(), rooms[i].players, rooms[i].max, i);
+                ImGui::BeginDisabled(rooms[i].players >= rooms[i].max);
+                if (ImGui::Button(line, button)) CoopNet::Join(settings(), rooms[i].code);
+                ImGui::EndDisabled();
+            }
+        }
+        return changed;
+    }
+    if (st.phase == CoopNet::Connecting) {
+        ImGui::TextUnformatted("Connecting...");
+        status_line();
+        if (ImGui::Button("Cancel", button)) CoopNet::Leave();
+        default_focus();
+        return changed;
+    }
+    const std::string& give = st.mode == CoopNet::Address ? st.address : st.code;
+    if (!give.empty()) {
+        Label(st.mode == CoopNet::Address ? "Your address on this network" : "Room code", label_width);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(Theme::Cyan));
+        ImGui::SetWindowFontScale(1.35f);
+        ImGui::TextUnformatted(give.c_str());
+        ImGui::SetWindowFontScale(1.f);
+        ImGui::PopStyleColor();
+        if (ImGui::Button("Copy it", button)) ImGui::SetClipboardText(give.c_str());
+        default_focus();
+        if (st.host) Note(st.mode == CoopNet::Address ? "Friends on your network type this; others need your internet address and the port forwarded." : "Friends type this code in their CO-OP tab.");
+    }
+    status_line();
+    ImGui::Spacing();
+    ImGui::SeparatorText("Players");
+    for (int i = 0; i < CoopNet::kPlayers; ++i) {
+        const CoopNet::Player& o = st.players[i];
+        if (!o.here) continue;
+        Label((o.name + (i == 0 ? " (host)" : "")).c_str(), label_width);
+        if (i == st.self) { ImGui::TextUnformatted("You"); continue; }
+        const Coop::Where w = Coop::WhereIs(i);
+        char area[64] = "In a menu", link[48] = "";
+        if (w.same_area) std::snprintf(area, sizeof area, "Here with you");
+        else if (w.in_play) albw_area_name(w.course, w.stage + 1, area, sizeof area);
+        if (o.ping_ms >= 0) std::snprintf(link, sizeof link, "    %d ms%s%s", o.ping_ms, o.route.empty() ? "" : ", ", o.route.c_str());
+        ImGui::Text("%s%s", area, link);
+    }
+    ImGui::Spacing();
+    row("Names over players");
+    changed |= OnOff("##coopnames", &p.online_names);
+    if (ImGui::Button(st.host ? "Close the room" : "Leave the room", button)) CoopNet::Leave();
+    (void)scale;
+    return changed;
 }
 
 void Overlay::DrawControlHints(float width, float height) {
@@ -1958,8 +2139,8 @@ void Overlay::DrawMenu(float scale, bool appearing) {
     bool player_changed = false;
     bool emulator_changed = false;
 
-    // An eighth page, REPORT (a bug report sent to GitHub with a session's log): the launcher's, and the game's menu's
-    const int TabCount = l.report_tab ? 8 : 7;
+    // A ninth page, REPORT (a bug report sent to GitHub with a session's log): the launcher's, and the game's menu's
+    const int TabCount = l.report_tab ? 9 : 8;
     if (tab >= TabCount) tab = 0;
     if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) || ImGui::IsKeyPressed(ImGuiKey_PageUp, false)) {
         requested_tab = (tab + TabCount - 1) % TabCount;
@@ -2058,13 +2239,13 @@ void Overlay::DrawMenu(float scale, bool appearing) {
     // PageUp / PageDown (above) or a click change it; focus stays in the page.
     if (requested_tab >= 0) tab = requested_tab;
     {
-        static constexpr const char* names[8] = {"GAME", "DISPLAY", "HUD", "CONTROLS", "MODS", "TEXTURES", "CHEATS", "REPORT"};
+        static constexpr const char* names[9] = {"GAME", "DISPLAY", "HUD", "CONTROLS", "MODS", "TEXTURES", "CHEATS", "CO-OP", "REPORT"};
         ImDrawList* draw = ImGui::GetWindowDrawList();
         float px = 17.f * scale, track = 2.5f * scale;
         const float pad = 14.f * scale, h = 36.f * scale;
         const ImVec2 start = ImGui::GetCursorScreenPos();
         const float avail = ImGui::GetContentRegionAvail().x;
-        float widths[8], total = 0.f;
+        float widths[9], total = 0.f;
         for (int i = 0; i < TabCount; ++i) total += widths[i] = Theme::Measure(Theme::title_font, px, names[i], track);
         if (const float room = avail - TabCount * pad * 2.f; total > room && total > 0.f) {   // (the launcher's eight: smaller)
             const float k = std::max(.6f, room / total);
@@ -2696,7 +2877,11 @@ void Overlay::DrawMenu(float scale, bool appearing) {
             Note("Your rupees are kept at 9999: what you spend comes back at once. Your save keeps the count.");
             end_tab_item();
         }
-        if (l.report_tab && tab_item("Report", 7)) {
+        if (tab_item("Co-op", 7)) {
+            player_changed |= DrawCoopTab(p, l.active, label_width, scale, default_focus);
+            end_tab_item();
+        }
+        if (l.report_tab && tab_item("Report", 8)) {
             if (fresh) {
                 Act(OverlayAction::Kind::LauncherReportLogs);   // (the logs as they are now)
                 report_logs_pending = l.report_logs.empty();     // (the game's menu reads them when the tab first opens)
