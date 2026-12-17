@@ -2096,10 +2096,13 @@ static float screen_quad_k = 1.f;   /* (its scale across the view: 1 for one ove
    again. (Not the interface's: the layouts' camera, c0 (0, 0, cot, 0), w about 1508.) */
 static int screen_quad_probe(void) {
     {   /* PWR_SQPROBE=1 (a test): each top-screen world draw's extent in clip units, its vertices and w, once per
-           shader, texture and vertex count (what a layer over the picture is that screen_quad_probe does not take) */
-        static int on = -1; if (on < 0) on = getenv("PWR_SQPROBE") != NULL;
+           shader, texture and vertex count (what a layer over the picture is that screen_quad_probe does not take);
+           PWR_SQPROBE=<s>: from that many seconds after the first top-screen draw */
+        static int on = -1; static double from, t0; if (on < 0) { const char *e = getenv("PWR_SQPROBE"); on = e != NULL; if (e) from = atof(e);
+                                                                 struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); t0 = (double)ts.tv_sec + ts.tv_nsec * 1e-9; }
+        if (on && from > 0.) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); if ((double)ts.tv_sec + ts.tv_nsec * 1e-9 - t0 < from) on = 2; else on = 1; }   /* (PWR_SQPROBE=<s>: from then on) */
         static uint64_t seen[256]; static int ns;
-        if (on && albw_single() && nvlist && nvlist <= 4096 && f24(R(0x041)) == 120.f && f24(R(0x043)) == 200.f && !pica_overlay_replaying() && ns < 256) {
+        if (on == 1 && albw_single() && nvlist && nvlist <= 4096 && f24(R(0x041)) == 120.f && f24(R(0x043)) == 200.f && !pica_overlay_replaying() && ns < 256) {
             const uint64_t key = (uint64_t)(R(0x2BA) & 0xffff) << 48 ^ (uint64_t)R(0x085) << 16 ^ nvlist;
             int dup = 0; for (int i = 0; i < ns; i++) dup |= seen[i] == key;
             if (!dup) {
@@ -2195,6 +2198,22 @@ static int screen_quad_probe(void) {
         screen_quad_k = 2.f / (hx + hy);
         static int told; if (told < 3) { told++; fprintf(stderr, "pica: a flat quad over the camera's whole picture, %.3f of the screen (%u vertices, %s depth test): stretched across the view\n", .5f * (hx + hy), nvlist, depth ? "with" : "no"); }
         return 1;
+    }
+    /* ...and a flat layer without depth test over all of the 3DS's own picture, of another shape than the camera's: the
+       final battle's flash and darkening as Yuga Ganon is struck (two quads before him, larger up the screen than across,
+       sized to cover the game's own framing as its camera closes in). The camera zoom (its frustum widened) and a wider
+       view left the view's sides bright beside a dark middle, the dark ~60% of a 21:9 view at zoom 0.6 (2026-12-16, the
+       user's state). One that covers the 3DS's frame (its half-extents there: the zoom's 1/factor, and across that over
+       the camera's widening) is made as large as covers the view, about its middle, never smaller. */
+    if (!depth && flat && nvlist >= 4 && w0 < 500.f && fabsf(x0 + x1) < .05f * hx && fabsf(y0 + y1) < .05f * hy) {
+        extern float albw_zoom_factor(void);
+        const float zf = albw_zoom_factor(), native = 400.f / 240.f, au = pica_world_aspect();
+        const float nv = zf > 1.f ? 1.f / zf : 1.f, na = nv * (au > native + .01f ? native / au : 1.f);
+        if (hx >= .97f * nv && hy >= .97f * na && (hx < 1.f || hy < 1.f)) {
+            screen_quad_k = fmaxf(1.f / hx, 1.f / hy);
+            static int told; if (told < 3) { told++; fprintf(stderr, "pica: a flat layer over the 3DS's whole picture, %.3f by %.3f of the screen (%u vertices, no depth test): %.2f times larger, over the view\n", hx, hy, nvlist, screen_quad_k); }
+            return 1;
+        }
     }
     return 0;
 }
