@@ -66,7 +66,8 @@ struct Foe {
     bool killed = false;                      // it died here
     uint16_t taken[CoopNet::kPlayers]{};      // what the others did to it, taken already
     bool fell[CoopNet::kPlayers]{};
-    int target = -1, waits = 0;               // a blow of another player's to come: the health it leaves
+    int owed = 0, waits = 0;                  // the others' blows still to come: what they take (an amount: this player may hit it meanwhile)
+    bool doomed = false;                      // it died in another game
     int driver = -1;                          // whose copy has it
     float to[3]{}, dist = 0;
     uint32_t yaw = 0;
@@ -82,6 +83,8 @@ struct Their { int course = -1; uint32_t stage = 0; int visit = -1; std::unorder
 bool on_ = false, changed = false;
 int self = -1, course = -1, visit = 0;
 uint32_t stage = ~0u, killing = 0;
+bool Owes(const Foe& f) { return f.owed > 0 || f.doomed; }
+int After(const Foe& f, int health) { return f.doomed ? 0 : std::max(0, health - f.owed); }
 uint32_t blow_actor = 0;                      // the enemy a blow is being put on (within kHurt)
 bool blow_done = false;
 double poses_at = 0, hurt_at = 0;
@@ -183,13 +186,14 @@ void Kill(Foe& f) {   // as it dies in this game, with what it leaves
     f.health = 0;
 }
 void Strike(Foe& f) {   // the blow did not come about in its own way: plainly
-    const int to = f.target;
-    f.target = -1;
-    if (Health(f.actor) <= to) return;
-    if (to <= 0 && !f.boss) { if (Trace()) std::fprintf(stderr, "[coop] enemy %u dies as another player's did\n", f.kind); Kill(f); return; }
-    SetHealth(f.actor, std::max(to, f.boss ? 1 : 0));   // (a boss's end is its own game's: by a blow)
-    f.health = Health(f.actor);
-    if (to <= 0) f.target = 0, f.waits = 0;
+    const int to = After(f, Health(f.actor));
+    f.waits = 0;
+    if (to <= 0 && f.boss) { SetHealth(f.actor, f.health = 1); return; }   // (a boss's end is its own game's, by a blow: that stays to come)
+    f.owed = 0;
+    f.doomed = false;
+    if (to <= 0) { if (Trace()) std::fprintf(stderr, "[coop] enemy %u dies as another player's did\n", f.kind); Kill(f); return; }
+    if (Trace()) std::fprintf(stderr, "[coop] enemy %u: %d to %d, without a blow\n", f.kind, Health(f.actor), to);
+    SetHealth(f.actor, f.health = to);
 }
 void Lost() {
     for (auto& [key, f] : foes) {
@@ -214,11 +218,12 @@ void Lost() {
             if (it->second.dead && !f.fell[p]) { f.fell[p] = true; dead = true; }
         }
         if (more || dead) {
-            f.target = dead ? 0 : std::max(0, (f.target >= 0 ? f.target : now) - more);
+            f.owed += more;
+            f.doomed = f.doomed || dead;
             f.waits = 0;
-            if (Trace()) std::fprintf(stderr, "[coop] enemy %u (%08x): the others took %d%s, %d of %d left\n", f.kind, key, more, dead ? " and it died" : "", f.target, f.most);
+            if (Trace()) std::fprintf(stderr, "[coop] enemy %u (%08x): the others took %d%s, %d of %d left\n", f.kind, key, more, dead ? " and it died" : "", After(f, now), f.most);
         }
-        if (f.target >= 0 && ++f.waits > (g_mem[f.actor + ACulled] || f.age < 60 ? 1 : 20)) Strike(f);
+        if (Owes(f) && ++f.waits > (g_mem[f.actor + ACulled] || f.age < 60 ? 1 : 20)) Strike(f);
     }
 }
 
@@ -281,7 +286,7 @@ void Drive(const float me[3], bool able, const Other* others) {   // whose each 
         f.dist = mine;
         const bool held = f.driver >= 0 && f.driver != self && others[f.driver].here && now - f.to_at < .5;
         if (held) {   // another's: this player's when he is clearly closer
-            if (mine < away(others[f.driver].pos) * .5f) { f.driver = self; if (Trace()) std::fprintf(stderr, "[coop] enemy %u (%08x): driven here\n", f.kind, key); }
+            if (!g_mem[f.actor + ACulled] && mine < away(others[f.driver].pos) * .5f) { f.driver = self; if (Trace()) std::fprintf(stderr, "[coop] enemy %u (%08x): driven here\n", f.kind, key); }
         } else f.driver = self;
         if (f.driver != self || !due || !any || m.n >= 48 || g_mem[f.actor + ACulled]) continue;   // (one that stands still far from this view is nobody's)
         auto& o = m.of[m.n++];
@@ -332,11 +337,11 @@ void HurtHook(CPU* c) {   // an enemy sees to what touched it: another player's 
     if (within || !on_) return;
     const uint32_t a = c->r[0];
     Foe* f = Of(a);
-    if (!f || f->target < 0 || f->age < 60 || Health(a) <= 0) return;
+    if (!f || !Owes(*f) || f->age < 60 || Health(a) <= 0) return;
     blow_actor = a;
     blow_done = false;
-    const int before = Health(a);
-    SetHealth(a, f->target > 0 ? 0x2000 : 1);   // (the blow's own strength is not the other player's: it must not end one that lives on)
+    const int before = Health(a), to = After(*f, before);
+    SetHealth(a, to > 0 ? 0x2000 : 1);   // (the blow's own strength is not the other player's: it must not end one that lives on)
     within = true;
     Run(c);
     within = false;
@@ -344,14 +349,15 @@ void HurtHook(CPU* c) {   // an enemy sees to what touched it: another player's 
     if (k_abandoned()) return;
     f = Of(a);
     if (!f || !blow_done) {   // (nothing, or a blow of this player's own at the same moment)
-        if (Heap(a) && Health(a) > 0) SetHealth(a, f && f->target > 0 ? std::max(0, before - (0x2000 - Health(a))) : before);
+        if (Heap(a) && Health(a) > 0) SetHealth(a, to > 0 ? std::max(0, before - (0x2000 - Health(a))) : before);
         return;
     }
-    const int to = f->target;
-    f->target = -1;
+    if (before < f->health) f->mine = static_cast<uint16_t>(std::min(65535, f->mine + f->health - before)), changed = true;   // (this player's own, not seen to yet)
+    f->owed = 0;
+    f->doomed = false;
     if (Trace()) std::fprintf(stderr, "[coop] enemy %u struck for another player: %d to %d\n", f->kind, before, to);
-    if (Health(a) > to || (to > 0 && Health(a) != to)) SetHealth(a, to);
-    f->health = Health(a);
+    SetHealth(a, to);
+    f->health = to;
 }
 void TouchHook(CPU* c) {   // what touched it: nothing of this game's, so the blow
     const uint32_t a = c->r[0], box = c->r[1], from = c->r[14] & ~1u;
@@ -446,7 +452,9 @@ void Frame(const Share::Spot& h, bool on, int self_, const float me[3], bool abl
     on_ = on && Mode() != 2;
     if (!on_ && Mode() != 1) return;
     Scan();
-    if (on_ && rd32(rd32(kEventMgr) + 0x44) == 0) {
+    const bool scene = rd32(rd32(kEventMgr) + 0x44) != 0;   // (one of the story's, or Link falls: what the others did waits until it is over)
+    if (Trace()) { static bool was; if (scene != was) std::fprintf(stderr, "[coop] enemies: a scene %s (health %d)\n", scene ? "begins: the others' blows wait" : "is over", g_mem[h.player + 0x598]); was = scene; }
+    if (on_ && !scene) {
         Lost();
         Drive(me, able, others);
         for (auto& [key, f] : foes)   // (one out of this view stands still in this game: put there plainly)
