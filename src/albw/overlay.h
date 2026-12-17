@@ -69,7 +69,7 @@ struct PlayerSettings {
     float contrast = 1.f;
     float saturation = 1.f;
     int stereo = 0;             ///< Stereoscopic 3D (#17): 0 off, 1 side by side at half width, 2 at full width
-    float stereo_depth = 1.f;   ///< 3D depth: the 3DS's 3D slider (StereoDepthMin..1)
+    float stereo_depth = 1.f;   ///< 3D depth: the 3DS's 3D slider (StereoDepthMin..StereoDepthMax; 1 its top)
     bool stereo_swap = false;   ///< The eyes swapped: the right eye's picture on the left
     // Extras otherwise given by amiibo (albw/cheats.h)
     bool unlock_galleries = true;
@@ -146,10 +146,12 @@ inline constexpr std::array<Language, 5> Languages{{
 inline constexpr float CameraZoomMin = .5f;
 inline constexpr float CameraZoomMax = 1.5f;
 
-/// Stereoscopic 3D choices (PlayerSettings::stereo) and the depth's lowest value (the 3DS's slider at its first step).
+/// Stereoscopic 3D choices (PlayerSettings::stereo) and the depth's range: the 3DS's slider from its first step, and past
+/// its top up to three times as deep (#15: a 3DS's full 3D looks shallow on a large 3D display or in VR)
 inline constexpr std::array<const char*, 3> StereoNames = {"Off", "Side by side (half width)",
                                                            "Side by side (full width)"};
 inline constexpr float StereoDepthMin = .1f;
+inline constexpr float StereoDepthMax = 3.f;
 
 /// Frame rate choices, as FrameRate::Choices: the game's own 60, and 90, 120 and 144 by frame interpolation.
 inline constexpr std::array<const char*, 4> FrameRateNames = {"60 FPS (original)", "90 FPS (experimental)", "120 FPS (experimental)",

@@ -587,7 +587,7 @@ void PlayerSettings::Load(const QString& path) {
     contrast = std::clamp(file.value(QStringLiteral("contrast"), contrast).toFloat(), .5f, 1.5f);
     saturation = std::clamp(file.value(QStringLiteral("saturation"), saturation).toFloat(), .5f, 1.5f);
     stereo = std::clamp(file.value(QStringLiteral("stereo"), stereo).toInt(), 0, static_cast<int>(StereoNames.size()) - 1);
-    stereo_depth = std::clamp(file.value(QStringLiteral("stereo_depth"), stereo_depth).toFloat(), StereoDepthMin, 1.f);
+    stereo_depth = std::clamp(file.value(QStringLiteral("stereo_depth"), stereo_depth).toFloat(), StereoDepthMin, StereoDepthMax);
     stereo_swap = file.value(QStringLiteral("stereo_swap"), stereo_swap).toBool();
     if (std::find(FrameRate::Choices.begin(), FrameRate::Choices.end(), frame_rate) ==
         FrameRate::Choices.end()) {
@@ -2481,13 +2481,15 @@ void Overlay::DrawMenu(float scale, bool appearing) {
                 if (p.stereo && vulkan) {
                     row("3D depth");
                     int depth = static_cast<int>(std::lround(p.stereo_depth * 100.f));
-                    if (ImGui::SliderInt("##stereodepth", &depth, static_cast<int>(StereoDepthMin * 100.f), 100, "%d%%")) {
+                    if (ImGui::SliderInt("##stereodepth", &depth, static_cast<int>(StereoDepthMin * 100.f),
+                                         static_cast<int>(StereoDepthMax * 100.f), "%d%%")) {
                         p.stereo_depth = static_cast<float>(depth) / 100.f;
                         player_changed = true;
                     }
                     row("Swap eyes");
                     player_changed |= OnOff("##stereoswap", &p.stereo_swap);
-                    Note("3D depth is the 3DS's 3D slider. Swap eyes puts the right eye's picture on the left, for "
+                    Note("3D depth is the 3DS's 3D slider: 100% is its top, and up to 300% goes deeper than a 3DS can, "
+                         "for large 3D displays and VR. Swap eyes puts the right eye's picture on the left, for "
                          "cross-eyed viewing or a display that takes the eyes the other way round.");
                 }
             }

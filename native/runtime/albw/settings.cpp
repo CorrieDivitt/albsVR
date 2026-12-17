@@ -91,7 +91,7 @@ void PlayerSettings::Load(const std::string& path) {
     saturation = std::clamp(saturation, .5f, 1.5f);
     stereo = std::clamp(static_cast<int>(file.Number("General", "stereo", stereo)), 0, static_cast<int>(StereoNames.size()) - 1);
     number("stereo_depth", stereo_depth);
-    stereo_depth = std::clamp(stereo_depth, StereoDepthMin, 1.f);
+    stereo_depth = std::clamp(stereo_depth, StereoDepthMin, StereoDepthMax);
     flag("stereo_swap", stereo_swap);
     flag("unlock_galleries", unlock_galleries);
     flag("unlock_fusion_mode", unlock_fusion_mode);
