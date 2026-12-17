@@ -10,7 +10,7 @@
 //   Hello   (a player to the host, until it is in the roster)  name[17], version[16]
 //   Roster  (the host to each, on a change and every second)   yours, then for each player: here, ping (u16), name[17]
 //   Refuse  (the host)                                         why[64]
-//   State   (a player to the host; the host to the others)     the state (albw/coop.cpp's)
+//   State   (a player to the host; the host to the others)     one of the game's messages (albw/coop.cpp's: its first byte its kind)
 //   Ping, Pong                                                 the sender's clock (u32, ms)
 //   Bye     (either)
 // Test switches: PWR_COOP_SERVICE=<ws(s)://...> another room service, PWR_COOP_CODE_FILE=<path> the room's code written
@@ -19,12 +19,15 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <iphlpapi.h>
 typedef SOCKET Sock;
 #define BAD_SOCK INVALID_SOCKET
 #define sock_close closesocket
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/select.h>
@@ -53,7 +56,7 @@ namespace {
 constexpr const char* kService = "wss://relay.gminustwo.workers.dev";
 constexpr const char* kGame = "00040000000ec300";   // A Link Between Worlds: both releases meet under the North American id
 constexpr const char* kInfo = "QUxCUzE=";            // a room's details: "ALBS1", this port's rooms (the code of another game's room is refused)
-constexpr uint8_t kMagic = 0xAC, kProto = 1;
+constexpr uint8_t kMagic = 0xAC, kProto = 2;
 enum Type : uint8_t { Hello = 1, Roster, Refuse, StateMsg, Ping, Pong, Bye };
 constexpr double kSilent = 10.0;      // a link unheard for this long is gone
 constexpr double kRetryFor = 60.0;    // a player whose link to the host dropped keeps trying this long
@@ -78,7 +81,7 @@ enum class Want { None, Host, Join, Leave };
 struct { Want want = Want::None; Settings s; std::string where; } request;
 Status status;                                   // as the network thread last left it
 std::deque<std::vector<uint8_t>> inbox[kPlayers];
-std::vector<uint8_t> outbox;                     // this player's newest state (only the newest matters)
+std::vector<uint8_t> outbox[kKinds];             // this player's newest message of each kind
 std::deque<std::string> notices;
 std::vector<Room> rooms;
 double rooms_wanted = -100.0;
@@ -341,7 +344,7 @@ void End(const std::string& why) {   // out of the room
     problem = why;
     std::lock_guard<std::mutex> g(lock);
     for (auto& q : inbox) q.clear();
-    outbox.clear();
+    for (auto& m : outbox) m.clear();
 }
 
 bool OpenUdp(int port) {
@@ -357,7 +360,46 @@ bool OpenUdp(int port) {
     udp = BAD_SOCK;
     return false;
 }
-std::string OwnAddress() {   // this computer's on its network (a UDP socket only picks the way out: nothing is sent)
+// This computer's address on its own network, from its network cards: a VPN's (NordVPN's 10.5.0.2, 2026-12-17) is the way out to the
+// internet, but nobody on the network can reach it. "" when no card has one.
+std::string CardAddress() {
+    std::string best;
+    int best_rank = 0;
+    const auto offer = [&](uint32_t host, int rank) {   // (192.168 first, then the other private ones)
+        const bool home = host >> 16 == 0xC0A8, other = host >> 24 == 10 || host >> 20 == 0xAC1;
+        rank += home ? 2 : other ? 1 : -10;
+        if (rank <= best_rank) return;
+        best_rank = rank;
+        char b[16];
+        std::snprintf(b, sizeof b, "%u.%u.%u.%u", host >> 24, host >> 16 & 255, host >> 8 & 255, host & 255);
+        best = b;
+    };
+#ifdef _WIN32
+    ULONG size = 32768;
+    std::vector<uint8_t> room(size);
+    auto* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(room.data());
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
+    ULONG r = GetAdaptersAddresses(AF_INET, flags, nullptr, a, &size);
+    if (r == ERROR_BUFFER_OVERFLOW) { room.resize(size); a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(room.data()); r = GetAdaptersAddresses(AF_INET, flags, nullptr, a, &size); }
+    if (r != NO_ERROR) return "";
+    for (; a; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp || (a->IfType != IF_TYPE_ETHERNET_CSMACD && a->IfType != IF_TYPE_IEEE80211)) continue;
+        for (auto* u = a->FirstUnicastAddress; u; u = u->Next)   // (a card with a way out, before a virtual one without)
+            offer(ntohl(reinterpret_cast<sockaddr_in*>(u->Address.lpSockaddr)->sin_addr.s_addr), a->FirstGatewayAddress ? 4 : 1);
+    }
+#else
+    ifaddrs* list = nullptr;
+    if (getifaddrs(&list) != 0) return "";
+    for (ifaddrs* i = list; i; i = i->ifa_next) {
+        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !(i->ifa_flags & IFF_UP) || (i->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT))) continue;
+        offer(ntohl(reinterpret_cast<sockaddr_in*>(i->ifa_addr)->sin_addr.s_addr), i->ifa_name[0] == 'e' || i->ifa_name[0] == 'w' ? 4 : 1);
+    }
+    freeifaddrs(list);
+#endif
+    return best;
+}
+std::string OwnAddress() {   // ...or else the way out's (a UDP socket only picks it: nothing is sent)
+    if (const std::string card = CardAddress(); !card.empty()) return card;
     Sock s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == BAD_SOCK) return "";
     sockaddr_in a{};
@@ -521,7 +563,7 @@ void Keep(int player, const uint8_t* d, int n) {
     std::lock_guard<std::mutex> g(lock);
     auto& q = inbox[player];
     q.emplace_back(d, d + n);
-    while (q.size() > 64) q.pop_front();
+    while (q.size() > 160) q.pop_front();
 }
 void Came(int i, const uint8_t* d, int n) {
     if (n < 4 || d[0] != kMagic) return;
@@ -821,12 +863,14 @@ void Requests() {
     else StartJoin();
 }
 void SendOwn() {
-    std::vector<uint8_t> state;
-    { std::lock_guard<std::mutex> g(lock); state.swap(outbox); }
-    if (state.empty() || !in_room) return;
-    auto m = Msg(StateMsg, self);
-    m.insert(m.end(), state.begin(), state.end());
-    for (int i = 0; i < kLinks; i++) if (links[i].used && links[i].up && links[i].player >= 0) SendTo(i, m, false);
+    for (auto& box : outbox) {
+        std::vector<uint8_t> state;
+        { std::lock_guard<std::mutex> g(lock); state.swap(box); }
+        if (state.empty() || !in_room) continue;
+        auto m = Msg(StateMsg, self);
+        m.insert(m.end(), state.begin(), state.end());
+        for (int i = 0; i < kLinks; i++) if (links[i].used && links[i].up && links[i].player >= 0) SendTo(i, m, false);
+    }
 }
 
 void Run() {
@@ -944,8 +988,9 @@ std::vector<Room> PublicRooms() {
     return rooms;
 }
 void Send(const void* state, int size) {
-    if (size <= 0 || size > kStateMax) return;
-    { std::lock_guard<std::mutex> g(lock); const auto* p = static_cast<const uint8_t*>(state); outbox.assign(p, p + size); }
+    const auto* p = static_cast<const uint8_t*>(state);
+    if (size <= 0 || size > kStateMax || p[0] >= kKinds) return;
+    { std::lock_guard<std::mutex> g(lock); outbox[p[0]].assign(p, p + size); }
     Wake();
 }
 bool Take(int player, std::vector<uint8_t>& state) {

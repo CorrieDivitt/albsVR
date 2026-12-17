@@ -1,4 +1,4 @@
 ALBW (experimental co-op for A Link Between Worlds, EUR), github.com/Benjifilly/ALBW, MIT, commit 2d853af.
 How another player's Link is made, dressed and posed with the game's own routines, and the structures that takes
-(overrides/albw_coop.c, overrides/albw_eur.h, crates/zakuro/src/albw_coop.rs, albw_dye.rs), rewritten for this runtime
+(overrides/albw_coop.c, albw_item.c, albw_eur.h, crates/zakuro/src/albw_coop.rs, albw_dye.rs, albw_item.rs), rewritten for this runtime
 and both releases in native/runtime/albw/coop.cpp. Nothing of its wall paintings (albw_wall) is used.

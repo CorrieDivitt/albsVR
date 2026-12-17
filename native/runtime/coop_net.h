@@ -13,7 +13,8 @@
 namespace CoopNet {
 
 constexpr int kPlayers = 4;          // the host and three more
-constexpr int kStateMax = 640;       // the largest state
+constexpr int kStateMax = 1200;      // the largest message of the game's
+constexpr int kKinds = 8;            // its first byte: what kind it is (below kKinds)
 constexpr int kNameMax = 16;
 constexpr int kPort = 24874;         // an address's port unless it names another
 
@@ -62,7 +63,8 @@ int OthersHere();                    // how many others are in the room (cheap)
 // The public list: asked for while the menu shows it (each call keeps it fresh for a few seconds); the rooms known.
 std::vector<Room> PublicRooms();
 
-// (the game's thread) this player's state to everyone; and another's that came since the last call, oldest first
+// (the game's thread) a message to everyone, its first byte its kind: one not sent yet is replaced by a newer one of its
+// kind (so each says all that matters now); and what came from another since the last call, oldest first
 void Send(const void* state, int size);
 bool Take(int player, std::vector<uint8_t>& state);
 
