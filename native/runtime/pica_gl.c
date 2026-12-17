@@ -35,6 +35,7 @@
  * counter-clockwise), and the depth range is Vulkan's through glClipControl, else pica.vert's CLIP_Z. */
 #include "pica_gl.h"
 #include "gl_load.h"
+#include "runtime.h"
 #include "albw/albw.h"
 #include <SDL.h>
 #include <math.h>
@@ -260,7 +261,7 @@ static void clear_color(GLuint tex, const GLfloat c[4]) {
 typedef struct { uint32_t addr, w, h; int fmt, depth; GLuint tex, down; uint64_t hash; int synced; uint32_t dirty_batch, checked_list, last_batch;
                  int pending_clear; uint8_t clear_px[4], clear_st; int sub, read_back; uint32_t use_seq;
                  GLuint pbo; GLsync wb_fence; int wb_pending;
-                 int shown, filled; } Surf;   /* its read-back at 1x, not yet in guest memory while wb_pending; shown, filled: pica_vk.c's */
+                 int shown, filled; uint32_t ggen; } Surf;   /* its read-back at 1x, not yet in guest memory while wb_pending; shown, filled: pica_vk.c's */
 /* as pica_vk.c's: clear_px RGBA8 or float depth, clear_st stencil; down: the 1x copy read back when the scale is above 1;
    sub: a depth window into a larger depth target (depth_window); read_back: a depth target the game copies */
 #define MAX_SURF 64
@@ -493,6 +494,7 @@ void pica_gl_filled(uint32_t start, uint32_t end) {
         decode_px(s, g_mem + s->addr, s->clear_px);
         s->clear_st = s->depth && s->fmt == 3 ? g_mem[s->addr + 3] : 0;
         s->pending_clear = 1; s->hash = hash_mem(s->addr, surf_size(s)); s->synced = 1; s->shown = 0; s->filled = 1;
+        s->ggen = rt_mem_gen();   /* (the fill's own write: seen, surf_sync's depth rule) */
     }
 }
 /* gsp.c: a GX operation reads these guest bytes: a depth target there is written back from now on */
@@ -508,6 +510,15 @@ void pica_gl_gx_reads(uint32_t start, uint32_t end) {
 static void surf_sync(Surf *t) {
     if (t->checked_list == list_no) return;
     t->checked_list = list_no;
+    {   /* a depth target the GPU alone holds that the game wrote into, its bytes the same or not (pica_vk.c's) */
+        const uint32_t g = rt_mem_gen();
+        if (t->synced && t->depth && !t->read_back && !t->sub && t->ggen &&
+            rt_mem_game_written_since((t->addr + 4095u) & ~4095u, (t->addr + surf_size(t)) & ~4095u, t->ggen)) {
+            static int told; if (!told++) fprintf(stderr, "pica_gl: a depth buffer the game writes itself (%08x, %ux%u): loaded from memory each time\n", t->addr, t->w, t->h);
+            t->synced = 0;
+        }
+        t->ggen = g;
+    }
     wb_complete_range(t->addr, t->addr + surf_size(t), t);   /* another target's (the same bytes, another size) on its way */
     if (!t->synced || hash_mem(t->addr, surf_size(t)) != t->hash) { wb_drop(t); PROF(0, surf_upload(t)); t->pending_clear = 0; }
     if (t->pending_clear) {
@@ -1671,6 +1682,7 @@ static void pica_gl_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
         } else albw_bottom_frame();
         if (f24(R(0x041)) == 120.f && f24(R(0x043)) == 200.f) {   /* the top screen's viewport */
             static float world_px;
+            static float world_ms[4], world_p11, world_au;   /* the last world draw's placement and projection (pica_vk.c's) */
             const V4 c3 = pica_vs_cf[3];
             const int camera = c3.x == 0.f && c3.y == 0.f && c3.z == -1.f && c3.w == 0.f, depth = R(0x107) & 1, shadow = (R(0x100) & 3) == 3;
             const float px = -pica_vs_cf[1].x;
@@ -1692,6 +1704,10 @@ static void pica_gl_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
                 albw_world_shift(&mox, &moy);   /* (a world map's zoom about its bottom) */
                 if (camera) { const float g = albw_fov_gain(px); msx *= g; msy *= g; world_px = px; }
                 pica_world_lens(lens_g, msx, msy, &mox, &moy);
+                {   extern float pica_world_p11(void);
+                    const float au = pica_world_aspect();
+                    world_au = au; world_p11 = au > 0.f ? pica_world_p11() : 0.f;
+                    world_ms[0] = msx; world_ms[1] = msy; world_ms[2] = mox; world_ms[3] = moy; }
                 {   /* the world map's stocked item, where its bubble went (pica_sw.c pica_ui_world_place) */
                     extern int pica_ui_world_place(const Vtx *shaded, const uint32_t *slots, uint32_t count, float g, float *dx, float *dy);
                     float dx, dy;
@@ -1703,7 +1719,13 @@ static void pica_gl_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
                 const int ui_kind = pica_top_ui_scale(vcache, vlist_slot, nvlist, &msx, &msy, &mox, &moy, &ui_ext);   /* the game's interface (pica_sw.c) */
                 if (ui_kind == 3) return;   /* left out (pica_sw.c: the 3D's mode badge) */
                 ui_draw = ui_kind == 1;
-                if (!ui_kind) {   /* in perspective, without depth test (an effect, the sky): with the game's widened camera, as the world */
+                extern float pica_world_p11(void);
+                const float own_au = !ui_kind && world_p11 > 0.f ? pica_world_aspect() : 0.f;
+                if (own_au > 0.f && fabsf(own_au - world_au) < 1e-3f * world_au && fabsf(pica_world_p11() - world_p11) < 1e-3f * world_p11) {
+                    /* the world camera's own projection without depth test (Link's silhouette): placed as the world's draws
+                       are (pica_vk.c's; #9) */
+                    msx = world_ms[0]; msy = world_ms[1]; mox = world_ms[2]; moy = world_ms[3];
+                } else if (!ui_kind) {   /* in perspective, without depth test (an effect, the sky): with the game's widened camera, as the world */
                     const float au = pica_world_aspect();
                     float gx, gy, lens;
                     pica_world_gain(au, &gx, &gy, &lens);

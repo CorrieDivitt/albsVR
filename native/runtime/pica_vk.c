@@ -533,7 +533,7 @@ static int surf_upload_(Surf *s) {
 
 /* image (downloaded to dlbuf) -> guest bytes */
 /* a write-back's bytes are in guest memory: what else is cached over them sees the write, the target its own hash */
-static void surf_written(Surf *s) { rt_mem_written(s->addr, s->addr + surf_size(s)); s->hash = hash_note(s->addr, surf_size(s), &s->hgen); s->fill_lazy = 0; s->synced = 1; }
+static void surf_written(Surf *s) { rt_mem_written_own(s->addr, s->addr + surf_size(s)); s->hash = hash_note(s->addr, surf_size(s), &s->hgen); s->fill_lazy = 0; s->synced = 1; }
 /* a download -> the guest's tiled layout at dst (guest memory: to_guest, which also notes its hash) */
 static void surf_detile(Surf *s, const uint8_t *src, uint8_t *dst, int to_guest) {
     uint32_t w = s->w, h = s->h, bpp = surf_bpp(s);
@@ -843,7 +843,7 @@ static void alias_writeback(CopyAlias *a, int can_flush) {
             }
         }
     }
-    rt_mem_written(a->addr, a->addr + a->span);
+    rt_mem_written_own(a->addr, a->addr + a->span);
     a->hash = hash_note(a->addr, a->span, &a->hgen); a->checked_list = list_no;
 }
 static void aliases_writeback(uint32_t start, uint32_t end, int can_flush) {
@@ -2333,6 +2333,16 @@ static void surf_sync(Surf *t) {
     t->checked_list = list_no;
     wb_complete_range(t->addr, t->addr + surf_size(t), t);   /* another target's (same bytes, another size) still on its way */
     if (t->fill_lazy && (hash_check() || rt_mem_written_since(t->addr, t->addr + surf_size(t), t->hgen))) surf_fill_hash(t);
+    /* a depth target the GPU alone holds (never written back) that the game wrote into: the game's again, its bytes the
+       same or not (runtime.c rt_mem_game_written_since: the game cleared it with the processor, to what memory held).
+       Its own pages only: Yuga's painting's color target begins in the page its depth ends in. */
+    if (t->synced && t->depth && !t->read_back && !t->sub && t->hgen &&
+        rt_mem_game_written_since((t->addr + 4095u) & ~4095u, (t->addr + surf_size(t)) & ~4095u, t->hgen)) {
+        static uint32_t told[8]; static int ntold; int known = 0;
+        for (int i = 0; i < ntold; i++) known |= told[i] == t->addr;
+        if (!known && ntold < 8) { told[ntold++] = t->addr; fprintf(stderr, "pica_vk: a depth buffer the game writes itself (%08x, %ux%u): loaded from memory each time\n", t->addr, t->w, t->h); }
+        t->synced = 0;
+    }
     if (!t->synced || bytes_changed(t->addr, surf_size(t), &t->hash, &t->hgen, "target")) { surf_upload(t); t->pending_clear = 0; }
     if (t->pending_clear) {
         t->pending_clear = 0;
