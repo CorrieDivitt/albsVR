@@ -36,7 +36,9 @@ glslc="$(command -v glslc || true)"; glslang=
 [ -n "$glslc" ] || glslang="$(command -v glslangValidator || true)"
 [ -n "$glslc$glslang" ] || { echo "no glslc or glslangValidator" >&2; exit 1; }
 
-cmake -S "$root/native" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=$min \
+netdeps="${ALBW_NETDEPS:-$HOME/albs-netdeps}"   # online co-op's libraries (built there when missing)
+MACOS_MIN=$min JOBS="${jobs:-8}" bash "$root/tools/build_netdeps.sh" "$netdeps"
+cmake -S "$root/native" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=$min -DALBW_NETDEPS="$netdeps" \
       -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
       -DALBW_SDL2_SOURCE="$ALBW_SDL2_SOURCE" -DALBW_ZSTD_SOURCE="$ALBW_ZSTD_SOURCE" -DALBW_PNG_SOURCE="$ALBW_PNG_SOURCE" \
       -DVulkan_LIBRARY="$mvk_lib" -DVulkan_INCLUDE_DIR="$mvk_include" -DCMAKE_IGNORE_PREFIX_PATH="/opt/homebrew;/usr/local" \
@@ -83,6 +85,8 @@ cp "$ALBW_PNG_SOURCE/LICENSE" "$c/Resources/doc/LICENSE-libpng.txt"
 cp "$ALBW_SDL2_SOURCE/LICENSE.txt" "$c/Resources/doc/LICENSE-SDL2.txt"
 cp "$MOLTENVK/LICENSE" "$c/Resources/doc/LICENSE-MoltenVK.txt"
 cp "$SHADERC_LICENSE" "$c/Resources/doc/LICENSE-shaderc.txt"
+cp "$root/native/third_party/albw-coop/LICENSE" "$c/Resources/doc/LICENSE-ALBW-co-op.txt"
+for f in "$netdeps"/licenses/*; do cp "$f" "$c/Resources/doc/LICENSE-online-$(basename "$f")"; done   # online co-op's libraries
 # the icon: tools/package/alinkbetweenscreens.png (512 x 512) at the sizes an .icns holds
 iconset="$build/alinkbetweenscreens.iconset"
 rm -rf "$iconset"; mkdir -p "$iconset"

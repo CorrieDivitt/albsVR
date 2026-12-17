@@ -4,7 +4,7 @@
 # Compilers: GCC or Clang (MinGW-w64 on Windows). Needs SDL2, Vulkan headers and loader, glslc.
 cmake_minimum_required(VERSION 3.16)
 project(albw_native C CXX)
-set(ALBW_NATIVE_VERSION "0.0.7")   # the launcher shows it; the native code's module.json records it
+set(ALBW_NATIVE_VERSION "0.0.7a")   # the launcher shows it; the native code's module.json records it
 # Where the launcher looks for newer releases (GitHub owner/repository; its releases must be public): their packages,
 # as tools/package names them, update the installation in place (launcher.cpp). A plain variable, not a cache entry: a build
 # folder configured under the project's first name kept that one, and the Windows releases through 0.0.3 asked GitHub for
@@ -194,6 +194,7 @@ set(ALBW_NATIVE_SOURCES
   runtime/stubs.c runtime/interp.c runtime/interp_full.c runtime/dispatch.cpp runtime/state.c runtime/state_saves.cpp runtime/vk_push.c runtime/vk_rp.c runtime/vk_diag.c
   runtime/log.c runtime/release.c runtime/soc.c runtime/steam_pads.c
   runtime/albw/settings.cpp runtime/albw/patches.cpp runtime/albw/gx_trace.cpp runtime/albw/sound_fixes.cpp runtime/albw/screen.cpp runtime/albw/font_glyphs.cpp runtime/albw/cheats.cpp runtime/albw/camera_fov.cpp runtime/albw/draw_lists.cpp runtime/albw/glyphs.cpp runtime/albw/rumble_glue.cpp runtime/albw/neighbours.cpp runtime/albw/tunic_colors.cpp
+  runtime/albw/coop.cpp runtime/coop_net.cpp runtime/netrelay.cpp
   third_party/albw-native/rumble.c third_party/albw-native/rumble_hooks.c third_party/albw-native/bch.c third_party/albw-native/texture_size.c
   runtime/albw/textures.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/common/cityhash.cpp
   runtime/albw/ini.cpp runtime/albw/user_move.cpp runtime/albw/mods.cpp runtime/albw/patch.cpp runtime/albw/layered_fs.cpp runtime/albw/overlay_host.cpp
@@ -363,6 +364,22 @@ if (PNG_FOUND)
     target_link_libraries(alinkbetweenscreens PRIVATE PNG::PNG)
 else()
     message(STATUS "alinkbetweenscreens: no libpng, texture packs are left out")
+endif()
+# Online co-op's rooms (runtime/coop_net.cpp, netrelay.cpp): libdatachannel over Mbed TLS, static, built by
+# tools/build_netdeps.sh into ALBW_NETDEPS. Without them the program still builds: co-op then joins by address only.
+set(ALBW_NETDEPS "" CACHE PATH "tools/build_netdeps.sh's prefix: online co-op's room codes (empty: left out)")
+if (ALBW_NETDEPS AND EXISTS "${ALBW_NETDEPS}/lib/libdatachannel.a")
+    set_source_files_properties(runtime/netrelay.cpp PROPERTIES COMPILE_DEFINITIONS "NET_WEBRTC;RTC_STATIC"
+                                INCLUDE_DIRECTORIES "${ALBW_NETDEPS}/include")
+    set(ALBW_NET_LIBS ${ALBW_NETDEPS}/lib/libdatachannel.a ${ALBW_NETDEPS}/lib/libjuice.a ${ALBW_NETDEPS}/lib/libusrsctp.a
+                      ${ALBW_NETDEPS}/lib/libmbedtls.a ${ALBW_NETDEPS}/lib/libmbedx509.a ${ALBW_NETDEPS}/lib/libmbedcrypto.a)
+    if (WIN32)
+        list(APPEND ALBW_NET_LIBS ws2_32 iphlpapi bcrypt crypt32)
+    endif()
+    target_link_libraries(alinkbetweenscreens PRIVATE ${ALBW_NET_LIBS})
+    message(STATUS "online co-op's room codes: yes (${ALBW_NETDEPS})")
+else()
+    message(STATUS "online co-op's room codes: no (no ALBW_NETDEPS: tools/build_netdeps.sh)")
 endif()
 # Linux: the bottom screen on a panel the compositor leases (drm-lease-v1: a dual-screen handheld's second panel in
 # gamescope), runtime/second_display_lease.c and runtime/drm_lease (Azahar's code, GPLv2 or later). Needs wayland-scanner

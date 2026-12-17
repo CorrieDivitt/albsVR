@@ -144,7 +144,7 @@ std::vector<std::pair<uint32_t, uint32_t>> quiet_spans;   // functions turned of
 uint32_t hook_pc = 0xFFFFFFFFu;
 void (*hook_fn)(CPU*) = nullptr;   // code put in memory on purpose (Samus Returns' suit swap stub): interpreted silently
 // more hooks (rt_add_call_hook): a few entries, checked only when the pc's low bits match one of them
-constexpr int kMaxHooks = 32;
+constexpr int kMaxHooks = 64;
 uint32_t hook_pcs[kMaxHooks];
 void (*hook_fns[kMaxHooks])(CPU*);
 int hook_count;

@@ -23,6 +23,7 @@
 #include <thread>
 #include <vector>
 #include "albw.h"
+#include "coop.h"
 #include "albw/presentation.h"
 
 extern "C" uint8_t* g_mem;
@@ -90,6 +91,14 @@ float ClothOf(int tunic, const uint8_t* c) {
 // cap's trim (x, y in the game's texels)
 bool CapAt(float x, float y) { return y < 102.f && x > 72.f + 21.f * std::max(0.f, 1.f - y / 42.f); }
 
+// the colors a cloth is to have, the body's and the cap's: the player's for that tunic, or another player's own
+std::array<unsigned, 2> ColorsOf(int cloth) {
+    const int tunic = cloth & 3, other = cloth >> 4 & 3;
+    if (!tunic) return {0u, 0u};
+    if (other) return {P::coop_tunic[other - 1].load(std::memory_order_relaxed), P::coop_cap[other - 1].load(std::memory_order_relaxed)};
+    return {P::tunic_color[tunic - 1].load(std::memory_order_relaxed), P::cap_color[tunic - 1].load(std::memory_order_relaxed)};
+}
+
 float Light(const uint8_t* c) { return .299f * c[0] + .587f * c[1] + .114f * c[2]; }
 
 }  // namespace
@@ -100,20 +109,22 @@ extern "C" int albw_tunic_texture(const uint8_t* level0, uint32_t w, uint32_t h,
     const bool icon = (fmt == 13 || fmt == 4) && w == h && (w == 16 || w == 32 || w == 64);
     if (!model && !icon) return 0;
     const uint32_t key = KeyOf(level0, w, h, fmt);
-    for (const Cloth& c : kCloths) if (c.key == key) return c.tunic | c.part;
+    // (online co-op: another player's, a copy in co-op's memory, colored with that player's colors)
+    const int other = level0 >= g_mem ? albw_coop_tunic(static_cast<uint32_t>(level0 - g_mem)) : 0;
+    for (const Cloth& c : kCloths) if (c.key == key) return c.tunic | c.part | other << 4;
     return 0;
 }
 
 // ...a draw with one of them: his model's says which tunic he wears
 extern "C" void albw_tunic_drawn(int cloth, uint32_t h) {
-    if ((cloth & ~3) == Both && h == 256 && P::tunic_worn.load(std::memory_order_relaxed) != (cloth & 3)) P::tunic_worn = cloth & 3;
+    if ((cloth & ~3) == Both /* (his own, not another player's) */ && h == 256 && P::tunic_worn.load(std::memory_order_relaxed) != (cloth & 3)) P::tunic_worn = cloth & 3;
 }
 
 // ...and the colors it is to have now, as a number that changes with them; 0: the game's own
 extern "C" unsigned albw_tunic_version(int cloth) {
-    const int tunic = cloth & 3, part = cloth & ~3;
+    const int tunic = cloth & 3, part = cloth & 12;
     if (!tunic) return 0u;
-    const unsigned body = P::tunic_color[tunic - 1].load(std::memory_order_relaxed), cap = P::cap_color[tunic - 1].load(std::memory_order_relaxed);
+    const auto [body, cap] = ColorsOf(cloth);
     if (part == Body) return body;
     if (part == Cap) return cap;
     return body || cap ? (body * 31u ^ cap * 2654435761u) | 0x80000000u : 0u;
@@ -123,9 +134,8 @@ extern "C" unsigned albw_tunic_version(int cloth) {
 // the game's own or a pack's; va, w, h, fmt: the game's texture in its memory, which says what is cloth
 extern "C" void albw_tunic_tint(int cloth, uint32_t va, uint32_t w, uint32_t h, int fmt, const uint8_t* src, uint8_t* dst,
                                 uint32_t pw, uint32_t ph) {
-    const int tunic = cloth & 3, part = cloth & ~3;
-    const unsigned colors[2] = {tunic ? P::tunic_color[tunic - 1].load(std::memory_order_relaxed) : 0u,   // the body's, the cap's
-                                tunic ? P::cap_color[tunic - 1].load(std::memory_order_relaxed) : 0u};
+    const int tunic = cloth & 3, part = cloth & 12;
+    const std::array<unsigned, 2> colors = ColorsOf(cloth);   // the body's, the cap's
     if (!albw_tunic_version(cloth) || !w || !h || !pw || !ph) {
         if (src != dst) std::memcpy(dst, src, std::size_t{pw} * ph * 4);
         return;

@@ -1092,6 +1092,7 @@ int main(int argc, char **argv) {
         { extern void albw_rumble_frame(void); albw_rumble_frame(); }             /* the controller's rumble (albw/rumble_glue.cpp) */
         { extern void albw_memscan_tick(void); albw_memscan_tick(); }   /* PWR_ALBW_MEMSCAN, PWR_ALBW_POKE: tests (state.c) */
         { extern void albw_watch_tick(void); albw_watch_tick(); }   /* PWR_ALBW_WATCH: a test (dispatch.cpp) */
+        { extern void albw_coop_tick(void); albw_coop_tick(); }   /* online co-op: what the others are told while Link stands still (albw/coop.cpp) */
         albw_camera_frame(now_s());   /* the camera zoom: the game's field of view widened for it (albw/camera_fov.cpp) */
         pt3 = now_s();
         if (fi_enabled() && !video_stereo() && !fast_forward) {   /* frame interpolation: the picture for this moment, made by the GX worker
@@ -1310,6 +1311,7 @@ int main(int argc, char **argv) {
     if (vk_diag_lost_where()) gpu_lost_end(how, 1);   /* (no shutdown: the driver may never let go of it) */
     video_shutdown();
     albw_discord_stop();   /* the Discord presence cleared */
+    { extern void albw_coop_stop(void); albw_coop_stop(); }   /* out of the co-op room, its connections closed */
     albw_report_stop();    /* a bug report under way stopped (albw/launcher.cpp) */
     recomp_saves_finish();   /* save sync: a save not sent yet goes to the server (a few seconds at most, the window closed) */
 #ifndef _WIN32

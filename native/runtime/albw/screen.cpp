@@ -278,7 +278,17 @@ constexpr Landmark kLandmarks[] = {
 };
 }  // namespace
 // pica_sw.c: a fissure's swirl drawn this picture
+// coop.cpp: a fissure is being crossed (its swirl fills the view: no names over it)
+extern "C" int albw_crossing_now(void) { return Seconds() - crossing_at.load(std::memory_order_relaxed) < .5; }
 extern "C" void albw_crossing_note(void) { crossing_at.store(Seconds(), std::memory_order_relaxed); }
+// an area in words: a course's ("In the Eastern Palace"), or the place it is near in the overworld
+extern "C" void albw_area_name(int course, int number, char* out, int size) {
+    constexpr int kCount = static_cast<int>(sizeof kCourses / sizeof *kCourses);
+    const char* name = course >= 0 && course < kCount && kCourses[course] ? kCourses[course] : "Playing";
+    for (const auto& l : kLandmarks) if (l.course == course && l.number == number) name = l.near_to;
+    std::snprintf(out, static_cast<size_t>(size), "%s%s", name, course == 0 && std::strncmp(name, "Near", 4) == 0 ? ", Hyrule"
+                  : course == 1 && std::strncmp(name, "Near", 4) == 0 ? ", Lorule" : "");
+}
 extern "C" void albw_presence(char* details, int details_size, char* state, int state_size) {
     const char* first = "Playing";   // (no area known: never seen)
     const char* second = "";
@@ -1527,6 +1537,8 @@ std::atomic<uint32_t> culling_widened{0};
 // axes and its place, 3 x 4), and how many times it was seen (neighbours.cpp; on the game's thread, as that)
 float world_cam[6];
 unsigned world_cam_seen;
+std::mutex world_view_lock;   // (the whole of it, for the names over the other players: coop.cpp, on the overlay's thread)
+float world_view[12], world_view_cot;
 void WidenCulling(CPU* c) {
     const float g = WideGain(), z = ZoomOut(), across = g * z, up = z;
     if (TurnedProjection(c->r[1]) && c->r[3] >= 0x00100000u && k_region_state(c->r[3]) && k_region_state(c->r[3] + 47)) {
@@ -1536,6 +1548,9 @@ void WidenCulling(CPU* c) {
         if (std::fabs(len - 1.f) < .01f) {
             for (int i = 0; i < 3; i++) { world_cam[i] = m[4 * i + 3]; world_cam[3 + i] = m[4 * i + 2]; }
             world_cam_seen++;
+            std::lock_guard<std::mutex> g(world_view_lock);
+            std::memcpy(world_view, m, sizeof m);
+            world_view_cot = Fs(rd32(c->r[1] + 4));
         }
     }
     if (!(across > 1.f) || !TurnedProjection(c->r[1]) || !TurnedProjection(c->r[2])) return;
@@ -1582,12 +1597,20 @@ extern "C" unsigned albw_world_camera(float out[6]) {
     std::memcpy(out, world_cam, sizeof world_cam);
     return world_cam_seen;
 }
+// coop.cpp: the world camera's axes and place (3 x 4, as culled with) and the cotangent of half its height, the zoom in it
+extern "C" int albw_camera_view(float m[12], float* cot) {
+    std::lock_guard<std::mutex> g(world_view_lock);
+    std::memcpy(m, world_view, sizeof world_view);
+    *cot = world_view_cot / ZoomFactor();
+    return world_view_cot > 0.f;
+}
 // pica_sw.c screen_quad_probe: the camera zoom's frustum scale now (1/zoom; 1 when none), a layer about the camera put back
 // at the 3DS's framing by it
 extern "C" float albw_zoom_factor(void) { return ZoomFactor(); }
 extern "C" void albw_sm3dl_fixes_install(void) {
     { extern void albw_rumble_install(void); albw_rumble_install(); }   // (rumble_glue.cpp: the sound-effect cues)
     { extern void albw_neighbours_install(void); albw_neighbours_install(); }   // (neighbours.cpp: the terrain past the area)
+    { extern void albw_coop_install(void); albw_coop_install(); }   // (coop.cpp: the other players' Links)
     { extern void albw_messages_install(void); albw_messages_install(); }   // (font_glyphs.cpp: the delete prompt's buttons)
     // (the function's first instructions as this game has them: push {r4-r7, lr}; mov r4, r0)
     const char* cull = std::getenv("PWR_ALBW_WIDE_CULLING");

@@ -116,6 +116,12 @@ void PlayerSettings::Load(const std::string& path) {
     flag("randovania_lan", randovania_lan);
     flag("original_3ds", original_3ds);
     flag("skip_launcher", skip_launcher);
+    online_mode = std::clamp(static_cast<int>(file.Number("General", "online_mode", online_mode)), 0, 2);
+    online_name = file.String("General", "online_name", "");
+    flag("online_public", online_public);
+    flag("online_names", online_names);
+    online_code = file.String("General", "online_code", "");
+    online_address = file.String("General", "online_address", "");
     flag("custom_video", custom_video);
     custom_resolution =std::clamp(static_cast<int>(file.Number("General", "custom_resolution", custom_resolution)), 0, 10);
     custom_aniso = AnisoChoice(static_cast<int>(file.Number("General", "custom_aniso", custom_aniso)));
@@ -194,6 +200,12 @@ void PlayerSettings::Save(const std::string& path) const {
     flag("randovania_lan", randovania_lan);
     flag("original_3ds", original_3ds);
     flag("skip_launcher", skip_launcher);
+    number("online_mode", online_mode);
+    file.SetString("General", "online_name", online_name);
+    flag("online_public", online_public);
+    flag("online_names", online_names);
+    file.SetString("General", "online_code", online_code);
+    file.SetString("General", "online_address", online_address);
     flag("custom_video", custom_video);
     number("custom_resolution", custom_resolution);
     number("custom_aniso", custom_aniso);
