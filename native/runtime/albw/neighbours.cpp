@@ -662,7 +662,12 @@ void FrameHook(CPU* c) {
     // how far the view reaches past the 3DS's: the camera pulled back (Camera zoom below 1) and the view wider
     const float zoom = P::world_zoom.load(std::memory_order_relaxed);
     const float out = zoom > .05f && zoom < 1.f ? 1.f / zoom : 1.f;
-    const float wide = std::max(1.f, P::view_aspect.load(std::memory_order_relaxed) / (400.f / 240.f));
+    // ...and taller: a view narrower than its floor (16:10 with widescreen, 4:3 mode) keeps that width and shows more
+    // above and below. Counted by its own aspect alone, a 16:10 view at zoom 1 (narrower than the 3DS's 5:3) took the land
+    // away: the sky's blue along the view's top (#9, 2026-12-14, 1920x1200 an eye)
+    const float aspect = P::view_aspect.load(std::memory_order_relaxed), floor_aspect = P::ViewFloor();
+    const float wide = std::max(1.f, std::max(aspect, floor_aspect) / (400.f / 240.f));
+    const float tall = aspect > .1f ? std::max(1.f, floor_aspect / aspect) : 1.f;
     const uint32_t sm = rd32(kSceneMgr), pd = rd32(kPlayerData);
     const bool have = sm >= 0x00100000u && k_region_state(sm) && pd >= 0x00100000u && k_region_state(pd);
     const int course = have ? static_cast<int8_t>(g_mem[sm + SmCourse]) : -1;
@@ -671,11 +676,11 @@ void FrameHook(CPU* c) {
     // with nothing round it but trees and the sky: Lorule Castle, the area north of the place it copies, stood in the middle
     // of it (2026-12-12, the user's zelda10.png, the 3DS's picture)
     const bool batting = have && course == 1 && static_cast<int32_t>(rd32(sm + SmScene)) == 37;
-    const bool on = have && (course == 0 || course == 1) && pending == -1 && (out > 1.01f || wide > 1.01f) && !batting &&
+    const bool on = have && (course == 0 || course == 1) && pending == -1 && (out > 1.01f || wide > 1.01f || tall > 1.01f) && !batting &&
                     !P::original.load(std::memory_order_relaxed);
     if (dbg > 0 && frame_no % 600 == 1)
-        std::fprintf(stderr, "albw: neighbours: frame %u: course %d scene %d pending %d, view %.2f x %.2f, areas %d\n", frame_no, course,
-                     have ? static_cast<int32_t>(rd32(sm + SmScene)) : -9, pending, out, wide, areas_state.load());
+        std::fprintf(stderr, "albw: neighbours: frame %u: course %d scene %d pending %d, view %.2f x %.2f wide x %.2f tall, areas %d\n", frame_no, course,
+                     have ? static_cast<int32_t>(rd32(sm + SmScene)) : -9, pending, out, wide, tall, areas_state.load());
     // leaving the area (through a door, with Irene, a minigame's): the land stays till the game's fade has hidden it. The game
     // takes the area down some 14 frames after the screen is black; taken away as soon as the change was pending, the land
     // round the area went to the sky's blue for the whole fade, and for a door's opening before it (2026-12-12)
@@ -705,13 +710,13 @@ void FrameHook(CPU* c) {
         if (d < 80.f) {
             vx = cam[0] - cam[3] * d;
             vz = cam[2] - cam[5] * d;
-            half_z = d * .17633f * out;                    // (tan 10 degrees)
+            half_z = d * .17633f * out * tall;             // (tan 10 degrees)
             half_x = half_z * (400.f / 240.f) * wide;
         }
     }
     // wanted: this course's other areas whose square reaches into that view or about Link, with the land a little further
     // on (it is there before it shows), those nearest the view's middle first, at most kSlots
-    const float reach_x = 16.f * out * wide * 1.15f, reach_z = 16.f * out * 1.25f;
+    const float reach_x = 16.f * out * wide * 1.15f, reach_z = 16.f * out * tall * 1.25f;
     constexpr float kAhead = 8.f;
     std::vector<std::pair<float, int>> cand;
     for (int i = 0; i < static_cast<int>(areas.size()); i++) {
