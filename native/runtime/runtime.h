@@ -11,4 +11,6 @@ void rt_mem_written(uint32_t start, uint32_t end);
 void rt_mem_written_all(void);
 uint32_t rt_mem_gen(void);
 int rt_mem_written_since(uint32_t start, uint32_t end, uint32_t gen);
+void rt_mem_written_own(uint32_t start, uint32_t end);   /* the renderer's write-backs: not the game's writes */
+int rt_mem_game_written_since(uint32_t start, uint32_t end, uint32_t gen);   /* the game's writes alone */
 #endif
