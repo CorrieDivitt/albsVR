@@ -293,12 +293,6 @@ struct ModsSnapshot {
     bool dump_option = true;     ///< Dump can be changed (not on a alinkbetweenscreens without libpng)
     unsigned dumped = 0;         ///< alinkbetweenscreens: the textures dumped this session
     std::string dump_folder;     ///< alinkbetweenscreens: where they go
-    /// alinkbetweenscreens: Henriko Magnifico's SM3DL 4K pack: 0 not offered, 1 downloaded here, 2 its page opened
-    int download_option = 0;
-    int download_installed = 0;      ///< The pack this downloaded is in the packs folder: 1 its 4K download, 2 its 1080p one
-    int download_state = 0;          ///< 0 none, 1 under way, 2 installed, 3 failed
-    float download_progress = -1.f;  ///< 0..1, or -1
-    std::string download_note;       ///< The download's step, or what went wrong
     /// alinkbetweenscreens: AlonBorodAHub's 60 FPS patch, made into a game mod: 0 not offered, 1 installed from here
     int fps60_option = 0;
     bool fps60_installed = false;    ///< The mod this made is in the game mods folder
@@ -456,7 +450,6 @@ struct OverlayAction {
         LauncherPlaceConfirm,     ///< alinkbetweenscreens (Android): the move confirmed
         LauncherPlaceCancel,      ///< alinkbetweenscreens (Android): the move not wanted
         QuitToLauncher,           ///< alinkbetweenscreens: end the game and open the launcher (a game started without it)
-        TexturePackDownload,      ///< alinkbetweenscreens: download the ALBW 4K pack (`value` 1 its 4K download, 2 its 1080p one), or stop (0)
         Fps60Install,             ///< alinkbetweenscreens: make AlonBorodAHub's 60 FPS patch a game mod (`value` 1)
         RandomizerOptions,        ///< alinkbetweenscreens: the randomizer's options: `text` their values, ',' between them (albw/randomizer.h)
         RandomizerMake,           ///< alinkbetweenscreens: make a seed (`text` its number, empty: any)
@@ -502,8 +495,6 @@ public:
     void SetPlayerSettings(const PlayerSettings& settings);
     void SetControls(const ControlsSnapshot& controls);
     void SetMods(const ModsSnapshot& mods);
-    /// alinkbetweenscreens: the 4K pack's download, each frame while it changes (the rest of the snapshot stays)
-    void SetDownload(int state, float progress, const std::string& note, int installed);
     /// alinkbetweenscreens: the randomizer's part of the MODS tab, as it changes
     void SetRandomizer(const Randomizer::Snapshot& snapshot);
     void SetFps60(int state, const std::string& note, bool installed);

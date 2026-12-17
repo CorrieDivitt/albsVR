@@ -219,13 +219,6 @@ struct CPU;
 int albw_game_hook(struct CPU *c);
 
 /* ---- texture packs (textures.cpp; Azahar's custom textures, as the emulator-based build loads them) ---- */
-/* Henriko Magnifico's SM3DL 4K pack, from the Textures tab (launcher.cpp): downloaded here (1) or its page opened (2);
-   installed by it; its download's state (0 none, 1 under way, 2 installed, 3 failed) with a note and progress (0..1,
-   -1); started (1) or canceled (0) */
-int  albw_pack_download_option(void);
-int  albw_pack_download_installed(void);
-int  albw_pack_download_state(char *note, int size, float *progress);
-void albw_pack_download(int start);
 int  albw_fps60_option(void);                    /* AlonBorodAHub's 60 FPS patch made a game mod (launcher.cpp): offered */
 int  albw_fps60_installed(void);                 /* its mod folder is there */
 int  albw_fps60_state(char *note, int size);     /* 0 none, 1 under way, 2 installed, 3 failed */

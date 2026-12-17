@@ -955,14 +955,6 @@ void Overlay::SetMods(const ModsSnapshot& snapshot) {
     mods = snapshot;
 }
 
-void Overlay::SetDownload(int state, float progress, const std::string& note, int installed) {
-    std::scoped_lock lock{mutex};
-    mods.download_state = state;
-    mods.download_progress = progress;
-    mods.download_note = note;
-    mods.download_installed = installed;
-}
-
 void Overlay::SetRandomizer(const Randomizer::Snapshot& snapshot) {
     std::scoped_lock lock{mutex};
     randomizer = snapshot;
@@ -1879,25 +1871,7 @@ void Overlay::DrawTexturePacks(float label_width, const std::function<void()>& d
     if (snapshot.dump && !snapshot.dump_folder.empty()) {
         std::snprintf(dump_note, sizeof(dump_note), "%u textures dumped so far, as the game draws them.", snapshot.dumped);
     }
-    // alinkbetweenscreens: Henriko Magnifico's ALBW 4K pack (its 4K or its 1080p download), downloaded into the folder
-    // above (launcher.cpp), or its download opened in the browser where it can't be (Android)
-    const bool download_row = snapshot.download_option != 0;
-    std::string download_text;
-    if (snapshot.download_state == 2 || snapshot.download_state == 3) {
-        download_text = snapshot.download_note;
-    } else if (snapshot.download_option == 2) {
-        download_text = "Unpack its user/load/textures/00040000000EC300 folder into the texture packs folder, as a "
-                        "folder of its own.";
-    } else if (snapshot.download_installed) {
-        download_text = snapshot.download_installed == 2 ? "ALBW 4K is in the list above (its 1080p download)."
-                                                         : "ALBW 4K is in the list above (its 4K download).";
-    } else {
-        download_text = "Henriko Magnifico's ALBW 4K pack: 4K for fast GPUs, 1080p for a Steam Deck or a slower one.";
-    }
-    const float download_height =
-        download_row ? ImGui::GetFrameHeightWithSpacing() + (download_text.empty() ? 0.f : NoteHeight(download_text.c_str()))
-                     : 0.f;
-    const float footer = download_height +
+    const float footer =
 #ifdef __ANDROID__
         ImGui::GetFrameHeightWithSpacing() * 3.f + (*dump_note ? NoteHeight(dump_note) : 0.f) +
 #else
@@ -1924,32 +1898,6 @@ void Overlay::DrawTexturePacks(float label_width, const std::function<void()>& d
     if (count == 0) {
         default_focus();
     }
-    if (download_row) {
-        if (snapshot.download_state == 1) {   // under way: its progress, and a way to stop it
-            const auto& style = ImGui::GetStyle();
-            const float cancel = ImGui::CalcTextSize("Cancel").x + style.FramePadding.x * 2.f;
-            ImGui::ProgressBar(snapshot.download_progress >= 0.f ? snapshot.download_progress : 0.f,
-                               {ImGui::GetContentRegionAvail().x - cancel - style.ItemSpacing.x, 0.f},
-                               snapshot.download_note.c_str());
-            ImGui::SameLine();
-            if (ImGui::Button("Cancel##pack_download", {cancel, 0.f})) {
-                Act(OverlayAction::Kind::TexturePackDownload, 0);
-            }
-        } else {
-            const bool browser = snapshot.download_option == 2;
-            const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * .5f;
-            if (ImGui::Button(browser ? "Get the 4K one (browser)" : "Download 4K (526 MB)", {half, 0.f})) {
-                Act(OverlayAction::Kind::TexturePackDownload, 1);
-            }
-            ImGui::SameLine();
-            if (ImGui::Button(browser ? "Get the 1080p one (browser)" : "Download 1080p (192 MB)", {-FLT_MIN, 0.f})) {
-                Act(OverlayAction::Kind::TexturePackDownload, 2);
-            }
-        }
-        if (!download_text.empty()) {
-            Note(download_text.c_str());
-        }
-    }
     const auto toggle = [&](const char* label, const char* id, bool value, OverlayAction::Kind kind,
                             bool ModsSnapshot::*field) {
         Label(label, label_width);
@@ -1961,7 +1909,7 @@ void Overlay::DrawTexturePacks(float label_width, const std::function<void()>& d
     toggle("Preload textures", "##preload", snapshot.preload, OverlayAction::Kind::PreloadTextures,
            &ModsSnapshot::preload);
     Note("Loads every texture of the packs in the background from the start and keeps them in memory (about 2 GB for "
-         "ALBW 4K), so none shows the game's own texture first. Off: each loads the first time it's drawn.");
+         "a full 4K pack), so none shows the game's own texture first. Off: each loads the first time it's drawn.");
     ImGui::EndDisabled();
     ImGui::BeginDisabled(!snapshot.dump_option);
     toggle("Dump game textures", "##dump", snapshot.dump, OverlayAction::Kind::DumpTextures,
