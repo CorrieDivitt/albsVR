@@ -369,6 +369,8 @@ static void begin_batch(void) {
 typedef struct { uint32_t addr, w, h; int fmt, depth; Img im; uint64_t hash; uint32_t hgen; int synced; uint32_t dirty_batch, checked_list, last_batch, seg_id; void *seg_color; VkDeviceSize dl_off;
                  int pending_clear; uint8_t clear_px[4], clear_st; Img down; int sub; uint32_t use_seq, frame_last, frames;
                  int read_back;
+                 int shown;    /* sent to a screen (DisplayTransfer) and not drawn into or filled since (pica_vk_draw_) */
+                 int filled;   /* filled by the game once at least (clear_px: its value) */
                  int fill_lazy; uint32_t fill_value, fill_width, fill_phase;
                  int wb_pending, wb_set; const uint8_t *wb_ptr; int wb_scale;
                  VkDeviceSize dl_len; VkDeviceMemory wb_mem; VkDeviceSize wb_off, wb_len, wb_map; int wb_nc, wb_uc; } Surf;   /* wb_scale: a depth download's scale */   /* a download not yet in guest memory: in set wb_set's ring */   /* read_back: a depth target whose bytes the game copies (GX), written back too */   /* clear_px: RGBA8, or float depth; clear_st: stencil;
@@ -453,7 +455,7 @@ void pica_vk_filled(uint32_t start, uint32_t end, uint32_t value, uint32_t width
         if (s->addr < start || s->addr + surf_size(s) > end) continue;   /* the fill covers the whole surface */
         decode_px(s, g_mem + s->addr, s->clear_px);
         s->clear_st = s->depth && s->fmt == 3 ? g_mem[s->addr + 3] : 0;   /* D24S8: stencil in the top byte */
-        s->pending_clear = 1; s->synced = 1;
+        s->pending_clear = 1; s->synced = 1; s->shown = 0; s->filled = 1;
         if (width >= 2 && width <= 4 && s->addr + surf_size(s) <= written) {
             s->fill_lazy = 1; s->fill_value = value; s->fill_width = width; s->fill_phase = (s->addr - start) % width; s->hgen = rt_mem_gen();
         } else { s->fill_lazy = 0; s->hash = hash_note(s->addr, surf_size(s), &s->hgen); }
@@ -1842,14 +1844,23 @@ int pica_vk_enabled(void) {
 typedef struct {
     Surf *c, *d; VkPipeline p; VkViewport vp; VkRect2D sc; float bc[4]; VkCullModeFlags cull; VkCompareOp dop;
     uint8_t dt, dw, gpu, ste, sref, scmask, swmask; VkCompareOp sfn; VkStencilOp sop[3];   /* sop: fail, depth fail, pass */
+    uint8_t clear; float clear_rgba[4], clear_z;   /* the target cleared first, and its depth (2) (pica_vk_draw_: shown) */
     VkDescriptorBufferInfo b[5]; VkDescriptorImageInfo ii[3]; VkDeviceSize voff, ioff; uint32_t nidx;
 } DrawRec;
 static DrawRec *recs; static uint32_t nrec, caprec, seg = 1;
+static int world_wide_seen;   /* the last world draw's camera saw more than the 3DS's (zoomed out, or a wider view) */
 
 static void replay(const DrawRec *r, VkPipeline *bound) {
     static unsigned dn; const int dbg = vk_dbg;   /* (GPU-cost tests: vk_dbg, above) */
     if (dbg == DBG_HALF && (dn++ & 1)) return;
     VkRect2D one = { { 0, 0 }, { 1, 1 } };
+    if (r->clear) {   /* (in the pass, in order with the target's draws) */
+        VkClearAttachment ca[2] = { { VK_IMAGE_ASPECT_COLOR_BIT, 0, { .color = { .float32 = { r->clear_rgba[0], r->clear_rgba[1], r->clear_rgba[2], r->clear_rgba[3] } } } } };
+        uint32_t nca = 1;
+        if (r->d && r->clear > 1) { ca[1] = (VkClearAttachment){ ds_aspect, 0, { .depthStencil = { r->clear_z, 0 } } }; nca = 2; }
+        const VkClearRect cr = { { { 0, 0 }, { r->c->w * (uint32_t)cur_scale, r->c->h * (uint32_t)cur_scale } }, 0, 1 };
+        vkCmdClearAttachments(cb_draw, nca, ca, 1, &cr);
+    }
     if (r->p != *bound) { vkCmdBindPipeline(cb_draw, VK_PIPELINE_BIND_POINT_GRAPHICS, r->p); *bound = r->p; }
     /* dynamic state: only what changed since the previous draw of this command buffer (st_valid is cleared when a command buffer begins) */
     static VkViewport lvp; static VkRect2D lsc; static float lbc[4]; static VkCullModeFlags lcull; static VkCompareOp ldop; static uint8_t ldt, ldw;
@@ -1945,7 +1956,7 @@ static int run_uses_depth(const uint8_t *done, uint32_t j, const Surf *c, const 
     for (uint32_t k = j; k < nrec; k++) {
         if (recs[k].c != c || done[k]) continue;
         if (recs[k].d != d) break;
-        if (recs[k].dt | recs[k].dw | recs[k].ste) return 1;
+        if (recs[k].dt | recs[k].dw | recs[k].ste || recs[k].clear > 1) return 1;   /* (a depth cleared first: kept) */
     }
     return 0;
 }
@@ -2237,6 +2248,7 @@ int pica_vk_display_transfer(uint32_t in, uint32_t out, uint32_t in_dim, uint32_
         }
     }
     if (!src) return 0;
+    src->shown = 1;
     if (recording) pica_vk_flush();   /* the copy's own submission comes after the target's draws */
     pthread_mutex_lock(&scan_lock);
     int k = -1;
@@ -2570,6 +2582,8 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
                 extern float pica_screen_quad_k(void);
                 msx = msy = pica_screen_quad_k();
             } else if (depth && !shadow) {
+                {   extern float albw_zoom_factor(void);
+                    world_wide_seen = albw_zoom_factor() > 1.001f || pica_world_aspect() > 400.f / 240.f + .01f; }
                 {   /* PWR_ALBW_CFDUMP=<n> (a test): the float uniforms of n world draws, a second apart */
                     static int left = -1; static double last;
                     if (left < 0) { const char *e = getenv("PWR_ALBW_CFDUMP"); left = e ? atoi(e) : 0; }
@@ -2835,6 +2849,30 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
         if (nrec == caprec) { caprec = caprec ? caprec * 2 : 4096; recs = realloc(recs, (size_t)caprec * sizeof *recs); }
         DrawRec *rc = &recs[nrec++];
         rc->c = cur_c; rc->d = cur_d; rc->p = p; rc->gpu = (uint8_t)gpu; rc->voff = voff; rc->ioff = ioff; rc->nidx = nidx;
+        /* The top screen's first draw since it was shown, with no fill between: the game draws over what its target held.
+           A Link Between Worlds' final battle (DungeonBoss1) fills it never, the room covering the 3DS's whole view; there
+           it held the touch screen's last picture (its target is the top's last 320 of 400 lines) and whatever lay before
+           it, and a view seeing more than the 3DS's (the camera zoomed out, a wider screen) showed them where the room
+           ends: a strip of the map's title and the rupees on wood across the view's top (2026-12-16, the user's state,
+           21:9 at zoom 0.6). Its depth there was as old, and the touch screen's pieces the port draws in (pica.c
+           hud_replay, tested as their lists set them) came through it: the map's title band and the rupees' wood stayed
+           with the color alone cleared. Both cleared first, then, to the game's own last fills of them (black, and the
+           far plane, after a state); in the 3DS's view the game covers all of it, as there. Before the first draw of any
+           kind, in order with the target's draws and copies: the game's 2D drawn before its world (a sky) stays.
+           PWR_VK_NO_SHOWN_CLEAR=1: as before (a test). */
+        rc->clear = 0;
+        if (cur_c->shown) {
+            cur_c->shown = 0;
+            static int off = -1; if (off < 0) off = getenv("PWR_VK_NO_SHOWN_CLEAR") != NULL;
+            if (world_wide_seen && !off) {
+                rc->clear = cur_d && cur_d->w == cur_c->w && cur_d->h == cur_c->h ? 2 : 1;
+                for (int k = 0; k < 3; k++) rc->clear_rgba[k] = cur_c->clear_px[k] / 255.f;
+                rc->clear_rgba[3] = 1.f;
+                rc->clear_z = 1.f;   /* (the far plane, as the game fills it elsewhere: 0xFFFFFF) */
+                if (rc->clear > 1 && cur_d->filled) { float z; memcpy(&z, cur_d->clear_px, 4); if (z >= 0.f && z <= 1.f) rc->clear_z = z; }
+                static int told; if (!told) { told = 1; fprintf(stderr, "pica_vk: the top screen drawn over without a fill (%08x): cleared first, the view seeing past the game's\n", cur_c->addr); }
+            }
+        }
         float vw = f24(R(0x041)), vh = f24(R(0x043));
         int vx = (int)(R(0x068) & 0x3ff), vy = (int)(R(0x068) >> 16 & 0x3ff);
         if (vx & 0x200) vx -= 0x400; if (vy & 0x200) vy -= 0x400;
