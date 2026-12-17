@@ -144,8 +144,8 @@ The settings menu (F1, Back + Start) has these tabs:
 - **GAME**: volume, Discord Rich Presence, 3DS mode (from the next start), quick save and load,
   restart, quit. In the launcher: the game file, the native code, the language, saves import, updates.
 - **DISPLAY**: video presets, fullscreen, the display the game opens on (with two or more
-  connected), widescreen, ultrawide, fill 16:10, 4:3 mode, camera zoom, HDR, stereoscopic 3D,
-  FXAA, smooth texture packs, brightness, contrast and saturation, internal resolution,
+  connected), widescreen, ultrawide, fill 16:10, 4:3 mode, camera zoom, HDR, stereoscopic 3D
+  (its depth up to 300%, three times a 3DS's), FXAA, smooth texture packs, brightness, contrast and saturation, internal resolution,
   anisotropic filtering, upscaling, frame rate (60, 90, 120, 144), V-Sync, the FPS counter, the
   menu's size; for slower computers, power-saving waits, drawing only the 3DS's view and the
   graphics API (Vulkan or OpenGL).
