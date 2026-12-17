@@ -1283,7 +1283,7 @@ bool Overlay::DrawCoopTab(PlayerSettings& p, bool in_launcher, float label_width
         return s;
     };
     if (st.phase == CoopNet::Off || in_launcher) {
-        Note("Play with up to three friends online. Everyone plays their own game and save; in the same area, you see each other's Link. "
+        Note("Play with up to three friends online. Everyone plays their own game and save; in the same area, you see and hear each other's Link. "
              "Items, enemies and story progress aren't shared yet.");
         ImGui::Spacing();
         status_line();   // (why the last room ended: at the top, in sight)

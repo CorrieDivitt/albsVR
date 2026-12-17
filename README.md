@@ -104,8 +104,8 @@ The Japanese release is not supported yet: the launcher says so when it sees it.
 ## Online co-op (experimental)
 
 Play with up to three friends. Everyone plays their own game with their own save, and in the same area you see each
-other's Link: where they are, what they do, their gear and their tunic's colors. Items, enemies and story progress are
-not shared yet. The North American and European releases can play together.
+other's Link: where they are, what they do (merged into a wall too), what they hold, shoot, throw and carry, their tunic's
+colors, and the sounds they make. Items, enemies and story progress are not shared yet. The North American and European releases can play together.
 
 In the game, open the menu (F1, or Back + Start) and the **CO-OP** tab:
 
