@@ -1034,6 +1034,18 @@ bool Dimmed() {
     for (int i = 0; i < frame_key_count; i++) if (frame_keys[i] == kDim) return true;
     return false;
 }
+// The game's talk window (pica_sw.c: its frame, drawn across the screen in pieces), where it was last drawn in the view
+// (clip x, up the view): the pieces the port places at the bottom go above it, those at the top below it, while it is
+// there. A shop's choices leave the touch screen lit, so the rupees stay, and at the lower left they lay over the
+// window's text ("0055" over "600 Rupees for it?", #9).
+std::atomic<float> dialog_lo{0.f}, dialog_hi{0.f};
+std::atomic<double> dialog_at{-1.0};
+bool DialogNow(float* lo, float* hi) {
+    if (Seconds() - dialog_at.load(std::memory_order_relaxed) > .15) return false;
+    *lo = dialog_lo.load(std::memory_order_relaxed);
+    *hi = dialog_hi.load(std::memory_order_relaxed);
+    return true;
+}
 float PlaceHeight(int place) {
     float d = 0.f;
     for (int i = 0; i < P::HudPieces; i++)
@@ -1053,12 +1065,20 @@ extern "C" void albw_hud_note(int piece, float h) {
 }
 // ...how far from its place's edge it goes (those before it there)
 extern "C" float albw_hud_stack(int piece) { return StackBefore(piece); }
+// pica_sw.c: a talk window's frame drawn this frame, its lower and upper edges in the view (clip x)
+extern "C" void albw_dialog_note(float lo, float hi) {
+    dialog_lo.store(lo, std::memory_order_relaxed);
+    dialog_hi.store(hi, std::memory_order_relaxed);
+    dialog_at.store(Seconds(), std::memory_order_relaxed);
+}
 extern "C" int albw_course_shown(void) { return 0; }   // (msr2ds's and 3DNewLand's camera: none here)
 extern "C" int albw_map_shown(void) { return 0; }      // (3DNewLand's world maps: none here)
 extern "C" int albw_course_hud_on_top(void) {
-    static const int off = [] { const char* e = std::getenv("PWR_ALBW_HUD_ON_TOP"); return e && *e == '0'; }();
+    // PWR_ALBW_HUD_ON_TOP=0: off; =2: also while the game dims its touch screen (a test: the rupees over a dialog)
+    static const char* const e = std::getenv("PWR_ALBW_HUD_ON_TOP");
+    static const bool off = e && *e == '0', always = e && *e == '2';
     return !off && P::show_hud.load(std::memory_order_relaxed) && !P::original.load(std::memory_order_relaxed) &&
-           FrameKind() == FramePlay && !Dimmed() ? 1 : 0;
+           (FrameKind() == FramePlay || always) && (always || !Dimmed()) ? 1 : 0;
 }
 // "Show the HUD" off (the HUD tab): in play, with no dialog or cutscene (the game dims its touch screen for those, and
 // shows no HUD then), the top screen's 2D that goes to the view's sides is left out (pica_sw.c pica_top_ui_scale: the
@@ -1134,6 +1154,11 @@ void PlaceBox(int piece, float w, float h, float* bottom, float* right) {
     const float stack = StackBefore(piece), side = kHudSide / 200.f * uy;
     *bottom = at < 3 ? ex - kHudBottom / 120.f - stack - h : -ex + kHudBottom / 120.f + stack;
     *right = col == 0 ? ey - side - w : col == 2 ? -ey + side : -w * .5f;
+    float lo = 0.f, hi = 0.f;   // a talk window there: above it at the bottom, below it at the top (#9)
+    if (DialogNow(&lo, &hi)) {
+        if (at >= 3 && hi < 0.f) *bottom = std::max(*bottom, hi + kHudBottom / 120.f + stack);
+        else if (at < 3 && lo > 0.f) *bottom = std::min(*bottom, lo - kHudBottom / 120.f - stack - h);
+    }
 }
 }  // namespace
 extern "C" void albw_hud_anchor(int group, const float ref[4], float h, float wy, float* dx0, float* dy0) {

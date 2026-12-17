@@ -1889,6 +1889,10 @@ int pica_top_ui_scale(const Vtx *shaded, const uint32_t *slots, uint32_t count, 
                     for (int i = 0; i < 96; i++) fprintf(stderr, " c%d(%g %g %g %g)", i, pica_vs_cf[i].x, pica_vs_cf[i].y, pica_vs_cf[i].z, pica_vs_cf[i].w);
                     fprintf(stderr, " bool %04x int0 %08x\n", R(0x2B0) & 0xffff, R(0x2B1));
                 } }
+    if (frame_across) {   /* a talk window's frame: where it is in the view, for the HUD pieces the port places (#9) */
+        extern int g_fi_replaying; extern void albw_dialog_note(float lo, float hi);
+        if (!g_fi_replaying) albw_dialog_note(x0 * *msx + *mox, x1 * *msx + *mox);
+    }
     return 1;
 }
 /* pica_vk.c / pica_gl.c: a panel's vertices as they are sent, its pattern's texture coordinates extended (each moved as
