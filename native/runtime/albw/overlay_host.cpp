@@ -615,6 +615,10 @@ extern "C" int albw_overlay_visible(void) {
     return O().Visible();
 }
 
+extern "C" float albw_overlay_fps_bottom(void) {
+    return O().FpsBottom();
+}
+
 extern "C" int albw_overlay_capturing(void) {
     return capturing >= 0 || combo_capturing >= 0;
 }

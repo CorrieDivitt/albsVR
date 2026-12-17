@@ -313,7 +313,7 @@ void vgl_frame(const VglFrame *f) {
         }
     }
     if (f->toast_show && tex_toast.id)   /* the layout label, top center (pixel for pixel) */
-        quad(prog_present, &tex_toast, (VidRect){ floorf((W - (float)tex_toast.w) / 2), 12, (float)tex_toast.w, (float)tex_toast.h, 1 }, W, H, 0, 1, NULL);
+        quad(prog_present, &tex_toast, (VidRect){ floorf((W - (float)tex_toast.w) / 2), fmaxf(12.f, ceilf(albw_overlay_fps_bottom()) + 6.f), (float)tex_toast.w, (float)tex_toast.h, 1 }, W, H, 0, 1, NULL);
     /* into the window, turned over; then the settings, the FPS counter and the hints, on the window */
     glDisable(GL_BLEND);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_draw);

@@ -1150,6 +1150,8 @@ void Overlay::BuildFrame(std::uint32_t width, std::uint32_t height, void (*new_f
     }
     if (GetPlayerSettings().show_fps && !launching) {
         DrawFps(scale, static_cast<float>(width));
+    } else {
+        fps_bottom = 0.f;
     }
     if (show) {
         if (!was_visible) {
@@ -1937,6 +1939,7 @@ void Overlay::DrawFps(float scale, float width) {
                         {pos.x + text.x + 6.f * scale, pos.y + text.y + 3.f * scale},
                         IM_COL32(0, 0, 0, 140), 4.f * scale);
     draw->AddText(ImGui::GetFont(), size, pos, IM_COL32(220, 240, 255, 255), label);
+    fps_bottom = pos.y + text.y + 3.f * scale;
 }
 
 void Overlay::DrawMenu(float scale, bool appearing) {

@@ -488,6 +488,11 @@ public:
     bool Visible() const {
         return visible.load();
     }
+    /// alinkbetweenscreens: the FPS counter's lower edge in the drawable's pixels as last drawn, 0 when it isn't shown
+    /// (the save states' "Saved" and "Loaded" go below it: #9)
+    float FpsBottom() const {
+        return fps_bottom.load();
+    }
     void Toggle() {
         SetVisible(!Visible());
     }
@@ -613,6 +618,7 @@ private:
     int requested_tab = -1;
     bool was_visible = false;
     float fps = 0.f;
+    std::atomic<float> fps_bottom{0.f};
     int hint_set = -1;      ///< Control hints shown (or fading out), an index in the hint sets
     float hint_alpha = 0.f;
     std::uint64_t fps_frames = 0; ///< Game frames when the count started
