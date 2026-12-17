@@ -2903,8 +2903,8 @@ int video_frame(void) {
                 albw_quad(&mf.quads[i], source == 1 ? sbeams : source == 2 ? smenu : source == 3 ? atlas : sb, W, H);
             }
         }
-        if (!albw_overlay_visible() && now_s() < toast_until && tex_toast.img)   /* layout label, top center (pixel for pixel) */
-            gpu_quad(layered ? pipe_ui : pipe, &tex_toast, (Rect){ floorf((W - (float)tex_toast.w) / 2), 12, (float)tex_toast.w, (float)tex_toast.h, 1 }, W, H, 0, 1, NULL);
+        if (!albw_overlay_visible() && now_s() < toast_until && tex_toast.img)   /* layout label, top center (pixel for pixel), below the FPS counter (#9) */
+            gpu_quad(layered ? pipe_ui : pipe, &tex_toast, (Rect){ floorf((W - (float)tex_toast.w) / 2), fmaxf(12.f, ceilf(albw_overlay_fps_bottom()) + 6.f), (float)tex_toast.w, (float)tex_toast.h, 1 }, W, H, 0, 1, NULL);
         vk_mark(cmdbuf, VKM_MENU, frame_mark);
         albw_overlay_draw(cmdbuf, eye_w(), eye_h());   /* the settings, the FPS counter, the hints: last */
         end_pass();

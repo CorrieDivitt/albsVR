@@ -24,6 +24,7 @@ void albw_overlay_draw(VkCommandBuffer command, uint32_t width, uint32_t height)
 /* Input: 1 when the overlay took the event (sx, sy: drawable pixels per window coordinate) */
 int  albw_overlay_event(const SDL_Event *e, float sx, float sy);
 int  albw_overlay_visible(void);
+float albw_overlay_fps_bottom(void);   /* the FPS counter's lower edge in the drawable's pixels, 0 when it isn't shown */
 int  albw_overlay_capturing(void);     /* waiting for a key or pad button to bind */
 int  albw_overlay_typing(void);        /* a text field is being typed in: every key is its (Select's Backspace too) */
 void albw_overlay_toggle(void);        /* F1, Select */
