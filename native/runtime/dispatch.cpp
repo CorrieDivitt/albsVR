@@ -510,7 +510,10 @@ extern "C" void rt_run(CPU* c) {
                 }
             }
             if ((hook_bits >> ((ctx.r[15] >> 2) & 63)) & 1 && !ctx.thumb) {
-                for (int i = 0; i < hook_count; i++) if (hook_pcs[i] == ctx.r[15]) hook_fns[i](c);
+                const uint32_t pc = ctx.r[15];
+                for (int i = 0; i < hook_count; i++) if (hook_pcs[i] == pc) hook_fns[i](c);
+                if (k_abandoned()) return;   // (a hook may run the game's code itself: a save state was loaded meanwhile)
+                if (ctx.r[15] != pc) continue;   // a hook that did the routine's work: on from where it returned to
             }
             if (func_count.state.load(std::memory_order_relaxed) != 0) FuncCountNote(ctx.r[15] | ctx.thumb);
             handler(ctx);

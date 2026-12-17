@@ -106,6 +106,7 @@ inline std::atomic<int> hud_place[HudPieces] = {HudTopLeft, HudBottomLeft, HudTo
 inline std::atomic<unsigned> tunic_color[3]{}, cap_color[3]{};
 /// Online co-op: the other players' tunics' and caps' colors, as theirs come (native/runtime/albw/coop.cpp; 0 the game's own).
 inline std::atomic<unsigned> coop_tunic[3]{}, coop_cap[3]{};
+inline std::atomic<bool> coop_enemies{true};   // online co-op's shared enemies (with the co-op save)
 /// The tunic Link wears (1 green, 2 blue, 3 red; 0 not seen yet): his model's texture as last drawn.
 inline std::atomic<int> tunic_worn{0};
 

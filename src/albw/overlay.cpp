@@ -702,6 +702,7 @@ void PlayerSettings::Publish() const {
         P::tunic_color[i] = Tunic::Target(s.tunics[i], static_cast<int>(i));
         P::cap_color[i] = Tunic::CapTarget(s.caps[i], s.tunics[i], static_cast<int>(i));
     }
+    P::coop_enemies = s.online_enemies;
     P::panel_scale = s.panel_scale;
     P::fit_pause = s.fit_pause;
     P::menu_backdrop = s.menu_backdrop;
@@ -1303,10 +1304,13 @@ bool Overlay::DrawCoopTab(PlayerSettings& p, const LauncherSnapshot& l, float la
         row("Co-op save");
         changed |= OnOff("##coopsave", &p.online_save);
         if (in_launcher) {
-            Note(p.online_save ? "Play starts your co-op save, apart from your normal one. With friends who play theirs, the story, items, keys, chests, doors and hearts are shared. Rupees in "
-                                 "your wallet and enemies are your own."
+            Note(p.online_save ? "Play starts your co-op save, apart from your normal one. With friends who play theirs, the story, items, keys, chests, doors and hearts are shared. Your wallet "
+                                 "is your own."
                                : "Off: you play your normal save, and nothing of your friends' progress touches it.");
             if (p.online_save) {
+                row("Shared enemies");
+                changed |= OnOff("##coopenemies", &p.online_enemies);
+                Note("Experimental: in the same area you fight the same enemies, and a boss loses what each of you takes from it. Friends need it on too.");
                 if (ImGui::Button("Copy my normal save to the co-op save", button)) Act(OverlayAction::Kind::LauncherCoopCopy);
                 const std::string& did = l.coop_note;
                 Note(did.empty() ? "To go on from where you are, or leave it and start a new file together." : did.c_str());
@@ -1392,6 +1396,10 @@ bool Overlay::DrawCoopTab(PlayerSettings& p, const LauncherSnapshot& l, float la
     }
     if (!Share::On()) Note("You play your normal save, so progress isn't shared. The co-op save is a setting in this tab when you are in no room.");
     ImGui::Spacing();
+    if (Share::On()) {
+        row("Shared enemies");
+        changed |= OnOff("##coopenemies", &p.online_enemies);
+    }
     row("Names over players");
     changed |= OnOff("##coopnames", &p.online_names);
     if (ImGui::Button(st.host ? "Close the room" : "Leave the room", button)) CoopNet::Leave();
