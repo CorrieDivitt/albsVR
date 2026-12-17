@@ -119,6 +119,7 @@ bool hosting = false, joining = false, in_room = false;
 int self = -1;
 std::string where, code, token;
 Player roster[kPlayers];
+double links_told = 0;   // (the log's line about the links: 5 s into a room, then every 30 s)
 double roster_sent = 0, hello_sent = 0, lost_since = 0, retry_at = 0, join_began = 0;
 std::string problem;
 Sock udp = BAD_SOCK;
@@ -334,7 +335,7 @@ void End(const std::string& why) {   // out of the room
     ServiceClose();
     if (udp != BAD_SOCK) sock_close(udp);
     udp = BAD_SOCK;
-    self = -1; code.clear(); where.clear(); lan_address.clear(); lost_since = retry_at = 0;
+    self = -1; code.clear(); where.clear(); lan_address.clear(); lost_since = retry_at = links_told = 0;
     for (Player& p : roster) p = Player();
     late.clear();
     problem = why;
@@ -776,6 +777,19 @@ void Tick(double now) {
         if (in_room && now - hello_sent > 5.0) SayHello();   // (a name changed)
         if (!in_room && !lost_since && now - join_began > (set.mode == Address ? 12.0 : 40.0))
             End(set.mode == Address ? "No answer from that address. Is the host's room open, and the port reachable?" : "The host didn't answer.");
+    }
+    if (in_room && PlayersHere() > 1) {
+        if (!links_told) links_told = now - 25.0;
+        if (now - links_told >= 30.0) {
+            links_told = now;
+            std::string line;
+            for (const Link& l : links) {
+                if (!l.used || !l.up || l.player < 0) continue;
+                line += (line.empty() ? "" : "; ") + roster[l.player].name + " " + (l.ping < 0 ? std::string("no answer yet") : std::to_string(l.ping) + " ms") +
+                        (l.route.empty() ? "" : " (" + l.route + ")") + (now - l.heard > 2.0 ? ", silent for " + std::to_string(static_cast<int>(now - l.heard)) + " s" : "");
+            }
+            Log("%d players; %s", PlayersHere(), line.c_str());
+        }
     }
     while (!late.empty()) {   // (PWR_COOP_DELAY: in order of their times)
         auto it = std::min_element(late.begin(), late.end(), [](const Late& a, const Late& b) { return a.at < b.at; });
