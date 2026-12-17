@@ -90,7 +90,9 @@ ultrawide, at up to 144 FPS and 4K, with HDR, texture packs and save states.
 3. Start `albs.exe` (or the AppImage). In the launcher's GAME tab, choose your
    decrypted dump of **The Legend of Zelda: A Link Between Worlds**, the USA or the European
    release: a `.3ds`, `.cci`, `.cxi` or `.zcci` file. The launcher checks it and builds the
-   native code (a few minutes, once).
+   native code (a few minutes, once). On Android, **Browse...** copies the game file into the
+   app; the native code is built on a PC (**Build for Android** on its GAME tab), and
+   **Import the native code...** takes the `recomp-android` folder it makes.
 4. Press **Play**. `albs-direct.exe`, which the launcher writes beside the
    program, starts the game without the launcher; so does **Skip the launcher**.
 

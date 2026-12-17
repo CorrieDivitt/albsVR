@@ -677,6 +677,14 @@ struct State {
     bool gpu_driver_bad = false;          // the note is a failure
     bool installed = false;               // AlbwActivity finished an install (or the picker was closed): installed_id, _note
     std::string installed_id, installed_note;
+    // a file chosen with the system's file picker and copied in (#27): the game file (0) or the native code (1)
+    int import_what = 0;                  // the copy under way or last done
+    float import_progress = -1.f;         // 0..1 while it is under way (0 when its size is not known), else -1
+    std::string import_note;              // its progress, or how it ended
+    bool import_bad = false;              // the note is a failure
+    bool imported = false;                // AlbwActivity finished a copy (or the picker was closed): imported_*
+    int imported_what = 0;
+    std::string imported_path, imported_note;
     bool game_ended_opening = false;      // the last start was the game's and ended while opening the graphics (Setup)
     // the user folder's place (the user folder's place section below)
     std::string place_sd;                 // the SD card's folder for the app, empty when there is none
@@ -1168,6 +1176,54 @@ void SetGame(const std::string& path) {
     CheckCode();   // (the native code may be another release's)
 }
 
+#ifdef __ANDROID__
+// ---- files chosen with the system's file picker (#27: a Retroid Pocket 5 had no way to choose the game file) ----
+// Android gives the app the chosen file's contents, not a path, and the game reads its file by path in a process of its
+// own, so AlbwActivity copies it in: the game file into user/game/ (Browse...), the native code's two files from the
+// recomp-android folder a PC made into user/albw/recomp-android/ (Import the native code...). Copied on its thread; its
+// progress (importProgress) and its end (imported) come here, applied on the launcher's thread (ApplyImported).
+void StartImport(int what) {
+    std::error_code e;
+    const fs::path to = what == 0 ? S.user / "game" : S.user / "albw" / CodeFolder;
+    fs::create_directories(to, e);
+    {
+        std::scoped_lock lock{S.lock};
+        if (S.import_progress >= 0.f) return;   // (one at a time)
+        S.import_what = what;
+        S.import_note.clear();
+        S.import_bad = false;
+        S.dirty = true;
+    }
+    Say("launcher: choosing the %s with the system's file picker\n", what == 0 ? "game file" : "native code");
+    albw_android_pick_import(what, Utf8(to).c_str());
+}
+
+void ApplyImported() {
+    int what;
+    std::string path, note;
+    {
+        std::scoped_lock lock{S.lock};
+        if (!S.imported) return;
+        S.imported = false;
+        what = S.imported_what;
+        path = S.imported_path;
+        note = S.imported_note;
+        S.import_progress = -1.f;
+        S.import_what = what;
+        S.import_note = path.empty() ? note : "Copied into the user folder.";
+        S.import_bad = path.empty() && !note.empty();
+        S.dirty = true;
+    }
+    if (path.empty()) {
+        if (!note.empty()) Say("launcher: the %s was not copied in: %s\n", what == 0 ? "game file" : "native code", note.c_str());
+        return;
+    }
+    Say("launcher: the %s copied in: %s\n", what == 0 ? "game file" : "native code", path.c_str());   // (Android: no account name in it)
+    if (what == 0) SetGame(path);
+    else CheckCode();
+}
+#endif
+
 // ---- the build (a worker thread) ----
 bool RunTool(const std::vector<std::string>& argv, const std::function<void(const std::string&)>& line = {},
              const fs::path& watch = {}, std::uint64_t watch_total = 0, const std::string& what = {}) {
@@ -1442,7 +1498,7 @@ bool CanBrowse() {
 #if defined(_WIN32) || defined(__APPLE__)
     return true;
 #elif defined(__ANDROID__)
-    return false;   // the game file is found in the user folder (FindGame)
+    return true;    // the system's file picker, the file copied into the user folder (#27; FindGame finds one copied in too)
 #else
     return std::system("command -v zenity >/dev/null 2>&1 || command -v kdialog >/dev/null 2>&1") == 0;
 #endif
@@ -3637,6 +3693,12 @@ void Publish() {
         s.place_bad = S.place_bad;
         s.place_progress = S.place_progress;
         if (S.place == Snapshot::Place::Moving) s.can_play = false;
+        s.can_import_code = true;
+        s.import_what = S.import_what;
+        s.import_progress = S.import_progress;
+        s.import_note = S.import_note;
+        s.import_bad = S.import_bad;
+        if (S.import_progress >= 0.f) s.can_play = false;
 #else
         s.android_build = true;
         s.android_note = S.android_note;
@@ -3814,6 +3876,10 @@ extern "C" void albw_launcher_action(int kind, const char* text) {
     case Kind::LauncherBuildAndroid: StartBuild(true); break;
     case Kind::LauncherCancel: CancelBuild(); break;
     case Kind::LauncherBrowse: {
+#ifdef __ANDROID__
+        StartImport(0);
+        break;
+#endif
         std::string current;
         {
             std::scoped_lock lock{S.lock};
@@ -3840,6 +3906,7 @@ extern "C" void albw_launcher_action(int kind, const char* text) {
         break;
     }
     case Kind::LauncherGpuDriverInstall: albw_android_pick_gpu_driver(); break;
+    case Kind::LauncherImportCode: StartImport(1); break;
     case Kind::LauncherGpuDriverRemove: RemoveGpuDriver(text ? text : ""); break;
     case Kind::LauncherPlaceMove: AskPlace(); break;
     case Kind::LauncherPlaceConfirm: MovePlace(); break;
@@ -3935,6 +4002,39 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_gminustwo_albw_AlbwActivity_gpu
     S.installed_id = i;
     S.installed_note = n;
 }
+
+// AlbwActivity's copy of a file chosen with the system's file picker (StartImport), on its thread: how far it got
+extern "C" JNIEXPORT void JNICALL Java_io_github_gminustwo_albw_AlbwActivity_importProgress(JNIEnv*, jclass, jint what,
+                                                                                            jlong done, jlong total) {
+    char note[96];
+    if (total > 0) std::snprintf(note, sizeof note, "Copying: %lld of %lld MB", static_cast<long long>(done >> 20),
+                                 static_cast<long long>(total >> 20));
+    else std::snprintf(note, sizeof note, "Copying: %lld MB", static_cast<long long>(done >> 20));
+    std::scoped_lock lock{S.lock};
+    S.import_what = what;
+    S.import_progress = total > 0 ? std::clamp(static_cast<float>(static_cast<double>(done) / static_cast<double>(total)), 0.f, 1.f) : 0.f;
+    S.import_note = note;
+    S.import_bad = false;
+    S.dirty = true;
+}
+// ...and its end: the path copied to, or "" and why ("": the picker closed without a choice)
+extern "C" JNIEXPORT void JNICALL Java_io_github_gminustwo_albw_AlbwActivity_imported(JNIEnv* env, jclass, jint what,
+                                                                                      jstring path, jstring note) {
+    const auto text = [env](jstring t) {
+        std::string out;
+        if (const char* c = t ? env->GetStringUTFChars(t, nullptr) : nullptr) {
+            out = c;
+            env->ReleaseStringUTFChars(t, c);
+        }
+        return out;
+    };
+    const std::string p = text(path), n = text(note);
+    std::scoped_lock lock{S.lock};
+    S.imported = true;
+    S.imported_what = what;
+    S.imported_path = p;
+    S.imported_note = n;
+}
 #endif
 
 namespace {
@@ -4004,7 +4104,7 @@ void ReadGame() {
     S.game = game;
     S.game_note = CheckGame(S.game);
 #ifdef __ANDROID__
-    if (S.game.empty()) S.game_note = "Copy your game file (a decrypted .3ds, .cci, .cxi or .zcci) into the user folder below.";
+    if (S.game.empty()) S.game_note = "Choose your game file (a decrypted .3ds, .cci, .cxi or .zcci) with Browse..., or copy it into the user folder below.";
 #endif
 }
 
@@ -4108,6 +4208,7 @@ int Launcher() {
             CheckCode();
         }
         ApplyInstalled();   // a GPU driver AlbwActivity unpacked
+        ApplyImported();    // a game file or native code AlbwActivity copied in
 #endif
         Publish();
         if (!video_frame()) break;   // the window was closed (or its picture lost for good: video_end_reason, in the log)

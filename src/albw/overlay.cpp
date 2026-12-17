@@ -2873,7 +2873,23 @@ void Overlay::DrawLauncher(const LauncherSnapshot& l, float label_width,
             Act(OverlayAction::Kind::LauncherBrowse);
         }
     }
-    if (!l.game_note.empty()) {
+    // alinkbetweenscreens's Android app (#27): the copy of the file chosen with Browse..., or how it ended
+    const auto import_line = [&](int what) {
+        if (l.import_what != what || (l.import_progress < 0.f && l.import_note.empty())) {
+            return false;
+        }
+        ImGui::SetCursorPosX(label_width);
+        if (l.import_progress >= 0.f) {
+            ImGui::ProgressBar(l.import_progress, {ImGui::GetContentRegionAvail().x, 0.f}, l.import_note.c_str());
+        } else {
+            ImGui::PushTextWrapPos(0.f);
+            ImGui::TextColored(l.import_bad ? bad : good, "%s", l.import_note.c_str());
+            ImGui::PopTextWrapPos();
+        }
+        return true;
+    };
+    const bool game_import = import_line(0);
+    if (!l.game_note.empty() && !(game_import && l.import_progress >= 0.f)) {
         ImGui::SetCursorPosX(label_width);
         ImGui::PushTextWrapPos(0.f);
         ImGui::TextColored(bad, "%s", l.game_note.c_str());
@@ -2902,10 +2918,26 @@ void Overlay::DrawLauncher(const LauncherSnapshot& l, float label_width,
         // alinkbetweenscreens's Android app: the native code comes from a PC (its launcher's Build for Android)
         if (l.code != Code::Ready) {
             ImGui::PushTextWrapPos(0.f);
-            Note("Build it on a PC: in A Link Between Screens for Windows or Linux, choose the same game file and click Build for "
-                 "Android on its Game tab. Then copy the recomp-android folder it makes (in its user/albw folder) into "
-                 "this app's user/albw folder, shown below.");
+            Note(l.can_import_code
+                     ? "Build it on a PC: in A Link Between Screens for Windows or Linux, choose the same game file and click "
+                       "Build for Android on its Game tab. Then put the recomp-android folder it makes (in its user/albw "
+                       "folder) on this device, and choose it below; or copy it into this app's user/albw folder."
+                     : "Build it on a PC: in A Link Between Screens for Windows or Linux, choose the same game file and click "
+                       "Build for Android on its Game tab. Then copy the recomp-android folder it makes (in its user/albw "
+                       "folder) into this app's user/albw folder, shown below.");
             ImGui::PopTextWrapPos();
+        }
+        if (l.can_import_code) {
+            ImGui::BeginDisabled(l.import_progress >= 0.f);
+            if (ImGui::Button(l.code == Code::Ready ? "Import the native code again..." : "Import the native code...",
+                              {width, 0.f})) {
+                Act(OverlayAction::Kind::LauncherImportCode);
+            }
+            ImGui::EndDisabled();
+            if (!l.can_play && !l.game.empty() && l.game_note.empty() && l.code != Code::Ready) {
+                default_focus();
+            }
+            import_line(1);
         }
     } else {
         ImGui::BeginDisabled(l.game.empty() || !l.game_note.empty());

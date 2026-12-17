@@ -334,6 +334,13 @@ struct LauncherSnapshot {
     /// alinkbetweenscreens on a PC: the Android app's native code can be built too (Build for Android)
     bool android_build = false;
     std::string android_note; ///< The Android build's result: where to copy it, or what failed
+    /// alinkbetweenscreens's Android app (#27): the game file (Browse...) or the native code (Import the native code...)
+    /// chosen with the system's file picker and copied into the user folder
+    bool can_import_code = false;
+    int import_what = 0;             ///< 0 the game file, 1 the native code
+    float import_progress = -1.f;    ///< The copy's progress, 0..1, or -1 when none is under way
+    std::string import_note;         ///< Its progress, or how it ended
+    bool import_bad = false;         ///< The note is a failure
     /// Save import (launcher.cpp, the saves section): the saves of a 3DS backup or another emulator,
     /// looked for under a folder the player chooses, then put in place of the ones here once confirmed
     enum class Saves { Idle, Searching, Confirm, Done, Failed };
@@ -435,6 +442,7 @@ struct OverlayAction {
         LauncherSavesFolder,   ///< Open the saves folder
         LauncherGpuDriver,        ///< alinkbetweenscreens (Android): the game's GPU driver, `text` its folder name ("": the system's)
         LauncherGpuDriverInstall, ///< alinkbetweenscreens (Android): install a GPU driver package (the system's file picker)
+        LauncherImportCode,       ///< alinkbetweenscreens (Android): the native code from a PC, its folder chosen with the system's file picker
         LauncherGpuDriverRemove,  ///< alinkbetweenscreens (Android): remove the GPU driver `text`
         LauncherDiscord,          ///< Open the project's Discord invite
         LauncherReportLogs,       ///< Look at the play sessions' logs again (the REPORT tab shown)
