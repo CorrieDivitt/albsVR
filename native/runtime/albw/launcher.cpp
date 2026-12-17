@@ -83,7 +83,7 @@
 #include "albw/overlay.h"
 #include "recomp_saves/recomp_saves_c.h"
 #ifdef ALBW_HAVE_ZLIB
-#include <zlib.h>   // (the 4K texture pack's zip)
+#include <zlib.h>   // (the randomizer's zip)
 #endif
 
 #ifndef ALBW_NATIVE_VERSION
@@ -2462,79 +2462,7 @@ void OpenPage(const std::string& url) {
 #endif
 }
 
-// ---- Henriko Magnifico's ALBW 4K texture pack, downloaded from the Textures tab (the launcher's and the game's) ----
-// 2026-12-08, the user: its 4K and 1080p downloads (2.0b), both offered. Each zip holds ReShade files and an emulator's
-// user/load/textures/<title ID>/ folders: only the USA game's title folder is unpacked (zlib, each file's CRC checked),
-// beside the download, and becomes mods/textures/ALBW 4K/ once it is whole (either size: the other replaces it). A
-// folder of that name the player put there is never replaced: only one this made (its marker file, which names the
-// download). Where this can't download (Android, a build without zlib), the button opens the download in the browser.
-struct PackVariant { const char* url; std::uint64_t size; const char* name; };
-constexpr PackVariant Packs[2] = {
-    {"https://download.henrikomagnifico.dev/ALBW_4K/ALBW%204K%202.0b%20(4K).zip", 526066444, "ALBW 4K (4K)"},
-    {"https://download.henrikomagnifico.dev/ALBW_4K/ALBW%204K%202.0b%20(1080p).zip", 191955611, "ALBW 4K (1080p)"},
-};   // (their sizes, 2.0b's: the progress when the server does not say)
-std::atomic<int> pack_variant{0};   // the one being downloaded
-const PackVariant& Pack() { return Packs[pack_variant.load() == 1 ? 1 : 0]; }
-constexpr const char* PackName = "ALBW 4K";
-constexpr const char* PackTitle = "/textures/00040000000EC300/";   // the USA game's, the one alinkbetweenscreens plays
-constexpr const char* PackMarker = ".alinkbetweenscreens-download";
-
-struct PackJob {
-    std::mutex lock;
-    std::thread worker;
-    Child tool;          // curl, while it runs
-    bool cancel = false;
-    int state = 0;       // 0 none, 1 under way, 2 installed, 3 failed
-    std::string note;
-    float progress = -1.f;
-};
-PackJob& PJ() {
-    static PackJob* job = new PackJob;   // (never freed: no static destructor meets a running worker at exit)
-    return *job;
-}
-
-fs::path PackDownloads() { return FromUtf8(NativeMods::UserFolder()) / "albw" / "download"; }
-std::atomic<bool> pack_pending{false};   // (the worker: the download waits for the next start)
-fs::path PackFolder() { return FromUtf8(NativeMods::TexturePackFolder()) / FromUtf8(PackName); }
-
-void PackStatus(int state, const std::string& note, float progress = -1.f) {
-    std::scoped_lock lock{PJ().lock};
-    PJ().state = state;
-    PJ().note = note;
-    PJ().progress = progress;
-}
-bool PackCanceled() {
-    std::scoped_lock lock{PJ().lock};
-    return PJ().cancel;
-}
-
-// curl, waited for: its output to `out`, or with `file` the file's growth against `total` as the progress
-bool PackTool(const std::vector<std::string>& argv, const fs::path& file, std::uint64_t total, std::string* out = nullptr) {
-    Child c;
-    if (!Spawn(argv, {}, out != nullptr, {}, true, c)) return false;
-    {
-        std::scoped_lock lock{PJ().lock};
-        if (PJ().cancel) Kill(c);
-        PJ().tool = c;
-    }
-    if (out) ReadLines(c, [out](const std::string& line) { *out += line + "\n"; });
-    int code;
-    while ((code = Poll(c, false)) == -1) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        if (file.empty() || !total) continue;
-        std::error_code e;
-        const std::uint64_t size = fs::exists(file, e) ? fs::file_size(file, e) : 0;
-        PackStatus(1, "Downloading: " + Megabytes(size) + " of " + Megabytes(total),
-                   std::min(1.f, static_cast<float>(size) / static_cast<float>(total)));
-    }
-    {
-        std::scoped_lock lock{PJ().lock};
-        PJ().tool = Child{};
-    }
-    Close(c);
-    return code == 0;
-}
-
+// ---- zip files (the randomizer's release) ----
 #ifdef ALBW_HAVE_ZLIB
 // A zip's files under a folder of it (`under`, empty: all of them), into `to`: "" when all are there and whole, else what
 // went wrong. step: the files done, how many there are, and the part of their bytes (0 to 1)
@@ -2659,121 +2587,7 @@ std::string Unzip(const fs::path& zip, const fs::path& to, const std::string& un
     }
     return {};
 }
-std::string UnpackPack(const fs::path& zip, const fs::path& to) {
-    const std::string why = Unzip(zip, to, PackTitle, PackCanceled, [](std::size_t done, std::size_t all, float part) {
-        PackStatus(1, "Unpacking: " + std::to_string(done) + " of " + std::to_string(all) + " files", part);
-    });
-    if (why.empty()) std::ofstream(to / PackMarker, std::ios::binary) << Pack().url << "\n";
-    return why;
-}
 #endif
-
-void StartPackDownload(int variant) {
-    PackJob& job = PJ();
-    {
-        std::scoped_lock lock{job.lock};
-        if (job.state == 1) return;
-        pack_variant = variant;
-        job.state = 1;
-        job.note = "Starting the download";
-        job.progress = 0.f;
-        job.cancel = false;
-    }
-    if (job.worker.joinable()) job.worker.join();
-    job.worker = std::thread([] {
-        const auto started = std::chrono::steady_clock::now();
-        const fs::path dir = PackDownloads(), zip = dir / "albw-4k.zip", unpacked = dir / "albw-4k";
-        const PackVariant& pack = Pack();
-        std::error_code e;
-        const std::string error = [&]() -> std::string {
-#ifndef ALBW_HAVE_ZLIB
-            return "This build can't unpack zip files.";
-#else
-            const std::string curl = SystemTool("curl");
-            if (curl.empty()) return "Downloading needs curl, which this system does not have.";
-            if (fs::exists(PackFolder(), e) && !fs::exists(PackFolder() / PackMarker, e)) {
-                return "A folder named \"" + std::string(PackName) + "\" is already in the texture packs folder.";
-            }
-            fs::create_directories(dir, e);
-            fs::remove(zip, e);
-            fs::remove_all(unpacked, e);
-            std::uint64_t total = pack.size;   // the server's size, the last one after any redirect
-            std::string head;
-            if (PackTool({curl, "-sSIL", "--connect-timeout", "15", "--max-time", "30", pack.url}, {}, 0, &head)) {
-                std::size_t at = 0;
-                while ((at = Lower(head).find("content-length:", at)) != std::string::npos) {
-                    at += 15;
-                    const unsigned long long n = std::strtoull(head.c_str() + at, nullptr, 10);
-                    if (n) total = n;
-                }
-            }
-            Say("[textures] %s: downloading %s from download.henrikomagnifico.dev\n", pack.name,
-                         Megabytes(total).c_str());
-            if (!PackTool({curl, "-sSfL", "--retry", "2", "--connect-timeout", "30", "-o", Utf8(zip), pack.url}, zip, total)) {
-                return PackCanceled() ? "Canceled." : "The download failed. Check the internet connection.";
-            }
-            Say("[textures] %s: downloaded %s, unpacking\n", pack.name,
-                         Megabytes(fs::file_size(zip, e)).c_str());
-            PackStatus(1, "Unpacking", 0.f);
-            if (const std::string why = UnpackPack(zip, unpacked); !why.empty()) return why;
-            // this button's earlier copy (its marker: checked above) moved aside whole, or not at all: while the game
-            // has its files open (a player's 2026-12-08: the game running, the folder could not go, and the pack "could
-            // not be put in the texture packs folder"), the new one waits beside the downloads and takes its place at
-            // the next start (NativeMods::Boot)
-            std::error_code e2;
-            if (fs::exists(PackFolder(), e2)) {
-                const fs::path old = dir / "previous-pack";
-                fs::remove_all(old, e2);
-                fs::rename(PackFolder(), old, e);
-                if (e) {
-                    const fs::path pending = dir / "pending-pack";
-                    fs::remove_all(pending, e2);
-                    e.clear();
-                    fs::rename(unpacked, pending, e);
-                    if (e) return "The pack could not be put in the texture packs folder: " + e.message();
-                    std::ofstream(pending / ".target", std::ios::binary) << PackName;
-                    pack_pending = true;
-                    return {};
-                }
-                fs::remove_all(old, e2);
-            }
-            e.clear();
-            fs::rename(unpacked, PackFolder(), e);
-            if (e) return "The pack could not be put in the texture packs folder: " + e.message();
-            return {};
-#endif
-        }();
-        fs::remove(zip, e);
-        fs::remove_all(unpacked, e);
-        const long seconds = static_cast<long>(
-            std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count());
-        if (error == "Canceled.") {
-            Say("[textures] %s: canceled after %ld s\n", Pack().name, seconds);
-            PackStatus(0, "");
-        } else if (!error.empty()) {
-            Say("[textures] %s: not installed (%ld s): %s\n", Pack().name, seconds, error.c_str());
-            PackStatus(3, error);
-        } else {
-            Say("[textures] %s: installed in mods/textures/%s/ (%ld s)\n", Pack().name, PackName, seconds);
-            if (pack_pending) Say("[textures] %s: the pack in use: the new one takes its place at the next start\n", Pack().name);
-            PackStatus(2, pack_pending ? "Downloaded: it takes the old one's place the next time the game starts." : "Installed: it's in the list above.");
-            pack_pending = false;
-        }
-    });
-}
-
-void CancelPackDownload() {
-    std::scoped_lock lock{PJ().lock};
-    if (PJ().state != 1) return;
-    PJ().cancel = true;
-    Kill(PJ().tool);
-}
-
-// The launcher or the game closing: a download under way stopped, its worker joined
-void StopPackDownload() {
-    CancelPackDownload();
-    if (PJ().worker.joinable()) PJ().worker.join();
-}
 
 // ---- the randomizer (the MODS tab; discussion #14): rickfay's A Link Between Worlds Randomizer ----
 // github.com/rickfay/z17-randomizer, GPL-2.0, its v0.4.0: a program of its own, not part of this one. The launcher
@@ -3906,7 +3720,6 @@ extern "C" void albw_report_tick(void) {
 // The game closing (main.c): a report under way stopped, its request (curl) ended. Windows returns from main, and a
 // worker left running would end the program there (a joinable std::thread); the others leave with _exit.
 extern "C" void albw_report_stop(void) {
-    StopPackDownload();   // (the 4K texture pack's download, if the game's menu started one)
     StopRandomizer();
     {
         std::scoped_lock lock{S.lock};
@@ -3919,42 +3732,6 @@ extern "C" void albw_report_stop(void) {
 #endif
 }
 
-// The 4K texture pack's download (the Textures tab, overlay_host.cpp): 1 here, 2 in the browser (its page)
-extern "C" int albw_pack_download_option(void) {
-#if defined(__ANDROID__) || !defined(ALBW_HAVE_ZLIB)
-    return 2;
-#elif defined(_WIN32)
-    static const int option = SystemTool("curl").empty() ? 2 : 1;
-    return option;
-#else
-    return 1;
-#endif
-}
-/// 0: not installed by this; 1 the 4K one, 2 the 1080p one (its marker names the download)
-extern "C" int albw_pack_download_installed(void) {
-    std::ifstream marker(PackFolder() / PackMarker, std::ios::binary);
-    std::string url;
-    if (!marker || !std::getline(marker, url)) return 0;
-    return url.find("(1080p)") != std::string::npos ? 2 : 1;
-}
-/// 0 none, 1 under way, 2 installed, 3 failed; its note and progress (0..1, or -1)
-extern "C" int albw_pack_download_state(char* note, int size, float* progress) {
-    std::scoped_lock lock{PJ().lock};
-    if (note && size > 0) std::snprintf(note, static_cast<std::size_t>(size), "%s", PJ().note.c_str());
-    if (progress) *progress = PJ().progress;
-    return PJ().state;
-}
-/// start: 0 stop it, 1 the 4K download, 2 the 1080p one
-extern "C" void albw_pack_download(int start) {
-    if (!start) { CancelPackDownload(); return; }
-    const int variant = start == 2 ? 1 : 0;
-    if (albw_pack_download_option() == 2) {
-        Say("[textures] %s: its download opened in the browser\n", Packs[variant].name);
-        OpenPage(Packs[variant].url);
-        return;
-    }
-    StartPackDownload(variant);
-}
 // ---- the randomizer, for the menu (randomizer_host.h) ----
 unsigned albw_randomizer_changes(void) { return RJ().changes.load(); }
 bool albw_randomizer_snapshot(ALBW::Randomizer::Snapshot& out) {
@@ -4349,7 +4126,6 @@ int Launcher() {
     if (S.update_checker.joinable()) S.update_checker.join();
 #endif
     if (S.update_worker.joinable()) S.update_worker.join();
-    StopPackDownload();   // the 4K texture pack's download, if one is under way
     StopRandomizer();     // a seed being made
     {   // a report under way: stopped (its sign-in waits for the player; an upload ends with its request)
         std::scoped_lock lock{S.lock};

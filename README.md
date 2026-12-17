@@ -56,8 +56,7 @@ ultrawide, at up to 144 FPS and 4K, with HDR, texture packs and save states.
 - **Up to 4K internal resolution** (9x, 2160 lines) and beyond, FSR 1 upscaling, FXAA,
   anisotropic filtering, video presets; Vulkan or OpenGL.
 - **HDR** (HDR10 or scRGB), with highlight and paper-white levels and a reset.
-- **Texture packs** in Azahar's format, and Henriko Magnifico's **ALBW 4K** pack a click away:
-  the TEXTURES tab downloads its 4K or its 1080p version and puts it in place.
+- **Texture packs** in Azahar's format: put each one in its own folder in `user/mods/textures/`.
 - Widescreen, 16:10 and ultrawide views, the whole view drawn (the game culls for it: no
   pop-in at the sides), the HUD kept at its shape in the corners or hidden; a camera zoom (pulled
   back to show more of the world, 0.7 by default and down to 0.5, or closer); past the edge of
@@ -156,9 +155,9 @@ The settings menu (F1, Back + Start) has these tabs:
   size of the touch-screen menus drawn over the game, how much the picture behind the file
   select's menus is darkened and how dark the card under the title's "Press A" is (menus in play
   leave the game as it is).
-- **TEXTURES**: texture packs (in `user/mods/textures/`, the first listed wins), the ALBW 4K
-  download (4K, 526 MB, or 1080p, 192 MB) into that folder, preloading (every pack texture loaded
-  from the start, so none pops in; about 2 GB of memory for ALBW 4K). **Dump game textures** (off
+- **TEXTURES**: texture packs (in `user/mods/textures/`, the first listed wins), preloading
+  (every pack texture loaded from the start, so none pops in; about 2 GB of memory for a full 4K
+  pack). **Dump game textures** (off
   by default) saves every texture the game draws as you play (the game's own, for making packs) in
   `user/dump/textures/`.
 - **CHEATS**: Invincible (Link takes no damage), Infinite energy (the purple gauge stays full),
@@ -285,13 +284,11 @@ It needs Python 3 with capstone, and a C++ compiler. The library goes into
 
 A Link Between Screens is built on [3DNewLand](https://github.com/gminustwo/3DNewLand) and
 [msr2ds](https://github.com/gminustwo/msr2ds), the native *Super Mario 3D Land* and *Metroid:
-Samus Returns* ports: their recompiler, 3DS runtime, renderer, launcher and menus. The ALBW 4K
-texture pack the TEXTURES tab downloads is Henriko Magnifico's; it comes from their server and is
-not part of A Link Between Screens. The randomizer is the [A Link Between Worlds
-Randomizer](https://github.com/rickfay/z17-randomizer) by rickfay and its contributors, built on
-Tocapa's original (GPL-2.0): a program of its own that the launcher downloads from its releases, not
-part of A Link Between Screens either. Problems with a seed's items or logic are for its page;
-problems with running it here are for ours. The controller rumble is by
+Samus Returns* ports: their recompiler, 3DS runtime, renderer, launcher and menus. The randomizer
+is the [A Link Between Worlds Randomizer](https://github.com/rickfay/z17-randomizer) by rickfay and
+its contributors, built on Tocapa's original (GPL-2.0): a program of its own that the launcher
+downloads from its releases, not part of A Link Between Screens. Problems with a seed's items or
+logic are for its page; problems with running it here are for ours. The controller rumble is by
 [@AbstractMonkey](https://github.com/AbstractMonkey), from
 [albw-native](https://github.com/spacestate1/albw-native)
 ([PR #49](https://github.com/spacestate1/albw-native/pull/49), MIT).

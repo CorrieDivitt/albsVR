@@ -212,11 +212,7 @@ ALBW::ModsSnapshot ScanMods() {
     s.dumped = albw_textures_dumped();
     s.dump_folder = NativeMods::TextureDumpFolder();
     s.restart_needed = !launcher_mode && NativeMods::Pending() != NativeMods::Booted();
-    s.download_option = albw_pack_download_option();   // Henriko Magnifico's SM3DL 4K pack (launcher.cpp)
-    s.download_installed = albw_pack_download_installed();
     char note[256];
-    s.download_state = albw_pack_download_state(note, sizeof note, &s.download_progress);
-    s.download_note = note;
     s.fps60_option = albw_fps60_option();   // AlonBorodAHub's 60 FPS patch (launcher.cpp)
     s.fps60_installed = albw_fps60_installed() != 0;
     s.fps60_state = albw_fps60_state(note, sizeof note);
@@ -225,24 +221,6 @@ ALBW::ModsSnapshot ScanMods() {
 }
 
 void RefreshMods();
-
-/// Each frame: the SM3DL 4K pack's download as it goes (the scan above shows it only once a second), and the list
-/// again once it is installed
-void PollPackDownload() {
-    static int state = -1;
-    static float progress = -2.f;
-    static std::string note;
-    char now_note[256];
-    float now_progress = -1.f;
-    const int now = albw_pack_download_state(now_note, sizeof now_note, &now_progress);
-    if (now == state && now_progress == progress && note == now_note) return;
-    const bool installed = now == 2 && state != 2 && state != -1;
-    state = now;
-    progress = now_progress;
-    note = now_note;
-    if (installed) RefreshMods();   // the new pack in the list (and the restart line, in a game)
-    else O().SetDownload(state, progress, note, albw_pack_download_installed());
-}
 
 /// Each frame: the randomizer's part of the MODS tab where it changed (launcher.cpp), and the mod list with it
 void PollRandomizer() {
@@ -1048,9 +1026,6 @@ extern "C" void albw_overlay_frame(void) {
         case Kind::ModsFolder:
             NativeMods::OpenFolder(NativeMods::TexturePackFolder());
             break;
-        case Kind::TexturePackDownload:
-            albw_pack_download(action.value);
-            break;
         case Kind::Fps60Install:
             albw_fps60_install();
             break;
@@ -1071,7 +1046,6 @@ extern "C" void albw_overlay_frame(void) {
             break;
         }
     }
-    PollPackDownload();
     PollFps60();
     PollRandomizer();
     PollModsScan();

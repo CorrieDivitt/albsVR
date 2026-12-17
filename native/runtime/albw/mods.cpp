@@ -426,8 +426,9 @@ std::string Pending() {
     return lines;
 }
 
-// A texture pack downloaded while the game had the old one open (launcher.cpp StartPackDownload): it waits in
-// user/albw/download/pending-pack (.target: its folder's name) and takes the old one's place here, before any pack is read
+// A texture pack that 0.0.6 and earlier downloaded while the game had the old one open (their Textures tab's download,
+// since removed: #23): it waits in user/albw/download/pending-pack (.target: its folder's name) and takes the old one's
+// place here, before any pack is read
 static void FinishPendingPack() {
     const fs::path dir = P(UserFolder()) / "albw" / "download", pending = dir / "pending-pack";
     std::error_code e;
