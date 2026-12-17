@@ -94,6 +94,7 @@ uint32_t HeapBlock(int i) { return kHeaps + static_cast<uint32_t>(i) * kSlotSize
 struct Area { int course, scene; float x, z, hx, hz; std::string model, archive; };
 std::mutex areas_lock;
 std::vector<Area> areas;                 // (areas_lock)
+std::set<std::pair<int, int>> on_map;    // (areas_lock) course and scene of every area in its course's layout (its SET)
 std::atomic<int> areas_state{0};         // 0 not asked, 1 being read, 2 read
 int dbg = -1;
 
@@ -194,6 +195,7 @@ std::vector<uint8_t> RomFile(const std::string& path) {
 // the areas of both overworlds (worker thread)
 void ReadAreas() {
     std::vector<Area> got;
+    std::set<std::pair<int, int>> layout;
     static const struct { const char* course; int number; char letter; } kCourses[] = {{"FieldLight", 0, 'o'}, {"FieldDark", 1, 'u'}};
     for (const auto& c : kCourses) {
         const std::vector<uint8_t> cb = RomFile(std::string("World/Byaml/") + c.course + "_course.byaml");
@@ -208,6 +210,7 @@ void ReadAreas() {
             const std::string name = course.Str(nt, nv);
             if (name.rfind(c.course, 0) != 0) continue;
             const int number = std::atoi(name.c_str() + std::strlen(c.course));
+            if (number >= 1) layout.insert({c.number, number - 1});
             const auto pos = course.Items(pv);
             if (number < 1 || pos.size() < 3) continue;
             // the area's own terrain model: a fld_<letter>_XX named in its archive, stored as World/MapActor/<name>.bch
@@ -271,6 +274,7 @@ void ReadAreas() {
     std::fprintf(stderr, "albw: neighbours: %zu overworld areas read from the game's files\n", keep.size());
     std::lock_guard<std::mutex> g(areas_lock);
     areas = std::move(keep);
+    on_map = std::move(layout);
     areas_state = 2;
 }
 
@@ -699,6 +703,21 @@ void FrameHook(CPU* c) {
     std::memcpy(&lz, g_mem + ppos + 8, 4);
     const int scene = static_cast<int32_t>(rd32(sm + SmScene));
     std::lock_guard<std::mutex> g(areas_lock);
+    // A field of its own, not in its course's layout (FieldLight41-45, FieldDark38 Octoball Derby's batting, FieldDark41-43):
+    // Link's place there is no place on the world map, and the land drawn round it was another part of the world's. In
+    // the ending's bridge in the sky (FieldLight43) Hyrule's land stood as white heaps over Link along the view's bottom
+    // (2026-12-16, the user's state).
+    static int off_map_told = -1;
+    if (!on_map.count({course, scene})) {
+        if (off_map_told != course * 1000 + scene) {
+            off_map_told = course * 1000 + scene;
+            std::fprintf(stderr, "albw: neighbours: %s%d is a field of its own, not on the world map: no land drawn round it\n",
+                         course ? "FieldDark" : "FieldLight", scene + 1);
+        }
+        FreeAll(at, "a field not on the world map");
+        return;
+    }
+    off_map_told = -1;
     // the ground the camera sees: the middle of its view at Link's height, and half the view's size there (the game's
     // camera: 20 degrees up, 5:3). Not always about Link: the game holds it at the area's edges, and takes it elsewhere
     // in its scenes (Gulley calling Link back to the house, with the sky's blue at the view's left: #9)
