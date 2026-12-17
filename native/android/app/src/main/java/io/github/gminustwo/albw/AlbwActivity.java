@@ -18,7 +18,10 @@ import org.libsdl.app.SDLActivity;
 public class AlbwActivity extends SDLActivity {
     static final String EXTRA_ARGS = "io.github.gminustwo.albw.ARGS";
     static final int PICK_GPU_DRIVER = 1;
+    static final int PICK_GAME_FILE = 2;
+    static final int PICK_NATIVE_CODE = 3;
     private BottomDisplay bottom;   // the 3DS's bottom screen on a second display (BottomDisplay)
+    private File importFolder;      // where the file chosen with pickImport goes
 
     @Override
     protected String[] getLibraries() {
@@ -80,8 +83,48 @@ public class AlbwActivity extends SDLActivity {
         });
     }
 
+    /**
+     * From the launcher (launcher.cpp, #27): the system's file picker for the game file (what 0: Browse...) or for the
+     * native code's recomp-android folder from a PC (what 1), copied into `folder` ({@link Imports}); the launcher hears
+     * how far it got ({@link #importProgress}) and where it went ({@link #imported}).
+     */
+    public void pickImport(int what, String folder) {
+        runOnUiThread(() -> {
+            importFolder = new File(folder);
+            final Intent intent;
+            if (what == 0) {
+                intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("*/*");
+            } else {
+                intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            }
+            try {
+                startActivityForResult(intent, what == 0 ? PICK_GAME_FILE : PICK_NATIVE_CODE);
+            } catch (ActivityNotFoundException e) {
+                imported(what, "", "This device has no file picker to choose it with.");
+            }
+        });
+    }
+
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
+        if (request == PICK_GAME_FILE || request == PICK_NATIVE_CODE) {
+            final int what = request == PICK_GAME_FILE ? 0 : 1;
+            final Uri uri = result == RESULT_OK && data != null ? data.getData() : null;
+            final File folder = importFolder;
+            if (uri == null || folder == null) {
+                imported(what, "", "");   // the picker closed without a choice
+                return;
+            }
+            new Thread(() -> {
+                final Imports.Progress progress = (done, total) -> importProgress(what, done, total);
+                final String[] got = what == 0 ? Imports.game(getContentResolver(), uri, folder, progress)
+                                               : Imports.nativeCode(getContentResolver(), uri, folder, progress);
+                imported(what, got[0], got[1]);
+            }, "albw-import").start();
+            return;
+        }
         if (request != PICK_GPU_DRIVER) {
             super.onActivityResult(request, result, data);
             return;
@@ -100,6 +143,12 @@ public class AlbwActivity extends SDLActivity {
 
     /** The launcher's (launcher.cpp): the driver's folder name once installed, else "" and why ("": nothing chosen). */
     static native void gpuDriverInstalled(String id, String note);
+
+    /** The launcher's (launcher.cpp): a copy from {@link #pickImport} under way, its bytes so far and in all (-1 unknown). */
+    static native void importProgress(int what, long done, long total);
+
+    /** The launcher's (launcher.cpp): the copy's path once done, else "" and why ("": nothing chosen). */
+    static native void imported(int what, String path, String note);
 
     /** From the program: the app again, in a new process, with these arguments; this process ends after it. */
     public void relaunch(String[] args) {

@@ -218,6 +218,21 @@ void albw_android_pick_gpu_driver(void) {
     (*env)->DeleteLocalRef(env, activity);
 }
 
+void albw_android_pick_import(int what, const char *folder) {
+    JNIEnv *env = (JNIEnv *)SDL_AndroidGetJNIEnv();
+    jobject activity = (jobject)SDL_AndroidGetActivity();
+    if (!env || !activity) return;
+    jclass cls = (*env)->GetObjectClass(env, activity);
+    jmethodID pick = (*env)->GetMethodID(env, cls, "pickImport", "(ILjava/lang/String;)V");
+    jstring to = (*env)->NewStringUTF(env, folder ? folder : "");
+    if (pick && to) (*env)->CallVoidMethod(env, activity, pick, (jint)what, to);
+    else fprintf(stderr, "android: AlbwActivity.pickImport is missing\n");
+    jni_failed(env);
+    if (to) (*env)->DeleteLocalRef(env, to);
+    (*env)->DeleteLocalRef(env, cls);
+    (*env)->DeleteLocalRef(env, activity);
+}
+
 void albw_android_open_url(const char *url) {
     JNIEnv *env = (JNIEnv *)SDL_AndroidGetJNIEnv();
     jobject activity = (jobject)SDL_AndroidGetActivity();
