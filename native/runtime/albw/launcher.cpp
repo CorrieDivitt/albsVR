@@ -666,7 +666,7 @@ struct State {
     // save import (the saves section below)
     Snapshot::Saves saves = Snapshot::Saves::Idle;
     fs::path saves_from;          // the saves found, waiting for the player's confirmation
-    std::string saves_detail, saves_note;
+    std::string saves_detail, saves_note, coop_note;
     std::thread saves_worker;     // the search
 #ifdef __ANDROID__
     // the game's GPU driver (the GPU driver section below)
@@ -1785,6 +1785,31 @@ std::vector<FoundSave> SavesFor(const fs::path& start, fs::path& around) {
         if (const fs::path user = UserFolderOf(start); !user.empty() && !(found = FindSaves(user)).empty()) around = user;
     }
     return found;
+}
+
+// The CO-OP tab's Copy my normal save: a copy of the saves here as the co-op save (coop_share.cpp), which goes to its backups/
+// first. With a randomizer seed on, that seed's.
+std::string ActiveSeed();
+void CopyToCoop() {
+    const std::string seed = ActiveSeed();
+    const fs::path own = S.root / (seed.empty() ? fs::path("user") / "native-save" : FromUtf8("user/albw/randomizer/saves/" + seed)),
+                   coop = seed.empty() ? S.root / "user" / "albw" / "coop" : own / "coop", target = coop / "savedata";
+    std::string note;
+    std::error_code e;
+    if (SaveAt(own / "savedata").files == 0) note = "There is no normal save to copy yet.";
+    else {
+        fs::path staging = coop / "savedata.new";
+        fs::create_directories(coop / "backups", e);
+        fs::remove_all(staging, e);
+        fs::copy(own / "savedata", staging, fs::copy_options::recursive, e);
+        if (!e && fs::exists(target)) fs::rename(target, coop / "backups" / LocalTime(std::time(nullptr), "%Y-%m-%d_%H-%M-%S"), e);
+        if (!e) fs::rename(staging, target, e);
+        note = e ? "The save could not be copied: " + e.message() : "Copied: the co-op save has your three files now.";
+    }
+    Say("launcher: co-op save: %s\n", note.c_str());
+    std::scoped_lock lock{S.lock};
+    S.coop_note = note;
+    S.dirty = true;
 }
 
 // A copy of the saves in `from` in place of the ones here. The current ones go to <user>/albw/save-backups/<date-time>/
@@ -3632,6 +3657,7 @@ bool StartGame() {
         fs::create_directories(S.root / FromUtf8(own + "/states"), e);
         set("PWR_SAVE_DIR", own);
         set("ALBW_STATE_DIR", own + "/states");
+        set("ALBW_SEED", seed);   // (its co-op save is in that folder: coop_share.cpp)
         if (!sync_was_off) set("RECOMP_SAVES_OFF", "1");
         Say("launcher: randomizer: %s, with its own saves\n", seed.c_str());
     }
@@ -3640,6 +3666,7 @@ bool StartGame() {
     if (!seed.empty()) {
         set("PWR_SAVE_DIR", "");
         set("ALBW_STATE_DIR", "");
+        set("ALBW_SEED", "");
         if (!sync_was_off) set("RECOMP_SAVES_OFF", "");
     }
     if (!started) {
@@ -3707,6 +3734,7 @@ void Publish() {
         s.saves_from = Utf8(fs::path(S.saves_from).make_preferred());
         s.saves_detail = S.saves_detail;
         s.saves_note = S.saves_note;
+        s.coop_note = S.coop_note;
         s.saves_folder = Utf8(SaveFolder().make_preferred());
         s.report_logs = S.report_logs;
         s.report = S.report;
@@ -3895,6 +3923,7 @@ extern "C" void albw_launcher_action(int kind, const char* text) {
     case Kind::LauncherImportConfirm: ConfirmSaves(); break;
     case Kind::LauncherImportCancel: CancelSaves(); break;
     case Kind::LauncherSavesFolder: OpenFolder(SaveFolder()); break;
+    case Kind::LauncherCoopCopy: CopyToCoop(); break;
     case Kind::LauncherUpdate: StartUpdate(); break;
 #ifdef __ANDROID__
     case Kind::LauncherGpuDriver: {
