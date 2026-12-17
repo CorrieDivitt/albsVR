@@ -2868,6 +2868,12 @@ int video_frame(void) {
             fsr_upscale(0, st, &rt); fsr_upscale(1, sb, &rb);
             if (stereo_mode) fsr_upscale(2, sr, &rt_r);
         }
+#ifdef __ANDROID__
+        /* the bottom output before the window's passes: recorded after them, its push descriptor was what the window's
+           earlier draws sampled on an Adreno 650 (driver 512.746, the Vulkan 1.1 mode): the window showed the bottom
+           screen in the top one's place (FSR: at its own size in the corner) */
+        if (bottom_out) bottom_draw(sb, bidx);
+#endif
         /* each eye's screens into its picture (without stereo, target alone); the bottom screen's is both eyes' */
         for (int eye = 0; eye < eyes; eye++) {
             const Img *s_top = eye ? sr : st; const Rect r_top = eye ? rt_r : rt;
@@ -2946,9 +2952,6 @@ int video_frame(void) {
             vkCmdCopyImage(cmdbuf, target.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc_images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
             if (dump_wanted() && dump_record_sdr()) { dump_paper = 0; dump_peak = 0; dump_knee = 0; dump_desat = 0; }   /* (PWR_HDR_DUMP in SDR: the picture) */
         }
-#ifdef __ANDROID__
-        if (bottom_out) bottom_draw(sb, bidx);
-#endif
     } else {
         memset(stage_ptr, 0, (size_t)stage_size);
         cpu_blit(top_px, TOP_W, rt); cpu_blit(bot_px, BOT_W, rb);
