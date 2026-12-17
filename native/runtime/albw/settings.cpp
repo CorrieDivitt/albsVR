@@ -121,6 +121,7 @@ void PlayerSettings::Load(const std::string& path) {
     flag("online_public", online_public);
     flag("online_names", online_names);
     flag("online_save", online_save);
+    flag("online_enemies", online_enemies);
     online_code = file.String("General", "online_code", "");
     online_address = file.String("General", "online_address", "");
     flag("custom_video", custom_video);
@@ -206,6 +207,7 @@ void PlayerSettings::Save(const std::string& path) const {
     flag("online_public", online_public);
     flag("online_names", online_names);
     flag("online_save", online_save);
+    flag("online_enemies", online_enemies);
     file.SetString("General", "online_code", online_code);
     file.SetString("General", "online_address", online_address);
     flag("custom_video", custom_video);

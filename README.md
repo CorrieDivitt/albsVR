@@ -109,8 +109,9 @@ they make. The North American and European releases can play together.
 
 To share progress, turn on **Co-op save** in the launcher's **CO-OP** tab before Play. The game then plays a save of its own,
 apart from your normal one, and with friends who play theirs you share the story, items, keys, opened chests and doors,
-hearts and the rupees out of chests. Each player keeps their own wallet and their own enemies, and an item rented from Ravio
-is lost only by the player who falls. Progress adds up: when someone joins, everyone ends up with all that any of you had.
+hearts and the rupees out of chests. Each player keeps their own wallet, and an item rented from Ravio is lost only by the
+player who falls. **Shared enemies** (on with it, experimental) has you fight the same enemies in the same area: each goes
+for the player nearest to it, and what one of you takes from it, a boss included, it loses for everyone. Progress adds up: when someone joins, everyone ends up with all that any of you had.
 Start a new file together, or copy your normal save into the co-op save from the same tab. The co-op save is backed up at
 each start (`user/albw/coop/backups`).
 

@@ -107,6 +107,7 @@ struct PlayerSettings {
     bool online_public = false;  ///< Rooms hosted here are in the public list
     bool online_names = true;    ///< The others' names over their Links
     bool online_save = false;    ///< The game plays the co-op save, whose progress a room shares (from its next start)
+    bool online_enemies = true;  ///< With it: the enemies of an area are shared too
     std::string online_code;     ///< The room code last typed
     std::string online_address;  ///< The host's address last typed
     // The video settings the player last set by hand, which no preset makes (the Display tab's Custom): kept when a

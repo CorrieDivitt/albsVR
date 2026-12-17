@@ -31,6 +31,7 @@
 #include <thread>
 #include <vector>
 #include "coop.h"
+#include "coop_foes.h"
 #include "coop_net.h"
 #include "coop_share.h"
 #include "cpu.h"
@@ -1405,13 +1406,14 @@ void UpdateHook(CPU* c) {
     }
     for (int p = 0; p < CoopNet::kPlayers; p++) {
         Remote& o = remotes[p];
-        if (!room || p == st.self || !st.players[p].here) { o.Clear(); things_came[p].clear(); sounds_came[p].clear(); Share::Gone(p); continue; }
+        if (!room || p == st.self || !st.players[p].here) { o.Clear(); things_came[p].clear(); sounds_came[p].clear(); Share::Gone(p); Foes::Gone(p); continue; }
         std::vector<uint8_t> raw;
         while (CoopNet::Take(p, raw)) {
             State s;
             if (raw.empty()) continue;
             if (raw[0] == KindThings) { ThingsCame(p, raw); continue; }
             if (raw[0] == KindSounds) { SoundsCame(p, raw); continue; }
+            if (raw[0] >= Foes::KindPoses) { if (Share::With(p) == 1) Foes::Came(p, raw); continue; }
             if (raw[0] >= Share::KindFlags) { Share::Came(p, raw); continue; }
             if (raw[0] != KindState || raw.size() != sizeof s) continue;
             std::memcpy(&s, raw.data(), sizeof s);
@@ -1446,6 +1448,16 @@ void UpdateHook(CPU* c) {
         if (!room || h.pending || !Beside(r, h)) End(i, r);   // (nobody to draw him for, or his area is going)
         else Hide(i, r);
         SetRec(i, r);
+    }
+    {   // the enemies, with those in this area who share progress
+        Foes::Other near_[CoopNet::kPlayers];
+        for (int p = 0; p < CoopNet::kPlayers; p++) {
+            near_[p].here = now[p].here && now[p].in_play && !now[p].paused && now[p].course == h.course && now[p].stage == h.stage && Share::With(p) == 1;
+            std::memcpy(near_[p].pos, now[p].pos, 12);
+        }
+        float me[3];
+        std::memcpy(me, g_mem + h.player + PPos, 12);
+        if (!h.pending) Foes::Frame({h.player, h.course, h.stage}, room && Share::On() && P::coop_enemies, st.self, me, g_mem[h.player + PHealth] != 0, near_, frame);
     }
     busy += Now() - began;
     frames++;
@@ -1513,7 +1525,7 @@ extern "C" void albw_coop_install(void) {
     if (installed && rt_has_code(kSoundStart) && rt_has_code(kSoundPlay)) rt_add_call_hook(kSoundStart, SoundHook);
     else std::fprintf(stderr, "[coop] the others' sounds are left out\n");
     if (!installed) std::fprintf(stderr, "[coop] no hook left: the others' Links can't be drawn\n");
-    else Share::Install();
+    else { Share::Install(); Foes::Install(); }
 }
 extern "C" void albw_coop_stop(void) { CoopNet::Shutdown(); }
 uint32_t Coop::CallGame(uint32_t pc, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) { return Call(pc, a0, a1, a2, a3); }
