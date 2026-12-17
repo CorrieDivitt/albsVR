@@ -1133,13 +1133,15 @@ static void job_shade(int id, int n) {
    landing, 12 frames): such a projection was not found, so the world went unscaled for its shake, as wide as the widened
    camera (the camera seemed to jump far back: 2026-12-06, the user's clip). */
 static float world_lens_x, world_lens_y;   /* the projection last found: its shift (down the screen, across) */
+static float world_p11;   /* the projection pica_world_aspect last found: its scale up the screen (P11) */
+float pica_world_p11(void) { return world_p11; }
 float pica_world_aspect(void) {
     static int last = 86;
     for (int pass = 0; pass < 2; pass++)
         for (int k = pass ? 0 : last; k + 3 < 96; k++) {
             const V4 *a = &pica_vs_cf[k], *b = &pica_vs_cf[k + 1], *d = &pica_vs_cf[k + 3];
             if (a->x == 0.f && a->y > 0.f && fabsf(a->z) < .25f && a->w == 0.f && b->x < 0.f && b->y == 0.f && fabsf(b->z) < .25f && b->w == 0.f &&
-                d->x == 0.f && d->y == 0.f && d->z == -1.f && d->w == 0.f) { last = k; world_lens_x = a->z; world_lens_y = b->z; return a->y / -b->x; }
+                d->x == 0.f && d->y == 0.f && d->z == -1.f && d->w == 0.f) { last = k; world_lens_x = a->z; world_lens_y = b->z; world_p11 = a->y; return a->y / -b->x; }
             if (!pass) break;
         }
     return 0.f;
@@ -2029,9 +2031,9 @@ static void draw_debug(uint32_t n, int topo, const uint32_t *idx, int shaded) {
         fprintf(stderr, "    tex1 dim=%x addr=%08x fmt=%x param=%x lod=%x  tex2 dim=%x addr=%08x fmt=%x param=%x lod=%x  t0 param=%x lod=%x\n",
                 R(0x092), pa_to_va(R(0x095) << 3), R(0x096), R(0x093), R(0x094), R(0x09A), pa_to_va(R(0x09D) << 3), R(0x09E), R(0x09B), R(0x09C),
                 R(0x083), R(0x084));
-        fprintf(stderr, "    regs cull=%x vp=%x,%x scissor=%x tex=%x t0 dim=%x addr=%x fmt=%x blend=%x/%x alpha=%x stencil=%x depth=%x lighting=%x tev0=%x,%x,%x,%x dscale=%x dofs=%x wbuf=%x\n",
+        fprintf(stderr, "    regs cull=%x vp=%x,%x scissor=%x tex=%x t0 dim=%x addr=%x fmt=%x blend=%x/%x alpha=%x stencil=%x depth=%x lighting=%x tev0=%x,%x,%x,%x dscale=%x dofs=%x wbuf=%x logic=%x bcol=%x sop=%x\n",
                 R(0x040), R(0x041), R(0x043), R(0x065), R(0x080), R(0x082), R(0x085), R(0x08E), R(0x100), R(0x101), R(0x104), R(0x105),
-                R(0x107), R(0x08F), R(0x0C0), R(0x0C1), R(0x0C2), R(0x0C3), R(0x04D), R(0x04E), R(0x06D));
+                R(0x107), R(0x08F), R(0x0C0), R(0x0C1), R(0x0C2), R(0x0C3), R(0x04D), R(0x04E), R(0x06D), R(0x102), R(0x103), R(0x106));
         {   static const uint16_t tev[6] = { 0xC0, 0xC8, 0xD0, 0xD8, 0xF0, 0xF8 };
             fprintf(stderr, "    tev");
             for (int t = 0; t < 6; t++) fprintf(stderr, " [%x %x %x %x %x]", R(tev[t]), R(tev[t] + 1), R(tev[t] + 2), R(tev[t] + 3), R(tev[t] + 4));
@@ -2264,6 +2266,16 @@ void pica_sw_draw(int indexed) {
         static int st = -1; static uint32_t tex;
         if (st < 0) { const char *e = getenv("PWR_SKIP_TEX"); st = e != NULL; if (e) tex = (uint32_t)strtoul(e, NULL, 16); }
         if (st && R(0x085) == tex) return;
+    }
+    {   /* PWR_SKIP_BLEND=<hex>: drop the draws with that blend function (0x101), to see what they are */
+        static int sb = -1; static uint32_t bl;
+        if (sb < 0) { const char *e = getenv("PWR_SKIP_BLEND"); sb = e != NULL; if (e) bl = (uint32_t)strtoul(e, NULL, 16); }
+        if (sb && R(0x101) == bl && (R(0x100) >> 8 & 1)) return;
+    }
+    {   /* PWR_SKIP_STENCIL=<hex>: drop the draws with that stencil test (0x105) */
+        static int ss = -1; static uint32_t sv;
+        if (ss < 0) { const char *e = getenv("PWR_SKIP_STENCIL"); ss = e != NULL; if (e) sv = (uint32_t)strtoul(e, NULL, 16); }
+        if (ss && R(0x105) == sv) return;
     }
     {   /* PWR_SKIP=<first>-<last>: drop those draws of every game frame (counted from each top-screen swap), to find
            which draw makes an artifact by bisection */

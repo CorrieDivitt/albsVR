@@ -2544,6 +2544,8 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
                Draws without depth test (the sky, the post-processing's screen quads) stay as they are: the game sizes them
                for its field of view, wider or not. */
             static float world_px;   /* the camera's projection (x scale) in the last world draw */
+            static float world_ms[4], world_p11, world_au;   /* the last world draw's placement (scale, offset: msx, msy, mox,
+                                                            moy) and its projection (pica_world_aspect: P11, aspect; 0 none) */
             const V4 c3 = pica_vs_cf[3];
             const int camera = c3.x == 0.f && c3.y == 0.f && c3.z == -1.f && c3.w == 0.f, depth = R(0x107) & 1, shadow = (R(0x100) & 3) == 3;
             const float px = -pica_vs_cf[1].x;
@@ -2611,6 +2613,10 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
                 albw_world_shift(&mox, &moy);   /* (a world map's zoom about its bottom) */
                 if (camera) { float g = albw_fov_gain(px); msx *= g; msy *= g; world_px = px; }
                 pica_world_lens(lens_g, msx, msy, &mox, &moy);
+                {   extern float pica_world_p11(void);
+                    const float au = pica_world_aspect();
+                    world_au = au; world_p11 = au > 0.f ? pica_world_p11() : 0.f;
+                    world_ms[0] = msx; world_ms[1] = msy; world_ms[2] = mox; world_ms[3] = moy; }
                 {   /* the world map's stocked item, where its bubble went (pica_sw.c pica_ui_world_place) */
                     extern int pica_ui_world_place(const Vtx *shaded, const uint32_t *slots, uint32_t count, float g, float *dx, float *dy);
                     float dx, dy;
@@ -2622,7 +2628,18 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
                 const int ui_kind = pica_top_ui_scale(vcache, vlist_slot, nvlist, &msx, &msy, &mox, &moy, &ui_ext);   /* the game's interface (pica_sw.c) */
                 if (ui_kind == 3) return;   /* left out (pica_sw.c: the 3D's mode badge) */
                 ui_draw = ui_kind == 1;
-                if (!ui_kind) {   /* in perspective, without depth test (an effect, the sky): with the game's widened camera, as the world */
+                extern float pica_world_p11(void);
+                const float own_au = !ui_kind && world_p11 > 0.f ? pica_world_aspect() : 0.f;
+                if (own_au > 0.f && fabsf(own_au - world_au) < 1e-3f * world_au && fabsf(pica_world_p11() - world_p11) < 1e-3f * world_p11) {
+                    /* the world camera's own projection without depth test: a piece of the world drawn so, placed as the world's
+                       draws are. A Link Between Worlds draws Link's silhouette that way, flat and before him, for where a wall
+                       hides him (Link drawn over it covers the rest): left at the 3DS's width, it stood beside him, a teal
+                       Link on the floor and walls, wider and further out the wider the view (#9, 2026-12-16, Lorule Castle) */
+                    msx = world_ms[0]; msy = world_ms[1]; mox = world_ms[2]; moy = world_ms[3];
+                    {   static uint32_t told[16]; static int ntold; const uint32_t e = R(0x2BA) & 0xffff; int known = 0;   /* (the log: each shader once) */
+                        for (int i = 0; i < ntold; i++) known |= told[i] == e;
+                        if (!known && ntold < 16) { told[ntold++] = e; fprintf(stderr, "pica_vk: world draws without depth test placed as the world's (shader %x, %u vertices)\n", e, n); } }
+                } else if (!ui_kind) {   /* in perspective, without depth test (an effect, the sky): with the game's widened camera, as the world */
                     const float au = pica_world_aspect();
                     {   /* PWR_ALBW_PROJLOG=1 (a test): these draws by the projection found, each second */
                         static int pl = -1; static unsigned none, native, wide; static double last;
