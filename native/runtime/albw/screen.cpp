@@ -255,6 +255,8 @@ bool AreaNow(int* course, int* number) {   // (the area's number from 1, as in i
     *number = static_cast<int32_t>(rd32(sm + 0x1C)) + 1;
     return true;
 }
+// A fissure's crossing (pica_sw.c: its swirl's curved layer about the camera, seen this picture): the time it was last seen
+std::atomic<double> crossing_at{-10.0};
 // Octoball Derby's batting (FieldDark38, seen from behind the batter): the game's own framing, no camera zoom. Zoomed out, the
 // view reached past the top of its sky, where nothing is drawn: the touch screen's wood, drawn in the same buffer, showed
 // there (2026-12-12, the user's state: a dark slab over the castle, at a zoom of 0.6)
@@ -275,6 +277,8 @@ constexpr Landmark kLandmarks[] = {
     {1, 35, "Near Turtle Rock"},
 };
 }  // namespace
+// pica_sw.c: a fissure's swirl drawn this picture
+extern "C" void albw_crossing_note(void) { crossing_at.store(Seconds(), std::memory_order_relaxed); }
 extern "C" void albw_presence(char* details, int details_size, char* state, int state_size) {
     const char* first = "Playing";   // (no area known: never seen)
     const char* second = "";
@@ -393,11 +397,18 @@ extern "C" void albw_compose(const uint8_t* bottom, double now_s, unsigned butto
     {   // the camera zoom (DISPLAY's Camera zoom): in play and through play's menus on the touch screen (Items, Gear, the
         // map's), eased (~0.3 s); the game's own framing in cutscenes, the title and the file select. (Back to the
         // game's framing as a menu opened and out again as it closed, the game behind them zoomed in and out: a
-        // "heartbeat", 2026-12-10, the user.)
-        const bool zoomed = (kind == FramePlay || HudLayoutNow()) && !SkipShown() && !batting.load(std::memory_order_relaxed) && !P::original.load(std::memory_order_relaxed);
+        // "heartbeat", 2026-12-10, the user.) Through a fissure's crossing (its swirl about the camera: pica_sw.c, which
+        // notes it each picture) the game's own framing at once: zoomed out, the swirl's pieces the port does not size
+        // back (its curved layers it does) were drawn smaller than the rest, a pattern of boxes over the view as the swirl
+        // took over the room (2026-12-16, the user's clip at 0:41 and state, 21:9 at zoom 0.6); at the game's own
+        // framing it goes over smoothly. Eased back out after it.
+        const bool crossing = Seconds() - crossing_at.load(std::memory_order_relaxed) < .5;
+        const bool zoomed = (kind == FramePlay || HudLayoutNow()) && !SkipShown() && !batting.load(std::memory_order_relaxed) && !P::original.load(std::memory_order_relaxed) && !crossing;
         const float want_zoom = zoomed ? std::clamp(P::zoom.load(std::memory_order_relaxed), .5f, 2.f) : 1.f;
         static float zoom = 1.f;
-        zoom = dt > 0.0 ? zoom + (want_zoom - zoom) * (1.f - std::exp(-8.f * static_cast<float>(dt))) : want_zoom;
+        static bool was_crossing = false;
+        if (crossing != was_crossing) { was_crossing = crossing; std::fprintf(stderr, "[state] %s\n", crossing ? "a fissure's crossing: the camera zoom at the game's own" : "the fissure's crossing over"); }
+        zoom = dt > 0.0 && !crossing ? zoom + (want_zoom - zoom) * (1.f - std::exp(-8.f * static_cast<float>(dt))) : want_zoom;
         if (std::fabs(want_zoom - zoom) < .001f) zoom = want_zoom;
         static float told = 1.f;
         if (zoom == want_zoom && std::fabs(zoom - told) > .001f) { told = zoom; std::fprintf(stderr, "[settings] camera zoom %.2f%s\n", zoom, zoomed ? "" : " (out of play: the game's own)"); }

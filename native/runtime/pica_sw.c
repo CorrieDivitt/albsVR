@@ -2182,6 +2182,7 @@ static int screen_quad_probe(void) {
         if (shape && w0 < 500.f && fabsf(x0 + x1) < .02f && fabsf(y0 + y1) < .02f && hx >= .3f && fabsf(hx - hy) < .03f * hx) {
             screen_quad_k = zf > 1.f ? zf : 2.f / (hx + hy) > 1.f ? 2.f / (hx + hy) : 1.f;
             if (mslot >= 0) { mesh_key[mslot] = mkey; mesh_is[mslot] = 1; }
+            { extern void albw_crossing_note(void); albw_crossing_note(); }   /* (a fissure's crossing: the camera zoom held off, albw/screen.cpp) */
             static int told; if (told < 4) { told++; fprintf(stderr, "pica: a curved layer about the camera, %.3f of the screen (%u vertices): %.2f times larger, across the view\n", .5f * (hx + hy), nvlist, screen_quad_k); }
             return 1;
         }
@@ -2271,6 +2272,11 @@ void pica_sw_draw(int indexed) {
         static int sb = -1; static uint32_t bl;
         if (sb < 0) { const char *e = getenv("PWR_SKIP_BLEND"); sb = e != NULL; if (e) bl = (uint32_t)strtoul(e, NULL, 16); }
         if (sb && R(0x101) == bl && (R(0x100) >> 8 & 1)) return;
+    }
+    {   /* PWR_SKIP_ENTRY=<hex>[,r]: drop the draws with that vertex shader entry (0x2BA); r: only those the port replays (pica.c) */
+        static int se = -1, ronly; static uint32_t ev;
+        if (se < 0) { const char *e = getenv("PWR_SKIP_ENTRY"); se = e != NULL; if (e) { ev = (uint32_t)strtoul(e, NULL, 16); ronly = strchr(e, 'r') != NULL; } }
+        if (se && (R(0x2BA) & 0xffff) == ev && (!ronly || pica_overlay_replaying())) return;
     }
     {   /* PWR_SKIP_STENCIL=<hex>: drop the draws with that stencil test (0x105) */
         static int ss = -1; static uint32_t sv;
