@@ -1383,9 +1383,14 @@ bool Overlay::DrawCoopTab(PlayerSettings& p, const LauncherSnapshot& l, float la
         if (w.same_area) std::snprintf(area, sizeof area, "Here with you");
         else if (w.in_play) albw_area_name(w.course, w.stage + 1, area, sizeof area);
         if (o.ping_ms >= 0) std::snprintf(link, sizeof link, "    %d ms%s%s", o.ping_ms, o.route.empty() ? "" : ", ", o.route.c_str());
-        ImGui::Text("%s%s%s", area, link, !Share::On() ? "" : Share::With(i) == 1 ? "    shares progress" : Share::With(i) == 2 ? "    another seed" : "    own progress");
+        ImGui::Text("%s%s", area, link);
+        if (Share::On()) {
+            const int with = Share::With(i);
+            Label("", label_width);
+            Note(with == 1 ? "Shares your progress" : with == 2 ? "Plays another randomizer seed: progress isn't shared" : "Not in their co-op save yet: progress isn't shared");
+        }
     }
-    Note(Share::On() ? "You play your co-op save: progress is shared with everyone here who plays theirs." : "You play your normal save: progress isn't shared. The co-op save is this tab's setting before a room.");
+    if (!Share::On()) Note("You play your normal save, so progress isn't shared. The co-op save is a setting in this tab when you are in no room.");
     ImGui::Spacing();
     row("Names over players");
     changed |= OnOff("##coopnames", &p.online_names);

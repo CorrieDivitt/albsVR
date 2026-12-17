@@ -15,7 +15,7 @@
 // crates/zakuro/src/albw_prog.rs; third_party/albw-coop/LICENSE), given here as the North American game has them.
 //
 // PWR_COOP_DO=<s>:<command>|... (tests, from the state's load with PWR_TEST_FROM_LOAD): give <item>, flag <kind> <index> <0|1>,
-// slot <place> <level>, key <change>, chest <flag> <item>, door <flag>, dump; numbers in hex.
+// slot <place> <level>, key <change>, chest <flag> <item>, door <flag>, fall, dump; numbers in hex.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -47,7 +47,7 @@ namespace {
 
 // ---- the game (USA addresses) ----
 constexpr GameAddr kEventMgr{0x0070B728u}, kCourseMgr{0x0070C8E0u}, kHud{0x007142C8u}, kEventBits{0x0069BC52u};
-constexpr GameAddr kSetFlag{0x004AD9E8u}, kGive{0x00344834u}, kHudItem{0x0051B874u}, kStaminaUp{0x002D3B28u}, kLoad{0x004C3A70u};
+constexpr GameAddr kSetFlag{0x004AD9E8u}, kGive{0x00344834u}, kHudItem{0x0051B874u}, kStaminaUp{0x002D3B28u}, kLoad{0x004C3A70u}, kHeal{0x001DD48Cu};
 constexpr GameAddr kFromPickup{0x0028EDF4u};   // where the item in Link's hands is given from
 constexpr int kScenes = 8;   // the course of the story's scenes (Demo1...)
 constexpr uint32_t kCourses = 32, kCourseSize = 0x16C, kCourseAt = 0x44, kRoomFlags = 0x1C, kLiveFlags = 0x13C, kSavedFlags = 0x11C;
@@ -549,7 +549,8 @@ void Tests(const Spot& h) {
     } else if (std::sscanf(line.c_str(), "door %x", &a) == 1) {
         Coop::CallGame(kSetFlag, rd32(kCourseMgr), a, 3, 1);
         if (g_mem[inv + ISmall]) g_mem[inv + ISmall]--;
-    } else if (line == "dump") {
+    } else if (line == "fall") Coop::CallGame(kHeal, h.player, static_cast<uint32_t>(-80), 1, 0);
+    else if (line == "dump") {
         std::string s;
         char t[32];
         for (int i = 0; i < kPlaces; i++) { std::snprintf(t, sizeof t, "%u", rd32(inv + ISlots + i * 4)); s += t; }
@@ -610,10 +611,19 @@ void Frame(const Spot& h, bool in_room, int self_, uint32_t frame) {
     if (!now) return;
     if (self != self_) { self = self_; reload = true; }
     host = self == 0;
+    const double began = Now();
     if (reload) { reload = false; Base(h); }
     Look(h);
     Apply(h);
     SendAll(h);
+    if (Trace()) {
+        static double busy, worst;
+        static int frames;
+        const double took = Now() - began;
+        busy += took;
+        worst = std::max(worst, took);
+        if (++frames == 600) { std::fprintf(stderr, "[coop] progress took %.0f us a frame (%.0f at most)\n", busy / frames * 1e6, worst * 1e6); busy = worst = 0; frames = 0; }
+    }
 }
 
 void Came(int player, const std::vector<uint8_t>& m) {
