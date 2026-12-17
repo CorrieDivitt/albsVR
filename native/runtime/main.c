@@ -951,6 +951,11 @@ int main(int argc, char **argv) {
 #endif
         module = module_path;
     }
+    if (!settings) settings = exists("user/albw/settings.ini") ? "user/albw/settings.ini" : "../albw/settings.ini";
+    {   /* online co-op's own save, with the player's setting (albw/coop_share.cpp) */
+        extern void albw_coop_save_start(const char *settings);
+        albw_coop_save_start(settings);
+    }
     if (!getenv("PWR_SAVE_DIR")) {
         snprintf(save_path, sizeof save_path, "PWR_SAVE_DIR=%s", "user/native-save");
         putenv(save_path);
@@ -958,7 +963,6 @@ int main(int argc, char **argv) {
     /* save sync (albw/save_sync.cpp), when the user folder has save_server.json: its look at the server starts now (unless
        the launcher's just made it), and the game waits for it before it first reads its save (k_start_main below) */
     albw_save_sync_start("user", g_input_none);
-    if (!settings) settings = exists("user/albw/settings.ini") ? "user/albw/settings.ini" : "../albw/settings.ini";
     albw_settings_load(settings);
     if (albw_original_3ds_start()) video_option("layout", "stacked");   /* 3DS mode: both screens as the console has them, in
                                                                          place of the launcher's --layout=single */

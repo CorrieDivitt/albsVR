@@ -106,6 +106,7 @@ struct PlayerSettings {
     std::string online_name;     ///< This player's name, as the others see it ("": Player)
     bool online_public = false;  ///< Rooms hosted here are in the public list
     bool online_names = true;    ///< The others' names over their Links
+    bool online_save = false;    ///< The game plays the co-op save, whose progress a room shares (from its next start)
     std::string online_code;     ///< The room code last typed
     std::string online_address;  ///< The host's address last typed
     // The video settings the player last set by hand, which no preset makes (the Display tab's Custom): kept when a
@@ -358,6 +359,7 @@ struct LauncherSnapshot {
     std::string saves_from;   ///< Confirm: the folder holding the saves found
     std::string saves_detail; ///< Confirm: how many files, when last saved, other save folders there
     std::string saves_note;   ///< Searching: where; Done: where the previous saves went; Failed: why
+    std::string coop_note;    ///< What Copy my normal save did
     std::string saves_folder; ///< Where the game keeps its saves
     /// alinkbetweenscreens: save sync with the player's own save server (native/runtime/albw/save_sync.cpp), the launcher's and
     /// the game's "Save sync" row; Off (no row) unless the user folder has save_server.json. recomp_saves_c.h's order.
@@ -450,6 +452,7 @@ struct OverlayAction {
         LauncherImportConfirm, ///< Import the saves found
         LauncherImportCancel,  ///< Leave the saves found
         LauncherSavesFolder,   ///< Open the saves folder
+        LauncherCoopCopy,      ///< The normal save copied into the co-op save (the old one kept in its backups)
         LauncherGpuDriver,        ///< alinkbetweenscreens (Android): the game's GPU driver, `text` its folder name ("": the system's)
         LauncherGpuDriverInstall, ///< alinkbetweenscreens (Android): install a GPU driver package (the system's file picker)
         LauncherImportCode,       ///< alinkbetweenscreens (Android): the native code from a PC, its folder chosen with the system's file picker
@@ -588,7 +591,7 @@ private:
     /// how to reach them with touch mode; in touch mode, its own controls.
     void DrawControlHints(float width, float height);
     void DrawCoop(float scale, float width, float height);   ///< Online co-op over the game: the others' names, who came and went, the room's code
-    bool DrawCoopTab(PlayerSettings& p, bool launcher, float label_width, float scale, const std::function<void()>& default_focus);
+    bool DrawCoopTab(PlayerSettings& p, const LauncherSnapshot& launcher, float label_width, float scale, const std::function<void()>& default_focus);
     void DrawMenu(float scale, bool appearing);
     void DrawNamePrompt(float scale, bool appearing);
     void DrawHint(float scale, float width, float height);

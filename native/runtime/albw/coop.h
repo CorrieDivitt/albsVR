@@ -21,4 +21,5 @@ struct Tag { std::string name; float x = 0, y = 0, dx = 0, dy = 0; bool on_scree
 std::vector<Tag> Tags(float width, float height);
 struct Where { bool in_play = false, same_area = false; int course = 0, stage = 0, health = 0, health_max = 0; };
 Where WhereIs(int player);
+uint32_t CallGame(uint32_t pc, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3);   // (in coop.cpp's hook on Link's update, on the game's thread)
 }

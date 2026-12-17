@@ -32,6 +32,7 @@
 #include <vector>
 #include "coop.h"
 #include "coop_net.h"
+#include "coop_share.h"
 #include "cpu.h"
 #include "release.h"
 #include "albw/overlay.h"
@@ -1360,7 +1361,7 @@ unsigned TunicColor(const State& s) {   // for his name
 void CalcHook(CPU*) { frame_no.fetch_add(1, std::memory_order_relaxed); }
 void UpdateHook(CPU* c) {
     const bool on = CoopNet::Active();
-    if (!on && !AnyBlock()) return;
+    if (!on && !AnyBlock() && !Share::On()) return;
     const uint32_t frame = frame_no.load(std::memory_order_relaxed);
     static uint32_t done = ~0u;
     const Place h = Here();
@@ -1369,6 +1370,10 @@ void UpdateHook(CPU* c) {
     at = *c;
     hook_at.store(Now(), std::memory_order_relaxed);
     WallLook(h);
+    {
+        const CoopNet::Status st = CoopNet::GetStatus();
+        if (!h.pending) Share::Frame({h.player, h.course, h.stage}, on && st.phase == CoopNet::InRoom, st.self, frame);
+    }
     if (on) {
         State s{};
         if (Capture(h, s)) {
@@ -1400,13 +1405,14 @@ void UpdateHook(CPU* c) {
     }
     for (int p = 0; p < CoopNet::kPlayers; p++) {
         Remote& o = remotes[p];
-        if (!room || p == st.self || !st.players[p].here) { o.Clear(); things_came[p].clear(); sounds_came[p].clear(); continue; }
+        if (!room || p == st.self || !st.players[p].here) { o.Clear(); things_came[p].clear(); sounds_came[p].clear(); Share::Gone(p); continue; }
         std::vector<uint8_t> raw;
         while (CoopNet::Take(p, raw)) {
             State s;
             if (raw.empty()) continue;
             if (raw[0] == KindThings) { ThingsCame(p, raw); continue; }
             if (raw[0] == KindSounds) { SoundsCame(p, raw); continue; }
+            if (raw[0] >= Share::KindFlags) { Share::Came(p, raw); continue; }
             if (raw[0] != KindState || raw.size() != sizeof s) continue;
             std::memcpy(&s, raw.data(), sizeof s);
             if (Sane(s)) o.Came(s, frame);
@@ -1507,8 +1513,10 @@ extern "C" void albw_coop_install(void) {
     if (installed && rt_has_code(kSoundStart) && rt_has_code(kSoundPlay)) rt_add_call_hook(kSoundStart, SoundHook);
     else std::fprintf(stderr, "[coop] the others' sounds are left out\n");
     if (!installed) std::fprintf(stderr, "[coop] no hook left: the others' Links can't be drawn\n");
+    else Share::Install();
 }
 extern "C" void albw_coop_stop(void) { CoopNet::Shutdown(); }
+uint32_t Coop::CallGame(uint32_t pc, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) { return Call(pc, a0, a1, a2, a3); }
 
 // tunic_colors.cpp: whose tunic a texture in this file's block is (1 to 3; 0: not there)
 extern "C" int albw_coop_tunic(uint32_t va) {

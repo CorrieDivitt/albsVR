@@ -103,9 +103,16 @@ The Japanese release is not supported yet: the launcher says so when it sees it.
 
 ## Online co-op (experimental)
 
-Play with up to three friends. Everyone plays their own game with their own save, and in the same area you see each
-other's Link: where they are, what they do (merged into a wall too), what they hold, shoot, throw and carry, their tunic's
-colors, and the sounds they make. Items, enemies and story progress are not shared yet. The North American and European releases can play together.
+Play with up to three friends. Everyone plays their own game, and in the same area you see each other's Link: where they
+are, what they do (merged into a wall too), what they hold, shoot, throw and carry, their tunic's colors, and the sounds
+they make. The North American and European releases can play together.
+
+To share progress, turn on **Co-op save** in the launcher's **CO-OP** tab before Play. The game then plays a save of its own,
+apart from your normal one, and with friends who play theirs you share the story, items, keys, opened chests and doors,
+hearts and the rupees out of chests. Each player keeps their own wallet and their own enemies, and an item rented from Ravio
+is lost only by the player who falls. Progress adds up: when someone joins, everyone ends up with all that any of you had.
+Start a new file together, or copy your normal save into the co-op save from the same tab. The co-op save is backed up at
+each start (`user/albw/coop/backups`).
 
 In the game, open the menu (F1, or Back + Start) and the **CO-OP** tab:
 

@@ -165,6 +165,10 @@ void Notice(const std::string& text) {
     if (notices.size() < 16) notices.push_back(text);
 }
 
+}  // namespace
+void Tell(const std::string& text) { Notice(text); }
+namespace {
+
 // ---- JSON (the service's messages: flat, ours) ----
 bool JStr(const std::string& j, const char* key, std::string& out) {
     const std::string pat = std::string("\"") + key + "\":\"";

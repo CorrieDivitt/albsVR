@@ -70,6 +70,7 @@ bool Take(int player, std::vector<uint8_t>& state);
 
 // "name joined" and the like, once each, for the screen (empty: none)
 std::string TakeNotice();
+void Tell(const std::string& text);  // one more of those
 
 std::string CleanName(const std::string& name);   // printable, at most kNameMax, never empty ("Player")
 std::string CleanCode(const std::string& code);   // six letters and digits in capitals, or ""

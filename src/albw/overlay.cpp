@@ -28,6 +28,7 @@
 #include "albw/overlay.h"
 #include "coop_net.h"
 #include "../../native/runtime/albw/coop.h"
+#include "../../native/runtime/albw/coop_share.h"
 #include "albw/presentation.h"
 
 namespace ALBW {
@@ -1257,7 +1258,8 @@ void Overlay::DrawCoop(float scale, float width, float height) {
 
 /// The CO-OP tab: this player's name, how to connect, hosting and joining a room (in the game), and who is in it. Returns
 /// whether a setting changed.
-bool Overlay::DrawCoopTab(PlayerSettings& p, bool in_launcher, float label_width, float scale, const std::function<void()>& default_focus) {
+bool Overlay::DrawCoopTab(PlayerSettings& p, const LauncherSnapshot& l, float label_width, float scale, const std::function<void()>& default_focus) {
+    const bool in_launcher = l.active;
     bool changed = false;
     const auto row = [&](const char* label) { Label(label, label_width); ImGui::SetNextItemWidth(-FLT_MIN); };
     const ImVec2 button{-FLT_MIN, 0.f};
@@ -1283,8 +1285,7 @@ bool Overlay::DrawCoopTab(PlayerSettings& p, bool in_launcher, float label_width
         return s;
     };
     if (st.phase == CoopNet::Off || in_launcher) {
-        Note("Play with up to three friends online. Everyone plays their own game and save; in the same area, you see and hear each other's Link. "
-             "Items, enemies and story progress aren't shared yet.");
+        Note("Play with up to three friends online. Everyone plays their own game; in the same area, you see and hear each other's Link.");
         ImGui::Spacing();
         status_line();   // (why the last room ended: at the top, in sight)
         row("Your name");
@@ -1299,6 +1300,23 @@ bool Overlay::DrawCoopTab(PlayerSettings& p, bool in_launcher, float label_width
         if (p.online_mode != 2 && !CoopNet::RoomsAvailable()) Note("This build has no room codes: choose LAN or address.");
         row("Names over players");
         changed |= OnOff("##coopnames", &p.online_names);
+        row("Co-op save");
+        changed |= OnOff("##coopsave", &p.online_save);
+        if (in_launcher) {
+            Note(p.online_save ? "Play starts your co-op save, apart from your normal one. With friends who play theirs, the story, items, keys, chests, doors and hearts are shared. Rupees in "
+                                 "your wallet and enemies are your own."
+                               : "Off: you play your normal save, and nothing of your friends' progress touches it.");
+            if (p.online_save) {
+                if (ImGui::Button("Copy my normal save to the co-op save", button)) Act(OverlayAction::Kind::LauncherCoopCopy);
+                const std::string& did = l.coop_note;
+                Note(did.empty() ? "To go on from where you are, or leave it and start a new file together." : did.c_str());
+            }
+        } else if (p.online_save != Share::On()) {
+            Note(p.online_save ? "Your co-op save is played from the game's next start." : "Your normal save is played from the game's next start.");
+        } else {
+            Note(p.online_save ? "This is your co-op save: the story, items, keys, chests, doors and hearts are shared with friends who play theirs."
+                               : "This is your normal save: nothing of your friends' progress touches it.");
+        }
         ImGui::Spacing();
         if (in_launcher) { Note("Host or join a room from this tab in the game: F1, or Back + Start."); return changed; }
         if (ImGui::Button("Host a room", button)) CoopNet::Host(settings());
@@ -1365,8 +1383,9 @@ bool Overlay::DrawCoopTab(PlayerSettings& p, bool in_launcher, float label_width
         if (w.same_area) std::snprintf(area, sizeof area, "Here with you");
         else if (w.in_play) albw_area_name(w.course, w.stage + 1, area, sizeof area);
         if (o.ping_ms >= 0) std::snprintf(link, sizeof link, "    %d ms%s%s", o.ping_ms, o.route.empty() ? "" : ", ", o.route.c_str());
-        ImGui::Text("%s%s", area, link);
+        ImGui::Text("%s%s%s", area, link, !Share::On() ? "" : Share::With(i) == 1 ? "    shares progress" : Share::With(i) == 2 ? "    another seed" : "    own progress");
     }
+    Note(Share::On() ? "You play your co-op save: progress is shared with everyone here who plays theirs." : "You play your normal save: progress isn't shared. The co-op save is this tab's setting before a room.");
     ImGui::Spacing();
     row("Names over players");
     changed |= OnOff("##coopnames", &p.online_names);
@@ -2878,7 +2897,7 @@ void Overlay::DrawMenu(float scale, bool appearing) {
             end_tab_item();
         }
         if (tab_item("Co-op", 7)) {
-            player_changed |= DrawCoopTab(p, l.active, label_width, scale, default_focus);
+            player_changed |= DrawCoopTab(p, l, label_width, scale, default_focus);
             end_tab_item();
         }
         if (l.report_tab && tab_item("Report", 8)) {
