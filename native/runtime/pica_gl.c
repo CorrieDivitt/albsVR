@@ -259,12 +259,14 @@ static void clear_color(GLuint tex, const GLfloat c[4]) {
 /* ---------------- render targets ---------------- */
 typedef struct { uint32_t addr, w, h; int fmt, depth; GLuint tex, down; uint64_t hash; int synced; uint32_t dirty_batch, checked_list, last_batch;
                  int pending_clear; uint8_t clear_px[4], clear_st; int sub, read_back; uint32_t use_seq;
-                 GLuint pbo; GLsync wb_fence; int wb_pending; } Surf;   /* its read-back at 1x, not yet in guest memory while wb_pending */
+                 GLuint pbo; GLsync wb_fence; int wb_pending;
+                 int shown, filled; } Surf;   /* its read-back at 1x, not yet in guest memory while wb_pending; shown, filled: pica_vk.c's */
 /* as pica_vk.c's: clear_px RGBA8 or float depth, clear_st stencil; down: the 1x copy read back when the scale is above 1;
    sub: a depth window into a larger depth target (depth_window); read_back: a depth target the game copies */
 #define MAX_SURF 64
 static Surf surfs[MAX_SURF]; static int nsurf;
 static Surf *cur_c, *cur_d;
+static int world_wide_seen;   /* the last world draw's camera saw more than the 3DS's (pica_vk.c's) */
 
 static const uint8_t mx[8] = { 0, 1, 4, 5, 16, 17, 20, 21 }, my[8] = { 0, 2, 8, 10, 32, 34, 40, 42 };
 static inline uint32_t fb_off(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t bpp) {
@@ -490,7 +492,7 @@ void pica_gl_filled(uint32_t start, uint32_t end) {
         if (s->addr < start || s->addr + surf_size(s) > end) continue;
         decode_px(s, g_mem + s->addr, s->clear_px);
         s->clear_st = s->depth && s->fmt == 3 ? g_mem[s->addr + 3] : 0;
-        s->pending_clear = 1; s->hash = hash_mem(s->addr, surf_size(s)); s->synced = 1;
+        s->pending_clear = 1; s->hash = hash_mem(s->addr, surf_size(s)); s->synced = 1; s->shown = 0; s->filled = 1;
     }
 }
 /* gsp.c: a GX operation reads these guest bytes: a depth target there is written back from now on */
@@ -1547,6 +1549,7 @@ int pica_gl_display_transfer(uint32_t in, uint32_t out, uint32_t in_dim, uint32_
         if (!src || c->use_seq > src->use_seq) src = c;
     }
     if (!src) return 0;
+    src->shown = 1;
     if (batch_open) pica_gl_flush();
     const uint32_t S = (uint32_t)cur_scale, W = ow * S, H = oh * S;
     pthread_mutex_lock(&scan_lock);
@@ -1678,6 +1681,8 @@ static void pica_gl_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
                 extern float pica_screen_quad_k(void);
                 msx = msy = pica_screen_quad_k();
             } else if (depth && !shadow) {
+                {   extern float albw_zoom_factor(void);
+                    world_wide_seen = albw_zoom_factor() > 1.001f || pica_world_aspect() > 400.f / 240.f + .01f; }
                 albw_world_scale(&msx, &msy);
                 float lens_g = 0.f;   /* (its shake kept at the game's own: pica_world_lens, after the scale) */
                 {   /* the game's camera made G times wider (albw/camera_fov.cpp, G its aspect over the 3DS's): back to its framing */
@@ -1716,6 +1721,21 @@ static void pica_gl_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
       if (g_overlay_mirror) { msx = -1.f; msy = 1.f; mox = g_overlay_mirror_mox; moy = 0.f; } }
     for (int attempt = 0; attempt < 2; attempt++) {
         if (ensure_pass()) return;
+        if (cur_c->shown) {   /* the top screen drawn over without a fill since it was shown: cleared first (pica_vk.c's) */
+            cur_c->shown = 0;
+            static int off = -1; if (off < 0) off = getenv("PWR_VK_NO_SHOWN_CLEAR") != NULL;
+            if (world_wide_seen && !off) {
+                const GLfloat c[4] = { cur_c->clear_px[0] / 255.f, cur_c->clear_px[1] / 255.f, cur_c->clear_px[2] / 255.f, 1.f };
+                clear_color(cur_c->tex, c);
+                if (cur_d && !cur_d->sub && cur_d->w == cur_c->w && cur_d->h == cur_c->h) {
+                    float z = 1.f;
+                    if (cur_d->filled) { float f; memcpy(&f, cur_d->clear_px, 4); if (f >= 0.f && f <= 1.f) z = f; }
+                    clear_state(); attach_depth(GL_DRAW_FRAMEBUFFER, fbo_b, cur_d->tex);
+                    glClearBufferfi(GL_DEPTH_STENCIL, 0, z, 0);
+                }
+                static int told; if (!told) { told = 1; fprintf(stderr, "pica_gl: the top screen drawn over without a fill (%08x): cleared first, the view seeing past the game's\n", cur_c->addr); }
+            }
+        }
         GLuint tex[3]; int flush = 0;
         const uint32_t tex_en = R(0x080);
         for (int u = 0; u < 3 && !flush; u++) PROF(2, tex[u] = (tex_en >> u) & 1 ? tex_get(u, &flush) : white);
