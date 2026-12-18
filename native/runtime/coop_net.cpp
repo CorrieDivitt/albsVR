@@ -77,13 +77,15 @@ void Log(const char* fmt, ...) {
 
 // ---- what the other threads leave and take (lock) ----
 std::mutex lock;
-enum class Want { None, Host, Join, Leave };
+enum class Want { None, Host, Join, Leave, Any };   // (Any: into whichever public room has space)
 struct { Want want = Want::None; Settings s; std::string where; } request;
 Status status;                                   // as the network thread last left it
 std::deque<std::vector<uint8_t>> inbox[kPlayers];
 std::vector<uint8_t> outbox[kKinds];             // this player's newest message of each kind
 std::deque<std::string> notices;
 std::vector<Room> rooms;
+double rooms_at = 0;                             // when the public list last came
+double any_since = 0;                            // Join any public room: since when it looks (0: it doesn't)
 double rooms_wanted = -100.0;
 std::string own_name = "Player";
 std::atomic<bool> active{false}, running{false}, stopping{false};
@@ -749,6 +751,7 @@ void Events() {
                 }
                 std::lock_guard<std::mutex> g(lock);
                 rooms = std::move(found);
+                rooms_at = Now();
             }
         } else if (const int i = LinkByPc(e.id); i >= 0) {
             Link& l = links[i];
@@ -846,7 +849,22 @@ void Tick(double now) {
     }
     // the public list, while the menu shows it
     double wanted;
-    { std::lock_guard<std::mutex> g(lock); wanted = rooms_wanted; }
+    { std::lock_guard<std::mutex> g(lock); wanted = any_since > 0 ? now : rooms_wanted; }
+    if (any_since > 0) {   // Join any public room: the first list since it was asked for decides
+        Room best;
+        bool came;
+        { std::lock_guard<std::mutex> g(lock); came = rooms_at > any_since; for (const Room& r : rooms) if ((r.max <= 0 || r.players < r.max) && r.players > best.players) best = r; }
+        if (!best.code.empty()) {
+            any_since = 0;
+            where = best.code;
+            Log("joining any public room: %s's (%d of %d players)", best.name.c_str(), best.players, best.max);
+            StartJoin();
+        } else if (came || now - any_since > 8.0 || !nr_available()) {
+            Log("joining any public room: %s", came ? "none has space" : nr_available() ? "the room service did not answer in 8 s" : "no room codes in this build");
+            any_since = 0;
+            End(nr_available() ? "No public rooms right now: host one, or try again." : "This build has no online rooms: use LAN or address.");
+        }
+    }
     if (now - wanted < 4.0 && nr_available()) {
         if (!lobby && now - lobby_made > 5.0) {
             const char* other = std::getenv("PWR_COOP_SERVICE");
@@ -860,9 +878,19 @@ void Tick(double now) {
 void Requests() {
     Want want;
     { std::lock_guard<std::mutex> g(lock); want = request.want; request.want = Want::None; if (want == Want::None) return; }
+    any_since = 0;
     End("");
     if (want == Want::Leave) return;
     { std::lock_guard<std::mutex> g(lock); set = request.s; where = request.where; own_name = CleanName(request.s.name); }
+    if (want == Want::Any) {   // the public list asked for at once; Run() joins from it
+        std::lock_guard<std::mutex> g(lock);
+        any_since = Now();
+        lobby_asked = 0;
+        status.phase = Connecting;
+        status.message = "Looking for a public room...";
+        active.store(true);
+        return;
+    }
     if (want == Want::Host) StartHost();
     else StartJoin();
 }
@@ -977,6 +1005,7 @@ void Join(const Settings& s, const std::string& to) {
     if (at.empty()) { std::lock_guard<std::mutex> g(lock); status.message = s.mode == Address ? "Type the host's address first." : "A room code is six letters and numbers."; return; }
     Ask(Want::Join, s, at);
 }
+void JoinAny(const Settings& s) { Ask(Want::Any, s, ""); }
 void Leave() { if (running.load()) Ask(Want::Leave, Settings(), ""); }
 void SetName(const std::string& name) {
     std::lock_guard<std::mutex> g(lock);

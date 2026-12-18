@@ -54,6 +54,7 @@ bool RoomsAvailable();               // built with the WebRTC library (else only
 // (any thread) start, join, leave. Join: a room code, or with Address the host's "address" or "address:port".
 void Host(const Settings& settings);
 void Join(const Settings& settings, const std::string& where);
+void JoinAny(const Settings& settings);   // into a public room that has space, the fullest (room codes only)
 void Leave();
 void SetName(const std::string& name);
 Status GetStatus();
