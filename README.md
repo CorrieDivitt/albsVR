@@ -320,9 +320,11 @@ downloads from its releases, not part of A Link Between Screens. Problems with a
 logic are for its page; problems with running it here are for ours. The controller rumble is by
 [@AbstractMonkey](https://github.com/AbstractMonkey), from
 [albw-native](https://github.com/spacestate1/albw-native)
-([PR #49](https://github.com/spacestate1/albw-native/pull/49), MIT). Online co-op draws the other
-players the way [ALBW](https://github.com/Benjifilly/ALBW) by Benjifilly (MIT) found to do it, and
-connects them with [libdatachannel](https://github.com/paullouisageneau/libdatachannel).
+([PR #49](https://github.com/spacestate1/albw-native/pull/49), MIT). Online co-op is built on what
+[ALBW](https://github.com/Benjifilly/ALBW) by Benjifilly (MIT) found: how the other players' Links, their
+tunics and items are drawn, where the game keeps its story, items and keys for the co-op save, and how an enemy
+takes a blow for shared enemies. It connects the players with
+[libdatachannel](https://github.com/paullouisageneau/libdatachannel).
 
 ## License
 
