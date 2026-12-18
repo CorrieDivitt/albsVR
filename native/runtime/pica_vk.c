@@ -1523,11 +1523,22 @@ void pica_vk_saves_wait(void) {
 }
 
 static int *preload_idx; static int preload_n; static atomic_int preload_next;   /* the pipes registered by seed_load */
+/* The rebuild's progress, for the screen (video.c): a start after an update whose shaders changed, or after a driver update,
+   builds them all again before the game draws anything (48 s on a Steam Deck, 2026-12-17, where a player took the dark
+   screen for a game that did nothing). Shown once it has taken a second: a warm start takes a fraction of one. */
+static atomic_int preload_done, preload_all; static double preload_t0;
+int pica_vk_preload_progress(int *done, int *all) {
+    const int n = atomic_load(&preload_all);
+    if (!n || now_ms() - preload_t0 < 1000.0) return 0;
+    *done = atomic_load(&preload_done); *all = n;
+    return 1;
+}
 static void *preload_worker(void *arg) {
     (void)arg;
     for (int i; (i = atomic_fetch_add(&preload_next, 1)) < preload_n;) {
         Pipe *e = &pipes[preload_idx[i]];
         e->p = make_pipeline(&e->k);
+        atomic_fetch_add(&preload_done, 1);
         atomic_store_explicit(&e->ready, 1, memory_order_release);
     }
     return NULL;
@@ -1578,12 +1589,19 @@ static void seed_load(void) {
         preload_idx[preload_n++] = (int)(e - pipes);
     }
     fclose(f);
-    pthread_t th[4]; int nt = preload_n > 64 ? 4 : preload_n > 0 ? 1 : 0;
-    atomic_store(&preload_next, 0);
-    for (int i = 0; i < nt; i++) pthread_create(&th[i], NULL, preload_worker, NULL);
+    /* (all but one of the processor's threads: nothing else runs until they are done; 4 before 2026-12-17) */
+    int cpus = k_cpu_threads() - 1; if (cpus < 4) cpus = 4; if (cpus > 12) cpus = 12;
+    pthread_t th[12]; int nt = preload_n > 64 ? cpus : preload_n > 0 ? 1 : 0;
+    atomic_store(&preload_next, 0); atomic_store(&preload_done, 0);
+    preload_t0 = t0; atomic_store(&preload_all, preload_n);
+    const char *was = stage_set(STAGE_GX, "building the saved shaders again (once after an update or a driver update)");
+    for (int i = 0; i < nt; i++) if (pthread_create(&th[i], NULL, preload_worker, NULL)) { nt = i; break; }
+    if (!nt) preload_worker(NULL);
     for (int i = 0; i < nt; i++) pthread_join(th[i], NULL);
+    atomic_store(&preload_all, 0);
+    stage_set(STAGE_GX, was);
     free(preload_idx); preload_idx = NULL;
-    fprintf(stderr, "pica_vk: preloaded %u vertex shaders and %d pipelines in %.0f ms\n", vs_ok, preload_n, now_ms() - t0);
+    fprintf(stderr, "pica_vk: preloaded %u vertex shaders and %d pipelines in %.0f ms (%d threads)\n", vs_ok, preload_n, now_ms() - t0, nt);
 }
 
 /* The threads that compile pipelines in play: three; on a Mac the performance cores less two, 3 to 8. A draw whose pipeline
