@@ -2705,18 +2705,7 @@ int video_frame(void) {
         const char *m = albw_state_message();
         if (m) { static char shown[64]; snprintf(shown, sizeof shown, "%s", m); toast_text = shown; toast_until = now_s() + 2.0; toast_dirty = 1; }
     }
-    {   /* the saved shaders built again before the game draws (pica_vk.c): how far, in place of a dark screen */
-        extern int pica_vk_preload_progress(int *done, int *all);
-        int done, all; static int shown_done = -1;
-        if (pica_vk_preload_progress(&done, &all)) {
-            static char shown[40];
-            if (done / 16 != shown_done / 16 || shown_done < 0) {
-                snprintf(shown, sizeof shown, "Preparing shaders: %d/%d", done, all);
-                toast_text = shown; toast_dirty = 1; shown_done = done;
-            }
-            toast_until = now_s() + 0.5;
-        }
-    }
+
 #ifdef __ANDROID__
     bottom_update();   /* (before an early return: the app may wait for the bottom output to let go of its surface) */
 #endif

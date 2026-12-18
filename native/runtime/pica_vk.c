@@ -1522,10 +1522,12 @@ void pica_vk_saves_wait(void) {
     pthread_mutex_unlock(&sv_lock);
 }
 
+void k_sleep_ns(int64_t ns);   /* (kernel.c) */
 static int *preload_idx; static int preload_n; static atomic_int preload_next;   /* the pipes registered by seed_load */
 /* The rebuild's progress, for the screen (video.c): a start after an update whose shaders changed, or after a driver update,
    builds them all again before the game draws anything (48 s on a Steam Deck, 2026-12-17, where a player took the dark
-   screen for a game that did nothing). Shown once it has taken a second: a warm start takes a fraction of one. */
+   screen for a game that did nothing). Shown once it has taken a second (a warm start takes a fraction of one), by the
+   overlay (src/albw/overlay.cpp, DrawShaderBuild). PWR_VK_PRELOAD_DELAY_US=<us>: each pipeline that much slower (a test). */
 static atomic_int preload_done, preload_all; static double preload_t0;
 int pica_vk_preload_progress(int *done, int *all) {
     const int n = atomic_load(&preload_all);
@@ -1535,10 +1537,13 @@ int pica_vk_preload_progress(int *done, int *all) {
 }
 static void *preload_worker(void *arg) {
     (void)arg;
+    static int delay = -1;
+    if (delay < 0) { const char *e = getenv("PWR_VK_PRELOAD_DELAY_US"); delay = e ? atoi(e) : 0; }
     for (int i; (i = atomic_fetch_add(&preload_next, 1)) < preload_n;) {
         Pipe *e = &pipes[preload_idx[i]];
         e->p = make_pipeline(&e->k);
         atomic_fetch_add(&preload_done, 1);
+        if (delay > 0) k_sleep_ns((uint64_t)delay * 1000u);
         atomic_store_explicit(&e->ready, 1, memory_order_release);
     }
     return NULL;
