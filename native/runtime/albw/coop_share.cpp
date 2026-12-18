@@ -7,12 +7,11 @@
 //     and, for players in the same course and room, the ones it keeps until they leave (pressed switches, opened shutters).
 //     Each has a count of its changes in this session: the higher count wins; with none on either side (what the saves
 //     brought), set wins. Every copy sends all it knows again and again, so a lost message or a late player needs nothing more;
-//   - items: each place of the inventory has its level and a count of changes too. Ravio taking his rented items back from a
-//     fallen Link is that player's loss only;
+//   - items: each place of the inventory has its level and a count of changes too. A rented item that goes back to the shop
+//     (its level from 1 to 0) leaves only that player's game;
 //   - counts (pieces of heart, Maiamais, keys, rupees out of chests): the host keeps the total. The others send what they found
-//     or used as numbered changes, with the flag it came with, so two players opening one chest or door count once.
-// The ways the game keeps all this are from ALBW (github.com/Benjifilly/ALBW, MIT: overrides/albw_prog.c,
-// crates/zakuro/src/albw_prog.rs; third_party/albw-coop/LICENSE), given here as the North American game has them.
+//     or used as numbered changes, tagged with the saved flag set just before (the chest's, the door's): a change tagged with a
+//     flag the host has counted already is counted once only.
 //
 // PWR_COOP_DO=<s>:<command>|... (tests, from the state's load with PWR_TEST_FROM_LOAD): give <item>, flag <kind> <index> <0|1>,
 // slot <place> <level>, key <change>, chest <flag> <item>, door <flag>, fall, dump; numbers in hex.
@@ -45,10 +44,25 @@ double albw_test_clock(int);       // (main.c: the test switches' clock)
 namespace Share {
 namespace {
 
-// ---- the game (USA addresses) ----
+// ---- the game (North American addresses; release.h finds the European ones) ----
+//   0x4CDF40  the story's flags: (event manager, flag, value). The flag is first made a bit (0x120B44, by the table at 0x69BC52,
+//             two bytes a flag), kept at the event manager's +0x48; 0x584B94 reads one
+//   0x4AD9E8  every other flag: (course manager, index, kind, value), kind 4 the story's, 3 a course's saved ones, 2 those of
+//             the course in play kept until it is left, 1 the room's; the course manager keeps a block for each course (+0x44,
+//             0x16C bytes: its saved flags at +0x11C) and the one in play at +0x40 (its flags at +0x13C, its room's at
+//             +0x10, flags at +0x1C)
+//   0x344834  gives Link an item: (item, Link); its rupees go to the wallet through 0x255AC4 (inventory, amount), which nothing
+//             else calls. A chest or a find in Link's hands calls it from 0x28EDF0 (the item at its +0x74)
+//   0x51B874  shows an item's new level on the HUD: (HUD, place); its routine (0x478EB0) has a case for places 0, 2 to 0x16
+//             and 0x27
+//   0x2D3B28  makes the stamina gauge longer (gauge, 1)
+//   0x4C3A70  loads the game's save; 0x1DD48C heals Link (Link, quarter hearts, 1): tests
+//   Link (+0x40C his inventory: +0x24 small keys and +0x25 the big key of the course he is in, +0x28 the levels of 45 places
+//   four bytes each, +0xF0 the wallet, +0xFC Maiamais found and +0xFD in hand, +0x10C and +0x14C the keys of each course
+//   when he is elsewhere); +0x598 his health, +0x599 its most, +0x59A pieces of heart; +0x5F8 the stamina gauge
 constexpr GameAddr kEventMgr{0x0070B728u}, kCourseMgr{0x0070C8E0u}, kHud{0x007142C8u}, kEventBits{0x0069BC52u};
-constexpr GameAddr kSetFlag{0x004AD9E8u}, kGive{0x00344834u}, kHudItem{0x0051B874u}, kStaminaUp{0x002D3B28u}, kLoad{0x004C3A70u}, kHeal{0x001DD48Cu};
-constexpr GameAddr kFromPickup{0x0028EDF4u};   // where the item in Link's hands is given from
+constexpr GameAddr kSetFlag{0x004AD9E8u}, kGive{0x00344834u}, kAddRupees{0x00255AC4u}, kHudItem{0x0051B874u}, kStaminaUp{0x002D3B28u}, kLoad{0x004C3A70u}, kHeal{0x001DD48Cu};
+constexpr GameAddr kFromPickup{0x0028EDF4u};   // (the return from the pickup's call)
 constexpr int kScenes = 8;   // the course of the story's scenes (Demo1...)
 constexpr uint32_t kCourses = 32, kCourseSize = 0x16C, kCourseAt = 0x44, kRoomFlags = 0x1C, kLiveFlags = 0x13C, kSavedFlags = 0x11C;
 constexpr uint32_t PInv = 0x40C, PNow = 0x598, PMost = 0x599, PPieces = 0x59A, PStamina = 0x5F8;
@@ -56,8 +70,12 @@ constexpr uint32_t ISmall = 0x24, IBoss = 0x25, ISlots = 0x28, IRupees = 0xF0, I
 
 // the flags, one number each: the story's, the course's and the room's kept until left, the courses' saved ones
 constexpr uint32_t kEvents = 0, kLive = 1024, kRoom = kLive + 256, kSaved = kRoom + 32, kFlags = kSaved + kCourses * 256, kWords = kFlags / 32;
-// (bits of the story's that are each player's own: what the game sets and clears for the moment. ALBW's LOCAL_EVENT_FLAGS)
-constexpr uint32_t kOwn[] = {73, 894, 899, 900, 901, 964};
+// Story flags that belong to one player's game, as the game's code shows (2026-12-18), never shared:
+//   894, 964  set and cleared again by the game's own code (0x31D884/0x31D15C, 0x3A8B04/0x3A8630)
+//   901       set when this player's Link comes within 5 of a spot (0x4C66D8)
+//   109, 899, 900  set by the states of one object (its method table at 0x6A5390: 0x4797BC, 0x478930, 0x4789B0), which reads
+//             899 back itself (0x4237DC, 0x423D44): its own bookkeeping, in whichever game runs it
+constexpr uint32_t kOwnStory[] = {109, 894, 899, 900, 901, 964};
 constexpr int kPlaces = 45;
 constexpr int kHearts = 0, kFound = 1, kSpent = 2, kGift = 3, kSmall = 4, kBoss = kSmall + kCourses, kCounts = kBoss + kCourses;
 
@@ -104,8 +122,8 @@ uint32_t WorldId() {   // (the co-op save's randomizer seed, if any: other items
 bool Get(const uint32_t* w, uint32_t i) { return w[i >> 5] >> (i & 31) & 1; }
 void Put(uint32_t* w, uint32_t i, bool v) { if (v) w[i >> 5] |= 1u << (i & 31); else w[i >> 5] &= ~(1u << (i & 31)); }
 uint32_t Own(uint32_t word) {   // the bits of a word of flags that are each player's own
-    uint32_t m = word == 0 ? 1u : 0;   // (bit 0: no flag's)
-    for (const uint32_t b : kOwn) if (b >> 5 == word) m |= 1u << (b & 31);
+    uint32_t m = word == 0 ? 1u : 0;   // (bit 0 is no flag's)
+    for (const uint32_t f : kOwnStory) { const uint32_t b = rd16(kEventBits + f * 2); if (b && b < kLive && b >> 5 == word) m |= 1u << (b & 31); }
     return m;
 }
 bool RoomWord(uint32_t w) { return w >= kLive / 32 && w < kSaved / 32; }
@@ -142,7 +160,7 @@ void WriteCount(uint32_t player, int course, int c, int v) {
         const int most = v & ~3, was = g_mem[player + PMost];
         g_mem[player + PMost] = static_cast<uint8_t>(most);
         g_mem[player + PPieces] = static_cast<uint8_t>(v & 3);
-        if (g_mem[player + PNow]) g_mem[player + PNow] = static_cast<uint8_t>(most > was ? most : std::min<int>(g_mem[player + PNow], most));   // (a new heart heals)
+        if (g_mem[player + PNow]) g_mem[player + PNow] = static_cast<uint8_t>(most > was ? most : std::min<int>(g_mem[player + PNow], most));   // (with a new container: full, as in the game)
     } else if (c == kFound) {
         const int spent = std::max(0, g_mem[inv + IFound] - g_mem[inv + IHand]);
         g_mem[inv + IFound] = static_cast<uint8_t>(v);
@@ -161,7 +179,8 @@ void WriteCount(uint32_t player, int course, int c, int v) {
 }
 
 // ---- names, for the notices ----
-bool Ravios(int place) { return place >= 2 && place <= 11 && place != 5; }
+bool Rental(int place) { return place >= 2 && place <= 11 && place != 5; }   // (Ravio's shop: Bombs to the Hookshot, not the Bow of Light)
+bool HudShows(int place) { return place == 0 || (place >= 2 && place <= 0x16) || place == 0x27; }   // (0x478EB0's cases)
 std::string ItemName(int place, int level) {
     static constexpr const char* items[kPlaces] = {nullptr, nullptr, "Bombs", "Boomerang", "Bow", "Bow of Light", "Hammer", "Sand Rod", "Fire Rod", "Ice Rod",
         "Tornado Rod", "Hookshot", "Lamp", "Net", "Hint Glasses", "Bell", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "Bracelet",
@@ -175,7 +194,7 @@ std::string ItemName(int place, int level) {
     if (place >= 0x28 && place <= 0x2B) return "Master Ore";
     if (place == 0x2C) return level >= 3 ? "the Great Spin" : "";
     if (!items[place]) return "";
-    return std::string("the ") + (level >= 3 ? Ravios(place) ? "Nice " : place == 12 || place == 13 ? "Super " : "" : "") + items[place];
+    return std::string("the ") + (level >= 3 ? Rental(place) ? "Nice " : place == 12 || place == 13 ? "Super " : "" : "") + items[place];
 }
 
 // ---- what this player did ----
@@ -252,8 +271,8 @@ void Look(const Spot& h) {   // what changed in this game since the last frame
         const uint32_t raw = rd32(h.player + PInv + ISlots + i * 4);
         const uint8_t now = static_cast<uint8_t>(std::min(raw, 255u));
         if (now == lvl[i]) continue;
-        const bool lost = Ravios(i) && now == 0 && lvl[i] == 1;
-        if (Trace()) std::fprintf(stderr, "[coop] progress: this player's item %d from level %d to %d%s\n", i, lvl[i], now, lost ? " (Ravio's again)" : "");
+        const bool lost = Rental(i) && now == 0 && lvl[i] == 1;
+        if (Trace()) std::fprintf(stderr, "[coop] progress: this player's item %d from level %d to %d%s\n", i, lvl[i], now, lost ? " (back to the shop)" : "");
         lvl[i] = now;
         lvl_take[i] = false;
         if (lost) continue;
@@ -275,7 +294,7 @@ void Tell(int from, const std::string& what) {
     if (from < 0 || what.empty()) return;
     CoopNet::Tell(Name(from) + " got " + what);
 }
-uint32_t FlagOfBit(uint32_t bit) {   // the story flag a bit is (the game keeps them in another order)
+uint32_t FlagOfBit(uint32_t bit) {   // the story flag a bit is (the setter's number: 0x69BC52 turned around)
     static std::vector<uint16_t> of;
     if (of.empty()) {
         of.assign(1024, 0);
@@ -285,18 +304,19 @@ uint32_t FlagOfBit(uint32_t bit) {   // the story flag a bit is (the game keeps 
 }
 void Apply(const Spot& h) {
     const uint32_t events = rd32(kEventMgr), m = rd32(kCourseMgr);
-    if (!Heap(events) || !Heap(m) || rd32(events + 0x44) != 0) return;   // (a scene of the story's is on: after it)
+    if (!Heap(events) || !Heap(m) || rd32(events + 0x44) != 0) return;   // (an event runs: when it is over)
     int told = 0, quiet = 0;
     applying = true;
-    for (uint32_t w = 0; w < kWords && told < 8; w++) {
-        for (uint32_t d = want[w] ^ seen[w]; d && told < 8; d &= d - 1) {
+    constexpr int kCalls = 6;   // (the game's setter at most this often in a frame: the rest in the next)
+    for (uint32_t w = 0; w < kWords && told < kCalls; w++) {
+        for (uint32_t d = want[w] ^ seen[w]; d && told < kCalls; d &= d - 1) {
             const uint32_t i = w * 32 + static_cast<uint32_t>(__builtin_ctz(d));
             const bool v = Get(want, i);
             const uint32_t a = WordAt(w);
             if (!a) break;
             uint32_t kind = 0, index = i & 255;
-            if (i < kLive) { kind = ver[i] ? 4 : 0; index = FlagOfBit(i); }          // (new ones through the game's own routine, which tells
-            else if (i < kRoom) kind = 2;                                             // what is in the room; the save's, quietly)
+            if (i < kLive) { kind = ver[i] ? 4 : 0; index = FlagOfBit(i); }          // (one set in this session through the setter, so
+            else if (i < kRoom) kind = 2;                                             // the area sees it; what the saves had, just written)
             else if (i < kSaved) kind = 1, index = i - kRoom;
             else if ((i - kSaved) / 256 == static_cast<uint32_t>(h.course)) kind = 3, index = (i - kSaved) & 255;
             if (kind && index) { Coop::CallGame(kSetFlag, m, index, kind, v); told++; }
@@ -309,7 +329,7 @@ void Apply(const Spot& h) {
         if (!told && !(want[w] ^ seen[w])) continue;
         for (uint32_t d = want[w] ^ seen[w]; d; d &= d - 1) {
             const uint32_t i = w * 32 + static_cast<uint32_t>(__builtin_ctz(d));
-            if (told < 8) Put(want, i, Get(seen, i));   // (one the game does not let be)
+            if (told < kCalls) Put(want, i, Get(seen, i));   // (one the game does not let be)
         }
     }
     for (int i = 0; i < kPlaces; i++) {
@@ -319,7 +339,7 @@ void Apply(const Spot& h) {
         const bool more = lvl_want[i] > lvl[i];
         wr32(h.player + PInv + ISlots + i * 4, lvl_want[i]);
         if (i == 0x26 && more && Heap(rd32(h.player + PStamina))) Coop::CallGame(kStaminaUp, rd32(h.player + PStamina), 1, 0, 0);
-        if ((i == 0 || (i >= 2 && i <= 15) || i == 0x27) && Heap(rd32(kHud))) Coop::CallGame(kHudItem, rd32(kHud), static_cast<uint32_t>(i), 0, 0);
+        if (HudShows(i) && Heap(rd32(kHud))) Coop::CallGame(kHudItem, rd32(kHud), static_cast<uint32_t>(i), 0, 0);
         lvl[i] = lvl_want[i];
         quiet++;
         if (Trace()) std::fprintf(stderr, "[coop] progress: item %d is level %d here\n", i, lvl[i]);
@@ -507,17 +527,19 @@ void FlagHook(CPU* c) {   // a flag set: what is found or used next came with it
     last_flag.source = 1u << 20 | c->r[2] << 16 | (c->r[1] & 0xFFFF);
     last_flag.frame = frame_now;
 }
-void GiveHook(CPU* c) {   // an item in Link's hands given: rupees are for everyone
-    static const bool log = std::getenv("PWR_COOP_LOG") != nullptr;
+bool picked = false;   // an item out of a chest or found is being given
+void GiveHook(CPU* c) {   // an item given: from a chest or a find, its rupees are for everyone
     if (applying || !running.load(std::memory_order_relaxed) || !based) return;
-    const uint32_t item = c->r[0];
-    if (log) std::fprintf(stderr, "[coop] progress: item %02x given (from %06x)\n", item, c->r[14]);
-    if ((c->r[14] & ~1u) != kFromPickup && !pretend) return;
-    const int n = item == 0x05 ? 20 : item == 0x06 ? 1 : item == 0x07 ? 5 : item == 0x2D ? 300 : item == 0x2E ? 100 : item == 0x5B ? 50 : 0;
-    if (!n) return;
+    if (Trace()) std::fprintf(stderr, "[coop] progress: item %02x given (from %06x)\n", c->r[0], c->r[14]);
+    picked = (c->r[14] & ~1u) == kFromPickup || pretend;
+}
+void RupeesHook(CPU* c) {   // the game puts rupees in the wallet (only ever while it gives an item)
+    if (!picked || applying || !running.load(std::memory_order_relaxed) || !based) return;
+    picked = false;
+    const int n = static_cast<int>(c->r[1]);
+    if (n <= 0 || n > 9999 || !Heap(c->r[0])) return;
     count[kGift] += n;
-    const uint32_t player = c->r[1];
-    own_rupees = Heap(player) ? std::min<int>(n, 9999 - static_cast<int>(rd16(player + PInv + IRupees))) : 0;
+    own_rupees = std::min<int>(n, 9999 - static_cast<int>(rd16(c->r[0] + IRupees)));
     Did(kGift, n, Source(base_course, 240));
 }
 void LoadHook(CPU*) { reload = true; }
@@ -643,9 +665,10 @@ int With(int player) { return player >= 0 && player < CoopNet::kPlayers ? others
 
 void Install() {
     if (!On()) return;
-    for (const uint32_t pc : {static_cast<uint32_t>(kSetFlag), static_cast<uint32_t>(kGive), static_cast<uint32_t>(kLoad), static_cast<uint32_t>(kHudItem), static_cast<uint32_t>(kStaminaUp)})
+    for (const uint32_t pc : {static_cast<uint32_t>(kSetFlag), static_cast<uint32_t>(kGive), static_cast<uint32_t>(kAddRupees), static_cast<uint32_t>(kLoad), static_cast<uint32_t>(kHudItem), static_cast<uint32_t>(kStaminaUp)})
         if (!rt_has_code(pc)) { std::fprintf(stderr, "[coop] the game's code is not where shared progress expects it (%06X)\n", pc); return; }
-    if (!rt_add_call_hook(kSetFlag, FlagHook) || !rt_add_call_hook(kGive, GiveHook) || !rt_add_call_hook(kLoad, LoadHook)) std::fprintf(stderr, "[coop] no hook left for shared progress\n");
+    if (!rt_add_call_hook(kSetFlag, FlagHook) || !rt_add_call_hook(kGive, GiveHook) || !rt_add_call_hook(kAddRupees, RupeesHook) || !rt_add_call_hook(kLoad, LoadHook))
+        std::fprintf(stderr, "[coop] no hook left for shared progress\n");
     std::fprintf(stderr, "[coop] this is the co-op save%s%s: progress is shared with the room's other co-op saves\n", *World() && std::strcmp(World(), "1") ? " of the randomizer's " : "", *World() && std::strcmp(World(), "1") ? World() : "");
 }
 
