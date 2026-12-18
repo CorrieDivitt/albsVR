@@ -118,6 +118,7 @@ each start (`user/albw/coop/backups`).
 In the game, open the menu (F1, or Back + Start) and the **CO-OP** tab:
 
 - **Host a room** gives you a room code. Your friends type it in their CO-OP tab and choose **Join**.
+- **Join any public room** puts you in whichever public room has space, the fullest first.
 - **Private relay** (the default) needs no router setup, and nobody sees your address. **Direct when possible** connects the
   players' computers to each other where it can, which is faster but shows them each other's address.
 - **LAN or address** uses no service: your friends join by the host's address, on your network, over a VPN such as

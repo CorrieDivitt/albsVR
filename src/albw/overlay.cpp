@@ -1378,6 +1378,10 @@ bool Overlay::DrawCoopTab(PlayerSettings& p, const LauncherSnapshot& l, float la
         if (ImGui::Button("Join", button)) CoopNet::Join(settings(), to);
         ImGui::EndDisabled();
         if (p.online_mode != 2 && CoopNet::RoomsAvailable()) {
+            if (ImGui::Button("Join any public room", button)) CoopNet::JoinAny(settings());
+            Note("Into whichever public room has space, the fullest first.");
+        }
+        if (p.online_mode != 2 && CoopNet::RoomsAvailable()) {
             ImGui::Spacing();
             ImGui::SeparatorText("Public rooms");
             const std::vector<CoopNet::Room> rooms = CoopNet::PublicRooms();

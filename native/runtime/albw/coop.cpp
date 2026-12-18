@@ -15,7 +15,7 @@
 // models belong to. Nothing of another player's touches this game: no collision and no hits; his sounds are only played.
 //
 // PWR_COOP_HOST=1, PWR_COOP_JOIN=<code or address>, PWR_COOP_JOIN_FILE=<path with the code>, PWR_COOP_MODE=0|1|2,
-// PWR_COOP_NAME=<name>: in a room from the start (tests); PWR_COOP_LOG=1: what is sent and drawn, each second.
+// PWR_COOP_NAME=<name>: in a room from the start (tests; PWR_COOP_PUBLIC=1 the room listed, PWR_COOP_ANY=1 any public room joined); PWR_COOP_LOG=1: what is sent and drawn, each second.
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -1493,6 +1493,7 @@ extern "C" void albw_coop_tick(void) {
         start = now;
         const char *host = std::getenv("PWR_COOP_HOST"), *join = std::getenv("PWR_COOP_JOIN"), *file = std::getenv("PWR_COOP_JOIN_FILE");
         if (file && !*file) file = nullptr;
+        if (host && !*host) host = nullptr;   // (a test script's empty switch: off)
         if (host || join || file) {
             CoopNet::Settings s;
             if (const char* e = std::getenv("PWR_COOP_MODE")) s.mode = std::atoi(e);
@@ -1502,7 +1503,9 @@ extern "C" void albw_coop_tick(void) {
                 if (std::FILE* f = std::fopen(file, "r")) { if (!std::fgets(b, sizeof b, f)) b[0] = 0; std::fclose(f); }
                 if (!b[0]) std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
+            if (std::getenv("PWR_COOP_PUBLIC")) s.listed = true;
             if (host) CoopNet::Host(s);
+            else if (std::getenv("PWR_COOP_ANY")) CoopNet::JoinAny(s);
             else CoopNet::Join(s, file ? b : join);
         }
     }
