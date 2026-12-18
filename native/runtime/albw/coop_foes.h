@@ -5,7 +5,7 @@
 #include "coop_share.h"
 
 namespace Foes {
-enum : uint8_t { KindPoses = 6, KindHurt = 7 };   // its messages' first bytes
+enum : uint8_t { KindPoses = 6, KindHurt = 7, KindBlow = 8 };   // its messages' first bytes
 struct Other { bool here = false; float pos[3]{}; };   // another player: in this area, in play
 
 void Install();
