@@ -85,7 +85,6 @@ cp "$ALBW_PNG_SOURCE/LICENSE" "$c/Resources/doc/LICENSE-libpng.txt"
 cp "$ALBW_SDL2_SOURCE/LICENSE.txt" "$c/Resources/doc/LICENSE-SDL2.txt"
 cp "$MOLTENVK/LICENSE" "$c/Resources/doc/LICENSE-MoltenVK.txt"
 cp "$SHADERC_LICENSE" "$c/Resources/doc/LICENSE-shaderc.txt"
-cp "$root/native/third_party/albw-coop/LICENSE" "$c/Resources/doc/LICENSE-ALBW-co-op.txt"
 for f in "$netdeps"/licenses/*; do cp "$f" "$c/Resources/doc/LICENSE-online-$(basename "$f")"; done   # online co-op's libraries
 # the icon: tools/package/alinkbetweenscreens.png (512 x 512) at the sizes an .icns holds
 iconset="$build/alinkbetweenscreens.iconset"

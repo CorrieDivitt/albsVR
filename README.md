@@ -321,16 +321,13 @@ downloads from its releases, not part of A Link Between Screens. Problems with a
 logic are for its page; problems with running it here are for ours. The controller rumble is by
 [@AbstractMonkey](https://github.com/AbstractMonkey), from
 [albw-native](https://github.com/spacestate1/albw-native)
-([PR #49](https://github.com/spacestate1/albw-native/pull/49), MIT). Online co-op is built on what
-[ALBW](https://github.com/Benjifilly/ALBW) by Benjifilly (MIT) found: how the other players' Links, their
-tunics and items are drawn, where the game keeps its story, items and keys for the co-op save, and how an enemy
-takes a blow for shared enemies. It connects the players with
+([PR #49](https://github.com/spacestate1/albw-native/pull/49), MIT). Online co-op connects the players with
 [libdatachannel](https://github.com/paullouisageneau/libdatachannel).
 
 ## License
 
 `native/` is GPL-3.0-or-later (`native/LICENSE`); `src/` and `tools/` are GPL-2.0-or-later
 (`license.txt`). Dear ImGui, AMD FidelityFX FSR 1 and albw-native's rumble
-(`native/third_party/albw-native/LICENSE`) and ALBW (`native/third_party/albw-coop/LICENSE`) are MIT. *The Legend of Zelda: A Link
-Between Worlds* belongs to Nintendo; this project contains none of it and is not affiliated with
+(`native/third_party/albw-native/LICENSE`) are MIT. *The Legend of Zelda: A Link Between Worlds*
+belongs to Nintendo; this project contains none of it and is not affiliated with
 Nintendo.

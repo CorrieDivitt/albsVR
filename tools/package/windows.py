@@ -95,7 +95,6 @@ def main():
     if 'libzstd.dll' in dlls:   # zstd (compressed game files), BSD: MSYS2 keeps its license beside the package's files
         shutil.copy2(MSYS / 'ucrt64/share/licenses/zstd/LICENSE', out / 'LICENSE-zstd.txt')
     shutil.copy2(MSYS / 'ucrt64/share/licenses/shaderc/LICENSE', out / 'LICENSE-shaderc.txt')   # Apache 2.0
-    shutil.copy2(ROOT / 'native/third_party/albw-coop/LICENSE', out / 'LICENSE-ALBW-co-op.txt')   # online co-op's Links, MIT
     # online co-op's libraries (tools/build_netdeps.sh, linked statically): a release without room codes is a mistake
     cache = (build / 'CMakeCache.txt').read_text(errors='replace')
     netdeps = re.search(r'^ALBW_NETDEPS:PATH=(.+)$', cache, re.M)
