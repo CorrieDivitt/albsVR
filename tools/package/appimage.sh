@@ -56,7 +56,6 @@ cp "$root/license.txt" "$appdir/usr/share/doc/alinkbetweenscreens/LICENSE-GPL-2.
 cp "$root/externals/albw-imgui/LICENSE.txt" "$appdir/usr/share/doc/alinkbetweenscreens/LICENSE-Dear-ImGui.txt"
 cp "$root/native/runtime/shaders/fsr/LICENSE-AMD-FidelityFX.txt" "$appdir/usr/share/doc/alinkbetweenscreens/"
 cp "$root/native/runtime/drm_lease/LICENSE-MHGU-Recomp.txt" "$appdir/usr/share/doc/alinkbetweenscreens/"   # the leased second display, MIT
-cp "$root/native/third_party/albw-coop/LICENSE" "$appdir/usr/share/doc/alinkbetweenscreens/LICENSE-ALBW-co-op.txt"   # online co-op's Links, MIT
 for f in "$netdeps"/licenses/*; do cp "$f" "$appdir/usr/share/doc/alinkbetweenscreens/LICENSE-online-$(basename "$f")"; done   # online co-op's libraries
 if [ -n "$zstd" ]; then cp "$zstd/LICENSE" "$appdir/usr/share/doc/alinkbetweenscreens/LICENSE-zstd.txt"   # zstd, BSD
 elif [ -f /usr/share/doc/libzstd1/copyright ]; then cp /usr/share/doc/libzstd1/copyright "$appdir/usr/share/doc/alinkbetweenscreens/LICENSE-zstd.txt"; fi
