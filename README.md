@@ -153,7 +153,8 @@ The face buttons are yours to arrange on the CONTROLS tab: a diamond of the cont
 buttons (its own symbols or letters), each set to the game's A (action; choosing in menus), B
 (sword; going back), X or Y (items). The game's menus follow the same layout as play, so the
 button that picks things up is the one that chooses. By default A is the bottom button (A, Cross)
-and B the right one (B, Circle); **As on the 3DS** puts A on the right. The settings menu itself
+and B the right one (B, Circle), or on a Nintendo controller the buttons with those letters; **As on
+the 3DS** puts A on the right. The settings menu itself
 always chooses with the bottom button (a Nintendo controller's right one). The game's own button
 symbols follow the device and the bindings, in its text, on the action prompt and on the X and Y
 badges of the map and Items screens, and the file delete prompt names its X, L and R the same way
@@ -164,6 +165,11 @@ and rumble are on the same tab. The controller rumbles (High by
 default; Off, Low or Medium there) when Link is hit, falls or dies, with the camera's shakes,
 hammer landings, spin attacks, dashes into walls, wall merging, portals, doors and item gets,
 and, if you turn it on, with a heartbeat while the hearts run low.
+
+**The new Steam Controller (2026)** works with or without Steam. Started from Steam, the game gets it with the
+layout you set there. Started any other way (RecompLauncher, or on its own) on Windows or Linux, the game
+reads the controller itself, except for its gyro; the trackpad moves the mouse pointer while Steam is
+running. On Linux the system needs Steam's device rules (often a package called `steam-devices`).
 
 ## Settings
 
@@ -227,7 +233,7 @@ browser and the logs folder beside it. Please check the open issues first, and r
 per issue. What to have at hand:
 
 - **The version**: at the bottom of the launcher's GAME tab and on the log's first line, e.g.
-  "A Link Between Screens 0.0.9". Newer versions may already fix it: the launcher offers updates.
+  "A Link Between Screens 0.1.0". Newer versions may already fix it: the launcher offers updates.
 - **Your game**: the USA, European or Japanese release (the log's `game:` line names it).
 - **What happened and where**: Hyrule or Lorule, the area or dungeon and its floor (or a menu,
   a cutscene, the launcher) and the moment, whether it happens every time, and how to get there.
