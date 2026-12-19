@@ -25,9 +25,14 @@ void input_bind_pad(int c, int sdl_button);
 /* the Controls tab's face buttons: control c on face button sdl_button (SDL_CONTROLLER_BUTTON_A..Y), the control that was
    there taking c's old button (a swap) */
 void input_set_face(int sdl_button, int c);
-/* ...as they are by default (Cross / A the game's A), or as on the 3DS (A on the right) */
+/* ...as they are by default (Cross / A the game's A; a Nintendo pad's by its letters), or as on the 3DS (A on the right) */
 void input_face_default(void);
 void input_face_3ds(void);
+/* the default ones follow the pad in use until the player sets A or B; the pad now in use has Nintendo's letters or not
+   (video.c): 1 when that moved A and B */
+int input_face_auto(void);
+void input_set_face_auto(int on);
+int input_face_pad(int nintendo_letters);
 /* The triggers as buttons a control can be bound to (#35), pressed past the press point (input_trigger_press, % of their
    travel) and let go under 60% of it; ZL and ZR's by default. Beyond SDL's buttons, so a pad button is never one. */
 #define PAD_TRIGGER_LEFT 100

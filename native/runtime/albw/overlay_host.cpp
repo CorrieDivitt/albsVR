@@ -145,6 +145,7 @@ void SaveControls() {
     }
     file.SetBool("native_controls", "right_stick_dpad", input_right_stick_dpad() != 0);
     file.SetBool("native_controls", "face_layout", true);   // the face buttons as the Controls tab sets them (0.1.0za); LoadControls
+    file.SetBool("native_controls", "face_auto", input_face_auto() != 0);   // ...or the default ones, by the pad in use (#29)
     file.SetNumber("native_controls", "trigger_press", input_trigger_press());
     file.SetNumber("native_controls", "stick_deadzone", input_stick_deadzone());
     file.SetNumber("native_controls", "rumble", albw_rumble_level());
@@ -187,6 +188,15 @@ void LoadControls() {
             input_face_default();
             std::fprintf(stderr, "[settings] the face buttons: the game's A now on the bottom one, as in menus (0.1.0za)\n");
         }
+    }
+    // The default face buttons follow the pad in use (#29: input.c face_auto). A file from before that says nothing of it:
+    // the ones on their defaults do, any others are the player's own
+    {
+        int* pad = input_pad_binds();
+        const bool by_default = pad[C_A] == SDL_CONTROLLER_BUTTON_A && pad[C_B] == SDL_CONTROLLER_BUTTON_B;
+        const bool automatic = file.Bool("native_controls", "face_auto", by_default);
+        if (automatic && pad[C_A] == SDL_CONTROLLER_BUTTON_B && pad[C_B] == SDL_CONTROLLER_BUTTON_A) std::swap(pad[C_A], pad[C_B]);   // (saved with a Nintendo pad in use)
+        input_set_face_auto(automatic);
     }
     // Before 2.0.3 the triggers were always ZL and ZR's, beside any button bound to them (a pad binding of -1, the
     // default, meant the trigger alone): such a file gets the triggers as ZL and ZR's buttons where those have none
@@ -481,6 +491,9 @@ int TextureDetail(const AlbwIni::File& file) {
 extern "C" volatile unsigned g_fi_pictures;   // frame_interp.c
 extern "C" int fi_enabled(void);
 extern "C" int video_stereo(void);   // video.c (frame interpolation stands aside with stereoscopic 3D: main.c)
+// video.c: the pad in use has other letters than the one before (#29): the game's A and B moved
+extern "C" void albw_controls_changed(void) { albw_input_bindings_changed(); RefreshControls(); }
+
 extern "C" void albw_overlay_launcher(int on) {
     launcher_mode = on != 0;
 }

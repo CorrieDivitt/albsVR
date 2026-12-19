@@ -2094,6 +2094,9 @@ static float screen_quad_k = 1.f;   /* (its scale across the view: 1 for one ove
    2026-12-10, the user's clip at 1:41). The camera's zoom (albw/screen.cpp ZoomOut, its frustum widened) shrank it to that
    fraction of the view, a dark box in the middle of the picture; stretched by the fraction's inverse it covers the view
    again. (Not the interface's: the layouts' camera, c0 (0, 0, cot, 0), w about 1508.) */
+static int mist_like(void) {   /* a blended draw without depth test or stencil, textured */
+    return !(R(0x107) & 1) && (R(0x100) >> 8 & 1) && (R(0x101) >> 16 & 0xFF) == 0x16 && !(R(0x105) & 1) && (R(0x080) & 1);
+}
 static int screen_quad_probe(void) {
     {   /* PWR_SQPROBE=1 (a test): each top-screen world draw's extent in clip units, its vertices and w, once per
            shader, texture and vertex count (what a layer over the picture is that screen_quad_probe does not take);
@@ -2142,7 +2145,7 @@ static int screen_quad_probe(void) {
            more; most of the world's small draws, their buffers new each frame, stop here) */
         const uint32_t all = nvlist; nvlist = 1; job_shade(0, 1); nvlist = all;
         const float w = vcache[vlist_slot[0]].pos.w;
-        if (!(w > 1e-6f) || w > 4.f) return 0;
+        if (!(w > 1e-6f) || (w > 4.f && !mist_like())) return 0;
     }
     {   /* PWR_SQSTAT=1 (a test): how many draws of 9 to 64 vertices are shaded to look at, each second */
         static int st = -1; static unsigned shaded, skipped; static double last;
@@ -2182,6 +2185,22 @@ static int screen_quad_probe(void) {
     if (curved) {
         extern float albw_zoom_factor(void);
         const float zf = albw_zoom_factor();
+        /* The Lost Woods' mist (#33, 2026-12-19, the reporter's picture at zoom 0.7): a see-through sheet of 48 vertices
+           about the camera, without depth test, as far off as the ground (w 19 to 23) and 1.27 times the 3DS's own view
+           both ways. The camera zoomed out, or a wider view, saw past its edges: a lighter box in the middle of the
+           picture. Laid over the view when it covers the 3DS's frame and not all of this one, never smaller. */
+        if (mist_like()) {
+            const float native = 400.f / 240.f, au = pica_world_aspect();
+            const float nv = zf > 1.f ? 1.f / zf : 1.f, na = nv * (au > native + .01f ? native / au : 1.f);
+            const int mist = fabsf(x0 + x1) < .05f * hx && fabsf(y0 + y1) < .05f * hy && w1 <= w0 * 1.5f && w0 < 500.f && hx >= .97f * nv && hy >= .97f * na;   /* (x runs up the screen, y across it) */
+            if (mslot >= 0) { mesh_key[mslot] = mkey; mesh_is[mslot] = mist; }
+            extern void albw_world_scale(float *msx, float *msy);
+            float sx = 1.f, sy = 1.f; albw_world_scale(&sx, &sy);   /* (how the world is placed in a wider view: the sheet with it) */
+            if (!mist || fminf(hx, hy) * fminf(sx, sy) >= 1.f) return 0;   /* (it covers the view as it is) */
+            screen_quad_k = fmaxf(1.f, fmaxf(1.f / hx, 1.f / hy) * 1.02f);
+            static int told; if (told < 3) { told++; fprintf(stderr, "pica: a mist over the 3DS's whole picture, %.3f by %.3f of the screen (%u vertices): %.2f times larger, over the view\n", hx, hy, nvlist, screen_quad_k); }
+            return 1;
+        }
         if (shape && w0 < 500.f && fabsf(x0 + x1) < .02f && fabsf(y0 + y1) < .02f && hx >= .3f && fabsf(hx - hy) < .03f * hx) {
             screen_quad_k = zf > 1.f ? zf : 2.f / (hx + hy) > 1.f ? 2.f / (hx + hy) : 1.f;
             if (mslot >= 0) { mesh_key[mslot] = mkey; mesh_is[mslot] = 1; }

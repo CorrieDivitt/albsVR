@@ -1706,7 +1706,8 @@ void Overlay::DrawControls(float scale, float label_width,
             Act(OverlayAction::Kind::FaceButton, b << 8 | next);
         }
         const float third = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2.f;
-        if (ImGui::Button("Default (A at the bottom)", {third, 0.f})) {
+        const bool nintendo = ButtonGlyphs::device.load() == ButtonGlyphs::Nintendo;   // (#29: by its letters; input.c face_auto)
+        if (ImGui::Button(nintendo ? "Default (by the pad's letters)" : "Default (A at the bottom)", {third, 0.f})) {
             Act(OverlayAction::Kind::FaceButton, OverlayAction::FaceDefault);
         }
         ImGui::SameLine();
