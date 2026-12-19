@@ -112,6 +112,8 @@ apart from your normal one, and with friends who play theirs you share the story
 hearts and the rupees out of chests. Each player keeps their own wallet, and an item rented from Ravio is lost only by the
 player who falls. **Shared enemies** (on with it, experimental) has you fight the same enemies in the same area: each goes
 for the player nearest to it, and what one of you takes from it, a boss included, it loses for everyone. Progress adds up: when someone joins, everyone ends up with all that any of you had.
+In the same area the things around you are the same too: pots, bushes and rocks one of you breaks or picks up, torches you
+light, chests and locked doors you open, levers you pull, gravestones and statues you move, walls you crack open. What you find in them is your own.
 Start a new file together, or copy your normal save into the co-op save from the same tab. The co-op save is backed up at
 each start (`user/albw/coop/backups`).
 

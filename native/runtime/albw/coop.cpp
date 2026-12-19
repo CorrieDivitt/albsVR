@@ -27,6 +27,7 @@
 #include "coop_foes.h"
 #include "coop_net.h"
 #include "coop_share.h"
+#include "coop_objects.h"
 #include "cpu.h"
 #include "release.h"
 #include "albw/overlay.h"
@@ -1369,13 +1370,14 @@ void ModelHook(CPU* c) {
     }
     for (int p = 0; p < CoopNet::kPlayers; p++) {
         Remote& o = remotes[p];
-        if (!room || p == st.self || !st.players[p].here) { o.Clear(); things_came[p].clear(); noises_came[p].clear(); Share::Gone(p); Foes::Gone(p); continue; }
+        if (!room || p == st.self || !st.players[p].here) { o.Clear(); things_came[p].clear(); noises_came[p].clear(); Share::Gone(p); Foes::Gone(p); Objects::Gone(p); continue; }
         std::vector<uint8_t> raw;
         while (CoopNet::Take(p, raw)) {
             Pose s;
             if (raw.empty()) continue;
             if (raw[0] == KindThings) { ThingsCame(p, raw); continue; }
             if (raw[0] == KindSounds) { NoisesCame(p, raw); continue; }
+            if (raw[0] == Objects::KindObjects) { if (Share::With(p) == 1) Objects::Came(p, raw); continue; }
             if (raw[0] >= Foes::KindPoses) { if (Share::With(p) == 1) Foes::Came(p, raw); continue; }
             if (raw[0] >= Share::KindFlags) { Share::Came(p, raw); continue; }
             if (raw[0] != KindPose || raw.size() != sizeof s) continue;
@@ -1424,6 +1426,7 @@ void ModelHook(CPU* c) {
         }
         float me[3];
         std::memcpy(me, g_mem + h.link + LPlace, 12);
+        if (!h.leaving) Objects::Frame({h.link, h.course, h.stage}, room && Share::On(), st.self, frame);
         if (!h.leaving) Foes::Frame({h.link, h.course, h.stage}, room && Share::On() && P::coop_enemies, st.self, me, g_mem[h.link + LHealth] != 0, near_, frame);
     }
     busy += Now() - began;
@@ -1495,7 +1498,7 @@ extern "C" void albw_coop_install(void) {
     if (installed && rt_has_code(kSoundStart) && rt_has_code(kSoundPlay)) rt_add_call_hook(kSoundStart, SoundHook);
     else std::fprintf(stderr, "[coop] the others' sounds are left out\n");
     if (!installed) std::fprintf(stderr, "[coop] no hook left: the others' Links can't be drawn\n");
-    else { Share::Install(); Foes::Install(); }
+    else { Share::Install(); Foes::Install(); Objects::Install(); }
 }
 extern "C" void albw_coop_stop(void) { CoopNet::Shutdown(); }
 uint32_t Coop::CallGame(uint32_t pc, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) { return Call(pc, a0, a1, a2, a3); }

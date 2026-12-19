@@ -56,7 +56,7 @@ namespace {
 constexpr const char* kService = "wss://relay.gminustwo.workers.dev";
 constexpr const char* kGame = "00040000000ec300";   // A Link Between Worlds: every release meets under the North American id (their areas are the same files)
 constexpr const char* kInfo = "QUxCUzE=";            // a room's details: "ALBS1", this port's rooms (the code of another game's room is refused)
-constexpr uint8_t kMagic = 0xAC, kProto = 3;
+constexpr uint8_t kMagic = 0xAC, kProto = 4;
 enum Type : uint8_t { Hello = 1, Roster, Refuse, StateMsg, Ping, Pong, Bye };
 constexpr double kSilent = 10.0;      // a link unheard for this long is gone
 constexpr double kRetryFor = 60.0;    // a player whose link to the host dropped keeps trying this long
