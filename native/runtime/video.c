@@ -34,6 +34,7 @@
 #endif
 #include "albw/overlay_host.h"
 #include "steam_pads.h"
+#include "steam_controller.h"
 #include "vk_push.h"
 #include "vk_rp.h"
 #include "vk_wait.h"
@@ -1488,7 +1489,7 @@ int video_init(int scale) {
     SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1");   /* (an input method's own list of kanji, as a Japanese name is typed) */
 #endif
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | (g_input_none ? 0 : SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK))) { fprintf(stderr, "video: SDL_Init: %s\n", SDL_GetError()); return -1; }
-    if (!g_input_none) pad_thread_start();
+    if (!g_input_none) { pad_thread_start(); steam_controller_start(); }
     static const int cw[L_COUNT] = { TOP_W, TOP_W + BOT_W, TOP_W + BOT_W / 2, TOP_W, BOT_W, 0, TOP_W }, chh[L_COUNT] = { 2 * SCR_H, SCR_H, SCR_H, SCR_H, SCR_H, SCR_H, 2 * SCR_H };
 #ifndef __ANDROID__
     if (opt_layout != L_SINGLE) {   /* the screens' window smaller till it fits the display (3DS mode's stacked screens
@@ -1821,6 +1822,7 @@ static void pad_describe(SDL_Joystick *j, int gyro, int steam, char *out, size_t
        Menu button sent RT, and Back + Start did nothing) */
     /* (steam: SDL tied it to a slot of Steam's file of its virtual controllers, which Linux's device path can't tell) */
     const char *how = steam || (vid == 0x28DE && pid == 0x11FF) || strstr(p, "VID_28DE&PID_11FF") ? "Steam Input's virtual pad (the real one is behind Steam; its buttons are the Steam layout's)"
+                    : steam_controller_ids(vid, pid) ? "read by the game itself"   /* (steam_controller.c) */
                     : strstr(p, "{00001124-") || strstr(p, "BTHENUM") || strstr(p, "_VID&0002") ? "Bluetooth"
                     : strstr(p, "{00001812-") || strstr(p, "BTHLE") ? "Bluetooth LE"
                     : strstr(p, "XINPUT") ? "XInput (USB, Bluetooth or a receiver: Windows does not say)"
@@ -2462,6 +2464,7 @@ int video_frame(void) {
             }
         }
     }
+    if (!g_input_none) steam_controller_front(SDL_GetKeyboardFocus() != NULL);
     while (stage_set(STAGE_MAIN, "reading the window's messages (SDL_PollEvent)"), SDL_PollEvent(&e)) {
         stage_set(STAGE_MAIN, "handling a window or controller event");
         if (e.type == SDL_QUIT) return 0;
@@ -2475,6 +2478,7 @@ int video_frame(void) {
             e.key.keysym.scancode = launcher ? SDL_SCANCODE_ESCAPE : SDL_SCANCODE_F1;
         }
 #endif
+        if (steam_controller_echo(&e, albw_overlay_typing())) continue;   /* Steam's copy, as a key or click, of what its controller did */
         if (combo_event(&e)) continue;   /* Quick save or Quick load on a gamepad combo: its last button goes no further */
         /* the settings overlay: F1 and Select (its binding) open and close it; while it shows, or waits for a key or button to
            bind, it takes the input. In a text field Select's key is the field's (Backspace by default: it closed the menu
@@ -3126,6 +3130,7 @@ void video_shutdown(void) {
 #ifdef ALBW_OPENGL
     if (use_gl) vgl_shutdown();
 #endif
+    steam_controller_stop();
     pad_thread_stop();
     SDL_Quit();
 }
