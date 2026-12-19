@@ -13,6 +13,7 @@
    it: "[slot N]", then VID= and PID=), left out so that no controller comes twice. Without that file the real ones are
    not known, and a controller Steam handles that SDL can read as well would come twice: the log says so then. */
 #include "steam_pads.h"
+#include "steam_controller.h"
 #include <SDL.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,7 +26,7 @@
 #define IGNORE "SDL_GAMECONTROLLER_IGNORE_DEVICES"
 #define EXCEPT "SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT"
 
-static int through_steam(void) {   /* (as log.c tells it) */
+int steam_pads_through_steam(void) {   /* (as log.c tells it) */
     static const char *const vars[] = { "SteamGameId", "SteamOverlayGameId", "SteamClientLaunch", "SteamAppId", "SteamEnv" };
     for (size_t i = 0; i < sizeof vars / sizeof *vars; i++) if (getenv(vars[i])) return 1;
     return 0;
@@ -82,7 +83,7 @@ static int steam_file_ids(char *ids, size_t n) {
 
 void steam_pads_prepare(void) {
 #ifndef __ANDROID__
-    if (!through_steam()) return;
+    if (!steam_pads_through_steam()) return;
     const int had_allow = env_has(ALLOW), had_list = env_has(IGNORE) || env_has(EXCEPT);
     char ids[512]; const int slots = steam_file_ids(ids, sizeof ids);
     int list_added = 0;
@@ -134,7 +135,8 @@ static void device_note(unsigned vid, unsigned pid, const char *name, const char
     const char *ig = getenv(IGNORE), *ex = getenv(EXCEPT);
     const char *why =
         vid == 0x28DE && pid == 0x11FF ? (allowed() ? "Steam Input's virtual controller, allowed, yet not taken"
-                                                    : "Steam Input's virtual controller: SDL leaves it out without Steam's setting allowing it")
+                                                    : "Steam Input's virtual controller: left out, Steam sends nothing through it to a game it didn't start")
+        : steam_controller_ids(vid, pid) && !steam_pads_through_steam() ? "a Steam Controller, a mouse and keyboard to the system: the game goes by its own reports instead (above)"
         : !pad ? "a Valve device that is no controller to the system (a Steam Controller is a mouse and keyboard until Steam Input "
                  "gives the game its virtual controller)"
         : ex && *ex && !in_list(ex, vid, pid) ? "left out: not on Steam's list of controllers to use"
@@ -147,7 +149,8 @@ static void device_note(unsigned vid, unsigned pid, const char *name, const char
 
 void steam_pads_none(void) {
     fprintf(stderr, "[input] no controller found in the first seconds (the keyboard and mouse work; a controller connected later is "
-                    "taken when it comes)%s\n", through_steam() ? "" : "; not started through Steam");
+                    "taken when it comes)%s\n", steam_pads_through_steam() ? "" : "; not started through Steam");
+    if (steam_controller_about()) fprintf(stderr, "[input] %s\n", steam_controller_about());
 #if defined(__linux__) && !defined(__ANDROID__)
     FILE *f = fopen("/proc/bus/input/devices", "r");
     if (!f) { fprintf(stderr, "[input] the system's input devices could not be read (/proc/bus/input/devices)\n"); return; }

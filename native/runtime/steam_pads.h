@@ -10,6 +10,9 @@ extern "C" {
    Steam without them. */
 void steam_pads_prepare(void);
 
+/* Started through Steam (Steam's own variables are there). */
+int steam_pads_through_steam(void);
+
 /* No controller was found in the first seconds: says so, and on Linux which controllers the system has and why SDL may
    have left each out. */
 void steam_pads_none(void);
