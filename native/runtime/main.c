@@ -898,6 +898,12 @@ int main(int argc, char **argv) {
     /* the log's first lines: which release, build and package this is, how it was started, the folder and the system
        (a player's log said nothing of the release; launcher.log does) */
     log_start_lines();
+    {   /* the options it was started with: the launcher's from the settings, then the player's own (RecompLauncher's launch options,
+           which win): a report's saved 9x ran at 4x, and its log could not say why (discussion #31) */
+        char line[1024]; size_t at = 0; line[0] = 0;
+        for (int i = 1; i < argc && at < sizeof line - 1; i++) { const int w = snprintf(line + at, sizeof line - at, " %s", argv[i]); if (w > 0) at += (size_t)w; }
+        fprintf(stderr, "start: options:%s\n", argc > 1 ? line : " none");
+    }
     int scale = 2, fps = 0, volume = 100, packs_given = 0, saving = -1;
     const char *dump = getenv("ALBW_DUMP"), *module = NULL, *settings = NULL;
     static char game_path[4096], module_path[4096], save_path[4096];

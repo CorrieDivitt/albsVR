@@ -81,7 +81,23 @@ const char *input_control_key(int c) { return c >= 0 && c < C_COUNT ? ctrl_key[c
 int *input_key_binds(void) { return key_bind; }
 int *input_pad_binds(void) { return pad_bind; }
 void input_default_keys(void) { memcpy(key_bind, key_default, sizeof key_bind); }
-void input_default_pad(void) { memcpy(pad_bind, pad_default, sizeof pad_bind); }
+/* The default face buttons go by the pad's letters where those are Nintendo's (#29, 2026-12-19: on a Switch Pro Controller
+   the game's A was on the bottom button as on any pad, the one marked B, so B chose and A went back): its A, on the right,
+   is the game's A and its B the game's B; X and Y are there already. Followed as the pad in use changes, until the player
+   sets A or B (settings.ini [native_controls] face_auto). */
+static int face_auto = 1, face_letters;
+int input_face_auto(void) { return face_auto; }
+static int face_follow(void) {
+    const int a = face_letters ? SDL_CONTROLLER_BUTTON_B : SDL_CONTROLLER_BUTTON_A, b = face_letters ? SDL_CONTROLLER_BUTTON_A : SDL_CONTROLLER_BUTTON_B;
+    if (!face_auto || (pad_bind[C_A] == a && pad_bind[C_B] == b)) return 0;
+    if (pad_bind[C_A] != b || pad_bind[C_B] != a) return 0;   /* (not the two of them) */
+    pad_bind[C_A] = a; pad_bind[C_B] = b;
+    input_release_all();
+    return 1;
+}
+void input_set_face_auto(int on) { face_auto = on != 0; face_follow(); }
+int input_face_pad(int letters) { face_letters = letters != 0; return face_follow(); }
+void input_default_pad(void) { memcpy(pad_bind, pad_default, sizeof pad_bind); input_set_face_auto(1); }
 /* the control a key or pad button is bound to, or -1 */
 int input_key_control(int sym) { for (int c = 0; c < C_COUNT; c++) if (key_bind[c] == sym) return c; return -1; }
 int input_pad_control(int button) { for (int c = 0; c < C_COUNT; c++) if (pad_bind[c] == button) return c; return -1; }
@@ -187,6 +203,7 @@ void input_bind_key(int c, int sym) {
 }
 void input_bind_pad(int c, int button) {
     if (c < 0 || c >= C_COUNT) return;
+    if (c == C_A || c == C_B || pad_bind[C_A] == button || pad_bind[C_B] == button) face_auto = 0;   /* the player's own */
     for (int o = 0; o < C_COUNT; o++) if (pad_bind[o] == button) pad_bind[o] = -1;
     pad_bind[c] = button; input_release_all();
 }
@@ -196,11 +213,13 @@ void input_bind_pad(int c, int button) {
 void input_set_face(int button, int c) {
     if (c < 0 || c >= C_COUNT || button < SDL_CONTROLLER_BUTTON_A || button > SDL_CONTROLLER_BUTTON_Y) return;
     const int old = pad_bind[c];
+    face_auto = 0;   /* the player's own (input_face_default puts it back) */
     for (int o = 0; o < C_COUNT; o++) if (o != c && pad_bind[o] == button) pad_bind[o] = old;
     pad_bind[c] = button; input_release_all();
 }
 void input_face_default(void) {
     for (int c = C_A; c <= C_Y; c++) input_set_face(pad_default[c], c);
+    input_set_face_auto(1);
 }
 void input_face_3ds(void) {   /* by position as on the 3DS: A on the right, B at the bottom, X at the top, Y at the left */
     static const int pos[4] = { SDL_CONTROLLER_BUTTON_B, SDL_CONTROLLER_BUTTON_A, SDL_CONTROLLER_BUTTON_Y, SDL_CONTROLLER_BUTTON_X };

@@ -1258,8 +1258,8 @@ static int thread_where(const KThread *t, char *out, size_t n) {
     }
 }
 void k_frame_where(char *out, size_t n) {
-    const int fi = g_k_frame_thread;
-    const KThread *t = fi >= 0 && fi < MAX_THREADS ? threads[fi] : NULL;
+    const int fi = g_k_frame_thread >= 0 ? g_k_frame_thread : 0;   /* (none has reached the frame limit, as at the game's own 60 FPS: its first thread, #34) */
+    const KThread *t = fi < MAX_THREADS ? threads[fi] : NULL;
     if (!t) { snprintf(out, n, "not identified yet (the game has not reached its frame limit)"); return; }
     if (freeze_req) { snprintf(out, n, "stopped for a save state"); return; }
     const int k = thread_where(t, out, n);

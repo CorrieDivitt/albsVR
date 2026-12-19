@@ -239,7 +239,14 @@ static void *writer(void *arg) {
         have += n;
         if (!start && have == sizeof in) { line_done(in, have); have = 0; }   /* a line longer than the buffer */
         else if (start) { memmove(in, in + start, have - start); have -= start; }
-        out_flush(); tee_flush();
+        const double t0 = mono_s();
+        out_flush();
+        const double took = mono_s() - t0;   /* (#34: the lines after such a wait all carry the time it ended) */
+        if (took >= 1.0) {
+            char slow[128]; const int k = snprintf(slow, sizeof slow, "[disk] writing this log took %.1f s: the drive was busy (the lines since then have later times than they should)", took);
+            if (k > 0) { emit_line(slow, (size_t)k < sizeof slow ? (size_t)k : sizeof slow - 1); out_flush(); }
+        }
+        tee_flush();
     }
     if (have) line_done(in, have);
     out_flush(); tee_flush();

@@ -1645,6 +1645,19 @@ static void pad_used(SDL_GameController *c) {   /* this pad was used: its sticks
     if (i < 0) return;
     gc = c;
     { extern void albw_rumble_pad(SDL_GameController *pad); albw_rumble_pad(c); }   /* (it rumbles: albw/rumble_glue.cpp) */
+    /* a Nintendo pad's own letters (not through Steam Input, whose virtual pad's buttons are the Steam layout's) */
+    const int t = gcs_type[i];
+    int letters = t == SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO;
+#if SDL_VERSION_ATLEAST(2, 24, 0)
+    letters |= t == SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_PAIR;
+#endif
+#if SDL_VERSION_ATLEAST(2, 30, 0)
+    if (SDL_GameControllerGetSteamHandle(c)) letters = 0;
+#endif
+    if (input_face_pad(letters)) {
+        extern void albw_controls_changed(void); albw_controls_changed();   /* (the icons and the settings: overlay_host.cpp) */
+        fprintf(stderr, "[input] the game's A and B: %s\n", letters ? "by this pad's letters (Nintendo's, A on the right)" : "A on the bottom button, B on the right one");
+    }
     albw_input_device(1, gcs_type[i]);
 }
 static Sint16 pad_axis(SDL_GameController *c, SDL_GameControllerAxis a) { const int i = pad_slot(c); return i >= 0 ? gcs_axis[i][a] : 0; }
@@ -1737,6 +1750,7 @@ static void test_pad_frame(void) {
         SDL_VirtualJoystickDesc d; SDL_zero(d);
         d.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION; d.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER; d.name = "PWR_TEST_PAD";
         d.naxes = SDL_CONTROLLER_AXIS_MAX; d.nbuttons = SDL_CONTROLLER_BUTTON_MAX;
+        if (getenv("PWR_TEST_PAD_NINTENDO")) { d.vendor_id = 0x057e; d.product_id = 0x2009; }   /* a Switch Pro Controller, by its ids */
         d.axis_mask = (1u << SDL_CONTROLLER_AXIS_MAX) - 1; d.button_mask = (1u << SDL_CONTROLLER_BUTTON_MAX) - 1;
         const int idx = SDL_JoystickAttachVirtualEx(&d);
         if (idx < 0 || !(joy_t = SDL_JoystickOpen(idx))) { fprintf(stderr, "native: PWR_TEST_PAD: %s\n", SDL_GetError()); return; }

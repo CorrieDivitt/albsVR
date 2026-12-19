@@ -259,6 +259,20 @@ void fs_user_handle(KThread *t, uint32_t *cmd, KObject *s) {
    state taken meanwhile has the reader in its svc, issued again on load (kernel.c); a load waits for it to come back.
    PWR_FS_READ_HOLDS=1: the token kept, as before. */
 static pthread_mutex_t read_lock = PTHREAD_MUTEX_INITIALIZER;
+/* A read the game waited long for (#34: a PC whose drive was kept busy froze for seconds, and its log could not say why):
+   logged from a quarter of a second on, at most 10 a minute */
+static double read_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9; }
+static void read_slow(double t0, size_t n, int romfs) {   /* (under read_lock) */
+    static double minute; static int told, untold;
+    const double t = read_now();
+    if (t - t0 < 0.25) return;
+    if (t - minute >= 60.0) {
+        if (untold) fprintf(stderr, "[disk] %d more slow reads in the minute before\n", untold);
+        minute = t; told = untold = 0;
+    }
+    if (told++ < 10) fprintf(stderr, "[disk] the game waited %.2f s for %.0f KB of %s\n", t - t0, (double)n / 1024.0, romfs ? "its files" : "its save or extra data");
+    else untold++;
+}
 static int read_begin(void) {
     extern void k_wait_outside_begin(const char *what);
     static int holds = -1; if (holds < 0) holds = getenv("PWR_FS_READ_HOLDS") != NULL;
@@ -279,6 +293,7 @@ static void file_handle(KThread *t, uint32_t *cmd, KObject *s) {
     case 0x802: {   /* Read(offset u64, size, buffer) -> bytes read */
         uint64_t off = cmd[1] | ((uint64_t)cmd[2] << 32); uint32_t size = cmd[3], buf = cmd[5];
         const int outside = read_begin();
+        const double read_t0 = read_now();
         size_t n;
         if (ff->romfs && albw_romfs_layered()) {   /* rebuilt with the game mods' files (albw/layered_fs.cpp) */
             rt_mem_commit(buf, size);
@@ -304,6 +319,7 @@ static void file_handle(KThread *t, uint32_t *cmd, KObject *s) {
             n = fread(g_mem + buf, 1, size, ff->f);
         }
         rt_mem_written(buf, buf + (uint32_t)n);   /* (the GPU sees what a read puts there: runtime.c) */
+        read_slow(read_t0, n, ff->romfs);
         read_end(outside);
         cmd[0] = HDR(0x802, 2, 2); cmd[1] = RES_OK; cmd[2] = (uint32_t)n; cmd[3] = (size << 4) | 0xC; cmd[4] = buf; return;
     }

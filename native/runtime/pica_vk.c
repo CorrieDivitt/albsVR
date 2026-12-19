@@ -1388,6 +1388,7 @@ static VkPipeline make_pipeline(const PKey *kp) {
     return p;
 }
 
+static void pipe_made(void);   /* one compiled in play: worth saving, now that it is ready (a save takes the ready ones) */
 static void *pipe_worker(void *arg) {
     (void)arg;
     for (;;) {
@@ -1397,6 +1398,7 @@ static void *pipe_worker(void *arg) {
         pthread_mutex_unlock(&pq_lock);
         pipes[i].p = make_pipeline(&pipes[i].k);
         atomic_store_explicit(&pipes[i].ready, 1, memory_order_release);
+        pipe_made();
         atomic_fetch_sub(&pipes_pending, 1);
     }
     return NULL;
@@ -1436,25 +1438,73 @@ static int seed_cmp(const void *a, const void *b) {
     if (x->used != y->used) return x->used > y->used ? -1 : 1;   /* the most recently used first */
     return x->idx < y->idx ? -1 : x->idx > y->idx;   /* the rest (unused in this run) in the file's order */
 }
-static void seed_save(SeedPipe *sp, uint32_t np) {
+/* The vertex shaders the pipelines use: their keys in order, each once (*n). Only they are saved and loaded (#34, 2026-12-19):
+   every one ever seen was kept before, though the pipelines stop at SEED_KEEP. The user's file had 7312 of them, 507 MB, of
+   which its 4096 pipelines used 643, 49 MB; the rest was written again with every save and read again at every start. */
+static int key_cmp(const void *a, const void *b) { const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
+static uint32_t keys_once(uint64_t *keys, uint32_t n) {
+    qsort(keys, n, sizeof *keys, key_cmp);
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n; i++) if (!m || keys[m - 1] != keys[i]) keys[m++] = keys[i];
+    return m;
+}
+static int key_in(const uint64_t *keys, uint32_t n, uint64_t k) { return n && bsearch(&k, keys, n, sizeof k, key_cmp) != NULL; }
+
+/* The saves' share of the disk (#34, 2026-12-19: a 4-core PC with the game on a SATA drive froze for up to 3.5 s at a time
+   while new effects kept appearing, its processor idle and the log's own thread held up for 24 s: both files, hundreds of
+   MB, were written whole every 5 s, and the game's reads of its own files waited behind them). Now a save waits until the
+   ones before it average SAVE_RATE (save_after), and is itself written a piece at a time, SAVE_PACE at most, but for the last
+   ones, as the game closes (sv_hurry). */
+#define SAVE_RATE (1 << 20)          /* bytes a second, over the session */
+#define SAVE_PACE (20 << 20)         /* bytes a second, while one is written */
+#define SAVE_EVERY_MAX 600.0         /* seconds between two, however large they are */
+#define SAVE_AT_EXIT_MAX (64 << 20)  /* a driver's cache larger than this isn't written as the game closes (pica_vk_saves_wait) */
+static atomic_int sv_hurry; static atomic_ullong sv_bytes;   /* (sv_bytes: the last save's size, or the files' as loaded) */
+static double save_after(void) {
+    const double s = (double)atomic_load(&sv_bytes) / SAVE_RATE;
+    return s < 5.0 ? 5.0 : s > SAVE_EVERY_MAX ? SAVE_EVERY_MAX : s;
+}
+void k_sleep_ns(int64_t ns);   /* (kernel.c) */
+static size_t paced_write(const void *data, size_t n, FILE *f) {
+    size_t at = 0;
+    while (at < n) {
+        size_t piece = n - at < (1u << 20) ? n - at : (1u << 20);
+        const size_t w = fwrite((const uint8_t *)data + at, 1, piece, f);
+        at += w;
+        if (w < piece) break;
+        static _Thread_local size_t since; since += w;   /* (small pieces add up to one wait) */
+        if (since >= (1u << 20)) { if (!atomic_load(&sv_hurry)) k_sleep_ns((int64_t)(1e9 * (double)since / SAVE_PACE)); since = 0; }
+    }
+    return at;
+}
+
+/* the bytes written, 0 when it failed */
+static size_t seed_save(SeedPipe *sp, uint32_t np) {
     qsort(sp, np, sizeof *sp, seed_cmp);
     if (np > SEED_KEEP) np = SEED_KEEP;
+    uint64_t *want = malloc((np ? np : 1) * sizeof *want); uint32_t nw = 0;
+    if (!want) return 0;
+    for (uint32_t i = 0; i < np; i++) if (sp[i].kind == 2) want[nw++] = sp[i].vkey;
+    nw = keys_once(want, nw);
     FILE *f = fopen("pwr_shaders.bin.tmp", "wb");
-    if (!f) return;
+    if (!f) { free(want); return 0; }
     uint32_t pk = sizeof(PKey), nvs = 0; char stamp[64]; seed_stamp(stamp);
+    size_t total = 84 + (size_t)np * (12 + sizeof(PKey));
     int nc = pica_vsgen_count();
-    for (int i = 0; i < nc; i++) { uint64_t k; const uint32_t *s; size_t n; nvs += (uint32_t)pica_vsgen_get(i, &k, &s, &n); }
+    for (int i = 0; i < nc; i++) { uint64_t k; const uint32_t *s; size_t n; if (pica_vsgen_get(i, &k, &s, &n) && key_in(want, nw, k)) { nvs++; total += 12 + n; } }
     fwrite(SEED_MAGIC, 1, 8, f); fwrite(stamp, 1, 64, f); fwrite(&pk, 4, 1, f); fwrite(&nvs, 4, 1, f); fwrite(&np, 4, 1, f);
     uint32_t written = 0;
     for (int i = 0; i < nc && written < nvs; i++) {
         uint64_t k; const uint32_t *s; size_t n;
-        if (!pica_vsgen_get(i, &k, &s, &n)) continue;
-        uint32_t n32 = (uint32_t)n; fwrite(&k, 8, 1, f); fwrite(&n32, 4, 1, f); fwrite(s, 1, n, f); written++;
+        if (!pica_vsgen_get(i, &k, &s, &n) || !key_in(want, nw, k)) continue;
+        uint32_t n32 = (uint32_t)n; fwrite(&k, 8, 1, f); fwrite(&n32, 4, 1, f); paced_write(s, n, f); written++;
     }
+    free(want);
     for (uint32_t i = 0; i < np; i++) { fwrite(&sp[i].kind, 4, 1, f); fwrite(&sp[i].vkey, 8, 1, f); fwrite(&sp[i].k, sizeof sp[i].k, 1, f); }
     int ok = !ferror(f) && written == nvs; fclose(f);
     extern int rt_replace_file(const char *tmp, const char *dst);
     if (ok) rt_replace_file("pwr_shaders.bin.tmp", "pwr_shaders.bin"); else remove("pwr_shaders.bin.tmp");
+    return ok ? total : 0;
 }
 /* the pipeline keys worth saving, taken on the GX thread (pipes[] is its); the saver thread writes them */
 static SeedPipe *seed_snapshot(uint32_t *np) {
@@ -1470,20 +1520,25 @@ static SeedPipe *seed_snapshot(uint32_t *np) {
     *np = n; return sp;
 }
 /* pwr_pipelines.bin: the driver's pipeline cache (VkPipelineCache is internally synchronized: read while pipelines are
-   being made) */
-static void pcache_save(void) {
-    size_t n = 0;
-    if (vkGetPipelineCacheData(dev, pcache, &n, NULL) || !n) return;
+   being made). It only grows: one as large as the file's has nothing new (a start whose pipelines were all in it wrote
+   it again all the same). The bytes written, 0 when there was nothing to write or it failed; *size: what it holds. */
+static atomic_size_t pcache_file;   /* the file's size, as loaded or written last */
+static size_t pcache_save(size_t *size) {
+    size_t n = 0, wrote = 0;
+    *size = atomic_load(&pcache_file);
+    if (vkGetPipelineCacheData(dev, pcache, &n, NULL) || !n || n == atomic_load(&pcache_file)) return 0;
+    *size = n;
     void *data = malloc(n); FILE *f;
     if (data && !vkGetPipelineCacheData(dev, pcache, &n, data) && (f = fopen("pwr_pipelines.bin.tmp", "wb"))) {
-        int ok = fwrite(data, 1, n, f) == n; fclose(f);
+        int ok = paced_write(data, n, f) == n; if (fclose(f)) ok = 0;
         extern int rt_replace_file(const char *tmp, const char *dst);
-        if (ok) rt_replace_file("pwr_pipelines.bin.tmp", "pwr_pipelines.bin"); else remove("pwr_pipelines.bin.tmp");
+        if (ok) { rt_replace_file("pwr_pipelines.bin.tmp", "pwr_pipelines.bin"); atomic_store(&pcache_file, n); wrote = n; } else remove("pwr_pipelines.bin.tmp");
     }
     free(data);
+    return wrote;
 }
 /* The saves run on a thread of their own: on the GX thread they took 30-100 ms (about 21 MB serialized and written) every
-   5 s while new pipelines kept appearing, a frame of that length each time (firing in combat). */
+   5 s while new pipelines kept appearing, a frame of that length each time (firing in combat). How often: save_after. */
 static pthread_mutex_t sv_lock = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t sv_cond = PTHREAD_COND_INITIALIZER;
 static int sv_busy, sv_pcache; static SeedPipe *sv_seed; static uint32_t sv_np;
 static void *saver(void *arg) {
@@ -1495,10 +1550,14 @@ static void *saver(void *arg) {
         SeedPipe *sp = sv_seed; uint32_t np = sv_np; int pc = sv_pcache; sv_seed = NULL; sv_pcache = 0;
         pthread_mutex_unlock(&sv_lock);
         double t0 = now_ms();
-        if (sp) { seed_save(sp, np); free(sp); }
+        size_t seed_n = 0, pc_n = 0, pc_size = atomic_load(&pcache_file);
+        if (sp) { seed_n = seed_save(sp, np); free(sp); }
         double t1 = now_ms();
-        if (pc) pcache_save();
-        if (getenv("PWR_HITCH")) fprintf(stderr, "saver: shader seed %.1f ms, pipeline cache %.1f ms (at %.0f ms)\n", t1 - t0, now_ms() - t1, t0);
+        if (pc) pc_n = pcache_save(&pc_size);
+        atomic_store(&sv_bytes, (unsigned long long)seed_n + pc_size);
+        if (seed_n || pc_n)   /* (in every log: a slow drive shows here) */
+            fprintf(stderr, "[disk] shader cache saved: %.1f MB of shaders in %.1f s, %.1f MB of the driver's pipelines in %.1f s; the next in %.0f s at the earliest\n",
+                    (double)seed_n / 1048576.0, (t1 - t0) / 1e3, (double)pc_n / 1048576.0, (now_ms() - t1) / 1e3, save_after());
         pthread_mutex_lock(&sv_lock); sv_busy = 0; pthread_cond_broadcast(&sv_cond); pthread_mutex_unlock(&sv_lock);
     }
     return NULL;
@@ -1514,15 +1573,26 @@ static int saves_start(int seed, int pc) {
     pthread_mutex_unlock(&sv_lock);
     return 1;
 }
-/* at exit: the last saves land before the process ends */
-void pica_vk_saves_wait(void) {
-    GL_FWD_VOID(pica_gl_saves_wait());
+/* at exit: what is new since the last save, and the last saves land before the process ends. The driver's cache only while it
+   is small, or with many new pipelines: hundreds of MB held a closing game up for seconds on a slow drive, and the next start
+   builds the few it lacks from the shaders' file. */
+static atomic_int pipes_new;   /* pipelines compiled in play since the driver's cache was last saved */
+static int saves_idle(void) {
     pthread_mutex_lock(&sv_lock);
     while (sv_busy) pthread_cond_wait(&sv_cond, &sv_lock);
     pthread_mutex_unlock(&sv_lock);
+    return 1;
+}
+void pica_vk_saves_wait(void) {
+    GL_FWD_VOID(pica_gl_saves_wait());
+    atomic_store(&sv_hurry, 1);
+    saves_idle();
+    if (!dev || !pcache) return;
+    const int seed = atomic_exchange(&seed_dirty, 0) && preload_on && !getenv("PWR_NO_PRELOAD");
+    const int pc = atomic_exchange(&pcache_dirty, 0) && (atomic_load(&pcache_file) <= SAVE_AT_EXIT_MAX || atomic_load(&pipes_new) >= 200);
+    if ((seed || pc) && saves_start(seed, pc)) saves_idle();
 }
 
-void k_sleep_ns(int64_t ns);   /* (kernel.c) */
 static int *preload_idx; static int preload_n; static atomic_int preload_next;   /* the pipes registered by seed_load */
 /* The rebuild's progress, for the screen (video.c): a start after an update whose shaders changed, or after a driver update,
    builds them all again before the game draws anything (48 s on a Steam Deck, 2026-12-17, where a player took the dark
@@ -1535,6 +1605,7 @@ int pica_vk_preload_progress(int *done, int *all) {
     *done = atomic_load(&preload_done); *all = n;
     return 1;
 }
+static void pipe_made(void) { atomic_fetch_add(&pipes_new, 1); atomic_store(&seed_dirty, 1); }
 static void *preload_worker(void *arg) {
     (void)arg;
     static int delay = -1;
@@ -1560,14 +1631,33 @@ static void seed_load(void) {
     }
     if (fread(&pk, 4, 1, f) != 1 || (pk != sizeof(PKey) && pk != sizeof(PKey30)) ||
         fread(&nvs, 4, 1, f) != 1 || fread(&np, 4, 1, f) != 1 || nvs > 65536 || np > MAX_PIPES) { fclose(f); return; }
+    /* the vertex shaders the pipelines use, from the pipelines at the file's end: the others are passed over (key_in) */
+    uint64_t *uses = malloc((np ? np : 1) * sizeof *uses); uint32_t nw = 0, left_out = 0;
+    const long at_vs = ftell(f), rec = (long)(12 + pk);
+    if (!uses || at_vs < 0 || fseek(f, 0, SEEK_END)) { free(uses); fclose(f); return; }
+    const long file_size = ftell(f);
+    for (uint32_t i = 0; i < np; i++) {
+        uint32_t kind; uint64_t vkey;
+        if (fseek(f, file_size - (long)(np - i) * rec, SEEK_SET) || fread(&kind, 4, 1, f) != 1 || fread(&vkey, 8, 1, f) != 1) { free(uses); fclose(f); return; }
+        if (kind == 2) uses[nw++] = vkey;
+    }
+    nw = keys_once(uses, nw);
+    atomic_fetch_add(&sv_bytes, (unsigned long long)(file_size > 0 ? file_size : 0));
+    if (fseek(f, at_vs, SEEK_SET)) { free(uses); fclose(f); return; }
     uint32_t vs_ok = 0;
     for (uint32_t i = 0; i < nvs; i++) {
         uint64_t k; uint32_t n;
-        if (fread(&k, 8, 1, f) != 1 || fread(&n, 4, 1, f) != 1 || n > (1u << 24)) { fclose(f); return; }
+        if (fread(&k, 8, 1, f) != 1 || fread(&n, 4, 1, f) != 1 || n > (1u << 24)) { free(uses); fclose(f); return; }
+        if (!key_in(uses, nw, k)) { left_out++; if (fseek(f, (long)n, SEEK_CUR)) { free(uses); fclose(f); return; } continue; }
         uint32_t *s = malloc(n ? n : 4);
-        if (!s || fread(s, 1, n, f) != n) { free(s); fclose(f); return; }
+        if (!s || fread(s, 1, n, f) != n) { free(s); free(uses); fclose(f); return; }
         vs_ok += pica_vsgen_preload(dev, k, s, n) != VK_NULL_HANDLE;
         free(s);
+    }
+    free(uses);
+    if (left_out > nvs / 8) {   /* the file written again without them, once */
+        atomic_store(&seed_dirty, 1);
+        fprintf(stderr, "[disk] pwr_shaders.bin (%.0f MB): %u of its %u vertex shaders are no longer used and go with the next save\n", (double)file_size / 1048576.0, left_out, nvs);
     }
     preload_idx = calloc(np ? np : 1, sizeof *preload_idx); preload_n = 0;
     for (uint32_t i = 0; i < np; i++) {
@@ -1607,6 +1697,9 @@ static void seed_load(void) {
     stage_set(STAGE_GX, was);
     free(preload_idx); preload_idx = NULL;
     fprintf(stderr, "pica_vk: preloaded %u vertex shaders and %d pipelines in %.0f ms (%d threads)\n", vs_ok, preload_n, now_ms() - t0, nt);
+    /* the first save of the run a whole wait from here, unless they took long to build (an update's or a new driver's: kept at
+       once, a run that ends badly would build them all again) */
+    pcache_saved = now_ms() - t0 > 5000.0 ? 0 : now_ms() / 1e3;
 }
 
 /* The threads that compile pipelines in play: three; on a Mac the performance cores less two, 3 to 8. A draw whose pipeline
@@ -1793,6 +1886,7 @@ static int init(void) {
                 n = 0;
             }
         }
+        atomic_store(&pcache_file, n); atomic_fetch_add(&sv_bytes, (unsigned long long)n);
         VkPipelineCacheCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = n, .pInitialData = n ? data : NULL };
         if (vkCreatePipelineCache(dev, &pci, NULL, &pcache)) { pci.initialDataSize = 0; pci.pInitialData = NULL; vkCreatePipelineCache(dev, &pci, NULL, &pcache); }
         free(data);
@@ -2137,11 +2231,11 @@ static void pica_vk_flush_(void) {
     }
     set_next();
     cur_c = cur_d = NULL;
-    if (atomic_load(&pcache_dirty) || atomic_load(&seed_dirty)) {   /* new pipelines: keep them for the next run, at most every 5 s */
+    if (atomic_load(&pcache_dirty) || atomic_load(&seed_dirty)) {   /* new pipelines: keep them for the next run (save_after) */
         struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); double now = (double)ts.tv_sec + ts.tv_nsec * 1e-9;
-        if (now - pcache_saved >= 5.0) {
+        if (now - pcache_saved >= save_after()) {
             int seed = atomic_load(&seed_dirty) && preload_on && !getenv("PWR_NO_PRELOAD");
-            if (saves_start(seed, 1)) { pcache_saved = now; atomic_store(&pcache_dirty, 0); if (seed) atomic_store(&seed_dirty, 0); }
+            if (saves_start(seed, 1)) { pcache_saved = now; atomic_store(&pcache_dirty, 0); atomic_store(&pipes_new, 0); if (seed) atomic_store(&seed_dirty, 0); }
         }
     }
 }
