@@ -124,7 +124,8 @@ In the game, open the menu (F1, or Back + Start) and the **CO-OP** tab:
 - **LAN or address** uses no service: your friends join by the host's address, on your network, over a VPN such as
   Tailscale, or with UDP port 24874 forwarded to the host.
 
-Everyone needs the same version. Frame rate, resolution and screen shape can differ.
+Everyone needs the same version. Frame rate, resolution and screen shape can differ. The Android app has no room codes yet:
+it plays by **LAN or address** only.
 
 ## Controls
 
@@ -223,7 +224,7 @@ browser and the logs folder beside it. Please check the open issues first, and r
 per issue. What to have at hand:
 
 - **The version**: at the bottom of the launcher's GAME tab and on the log's first line, e.g.
-  "A Link Between Screens 0.0.7". Newer versions may already fix it: the launcher offers updates.
+  "A Link Between Screens 0.0.8". Newer versions may already fix it: the launcher offers updates.
 - **Your game**: the USA or the European release (the log's `game:` line names it).
 - **What happened and where**: Hyrule or Lorule, the area or dungeon and its floor (or a menu,
   a cutscene, the launcher) and the moment, whether it happens every time, and how to get there.
