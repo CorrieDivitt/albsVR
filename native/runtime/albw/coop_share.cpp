@@ -30,6 +30,7 @@
 #include <vector>
 #include "coop.h"
 #include "coop_net.h"
+#include "coop_objects.h"
 #include "coop_share.h"
 #include "cpu.h"
 #include "ini.h"
@@ -319,7 +320,7 @@ void Apply(const Spot& h) {
             else if (i < kRoom) kind = 2;                                             // the area sees it; what the saves had, just written)
             else if (i < kSaved) kind = 1, index = i - kRoom;
             else if ((i - kSaved) / 256 == static_cast<uint32_t>(h.course)) kind = 3, index = (i - kSaved) & 255;
-            if (kind && index) { Coop::CallGame(kSetFlag, m, index, kind, v); told++; }
+            if (kind && index) { Coop::CallGame(kSetFlag, m, index, kind, v); told++; if (v) Objects::FlagCame(kind, index); }
             if (((rd32(a) >> (i & 31)) & 1) != v) wr32(a, v ? rd32(a) | 1u << (i & 31) : rd32(a) & ~(1u << (i & 31)));
             Put(seen, i, v);
             quiet++;

@@ -14,7 +14,7 @@ namespace CoopNet {
 
 constexpr int kPlayers = 4;          // the host and three more
 constexpr int kStateMax = 1200;      // the largest message of the game's
-constexpr int kKinds = 9;            // its first byte: what kind it is (below kKinds)
+constexpr int kKinds = 10;           // its first byte: what kind it is (below kKinds)
 constexpr int kNameMax = 16;
 constexpr int kPort = 24874;         // an address's port unless it names another
 
