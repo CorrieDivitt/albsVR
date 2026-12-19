@@ -734,6 +734,25 @@ void PlayerSettings::Publish() const {
     Cheats::damage_dealt = Cheats::DamageChoice(Cheats::DamageDealtChoices, s.damage_dealt);
 }
 
+namespace {
+// The Japanese game's letters for the name box (a new file's Rename, which offers the name in kana), from the system's own
+// Japanese font, added to the font just loaded. With that game only: they are a few thousand. Windows (Yu Gothic, MS
+// Gothic), a Mac, SteamOS and Arch, Debian and Ubuntu, Fedora, Android.
+void AddJapaneseLetters(ImGuiIO& io, float size) {
+    if (g_release != ALBW_JAPAN) return;
+    for (const char* path : {"C:/Windows/Fonts/YuGothM.ttc", "C:/Windows/Fonts/msgothic.ttc", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                             "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                             "/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc", "/system/fonts/NotoSansCJK-Regular.ttc"}) {
+        std::error_code error;
+        if (!std::filesystem::exists(path, error)) continue;
+        ImFontConfig config;
+        config.MergeMode = true;
+        config.OversampleH = config.OversampleV = 1;
+        if (io.Fonts->AddFontFromFileTTF(path, size, &config, io.Fonts->GetGlyphRangesJapanese())) return;
+    }
+}
+}  // namespace
+
 Overlay::Overlay() {
     context = ImGui::CreateContext();
     ImGui::SetCurrentContext(context);
@@ -767,6 +786,7 @@ Overlay::Overlay() {
         if (std::filesystem::exists(path, error)) {
             font = io.Fonts->AddFontFromFileTTF(path, font_size);
             if (font) {
+                AddJapaneseLetters(io, font_size);
                 Theme::title_font = io.Fonts->AddFontFromFileTTF(path, font_size * 2.f);   // the menu's header
                 break;
             }
@@ -776,6 +796,7 @@ Overlay::Overlay() {
         ImFontConfig config;
         config.SizePixels = font_size;
         io.Fonts->AddFontDefault(&config);
+        AddJapaneseLetters(io, font_size);
     }
 }
 
@@ -809,7 +830,7 @@ void Overlay::StartNamePrompt(const std::string& initial, int max_length) {
         std::scoped_lock lock{mutex};
         name_text.fill(0);
         std::snprintf(name_text.data(), name_text.size(), "%s", initial.c_str());
-        name_max = std::clamp(max_length, 1, static_cast<int>(name_text.size()) - 1);
+        name_max = std::clamp(max_length, 1, static_cast<int>(name_text.size()) / 3 - 1);
     }
     name_state = 1;
     SetVisible(true);
@@ -852,8 +873,17 @@ void Overlay::DrawNamePrompt(float scale, bool appearing) {
         std::scoped_lock lock{mutex};
         if (appearing) ImGui::SetKeyboardFocusHere();
         ImGui::SetNextItemWidth(-FLT_MIN);
-        const int room = std::min(name_max + 1, static_cast<int>(name_text.size()));
-        if (ImGui::InputText("##name", name_text.data(), static_cast<size_t>(room), ImGuiInputTextFlags_EnterReturnsTrue)) ok = true;
+        // (name_max counts letters, as the game does: an accented one or a kana takes two or three bytes)
+        const auto fit = [](ImGuiInputTextCallbackData* data) {
+            int at = 0, letters = 0;
+            const int most = *static_cast<const int*>(data->UserData);
+            while (at < data->BufTextLen) {
+                if ((data->Buf[at] & 0xC0) != 0x80 && ++letters > most) { data->DeleteChars(at, data->BufTextLen - at); break; }
+                at++;
+            }
+            return 0;
+        };
+        if (ImGui::InputText("##name", name_text.data(), name_text.size(), ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackEdit, fit, &name_max)) ok = true;
     }
     ImGui::Spacing();
     ImGui::PushStyleColor(ImGuiCol_Text, Theme::TextDim);

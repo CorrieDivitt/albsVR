@@ -1760,7 +1760,7 @@ int pica_top_ui_scale(const Vtx *shaded, const uint32_t *slots, uint32_t count, 
     if (!not_hud && layout != 2 && (y0 + y1) * .5f > 1.f / 3 && (layout || albw_hud_fading_in())) {
         static int off = -1; if (off < 0) off = getenv("PWR_ALBW_HUD_BY_GROUP") != NULL;   /* (=1: by its group alone, as before; a test) */
         const uint32_t k = pica_tex_key();
-        if (k == 0x7a9729ccu && !off) dialogs = !hud_kept_like(k, x0, x1, y0, y1);   /* (the game's font: a dialog's speaker) */
+        if ((k == 0x7a9729ccu || k == 0xda019ec5u || k == 0x95a18b9au) && !off) dialogs = !hud_kept_like(k, x0, x1, y0, y1);   /* (the game's font, the Japanese game's and its furigana: a dialog's speaker) */
         else if (k && !off) {
             kept = hud_kept_find(k, (y0 + y1) * .5f, g_fi_replaying ? 1 : 0);
             kept_known = kept >= 0 && hud_kept[kept].known;

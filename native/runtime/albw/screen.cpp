@@ -110,7 +110,9 @@ constexpr uint32_t kPlayKeys[] = {0x3625a3c8, 0x03059b48, 0x063ed1f0, 0x4fe11039
 constexpr uint32_t kDungeonMap = 0xeafc8b52;
 // The title's: its backdrop and "Press A" in the game's font (the text alone shown in the view, below the logo: the
 // title's prompt, below)
-constexpr uint32_t kTitleBackdrop = 0xe23c07a2, kFont = 0x7a9729cc;
+constexpr uint32_t kTitleBackdrop = 0xe23c07a2, kFont = 0x7a9729cc, kFontJapan = 0xda019ec5, kFurigana = 0x95a18b9a;
+// (the Japanese game's font is a sheet of its own, and the small kana over its kanji another)
+constexpr bool IsFont(uint32_t key) { return key == kFont || key == kFontJapan || key == kFurigana; }
 // The story told in paintings (the title left alone, Demo10: "There is a legend oft told in Hyrule Kingdom."): the painting
 // on the top screen, its text alone on a dark canvas on the touch screen (the text's card in the view: the intro, below)
 constexpr uint32_t kStoryCanvas = 0x41fec81d;
@@ -143,7 +145,7 @@ Frame FrameKind() {
         if (k == kStoryCanvas) { story++; known = true; }
         card |= k == kStanceCard[0] || k == kStanceCard[1];
         files |= k == kFilePlate;
-        if (!known && k != kTitleBackdrop && k != kFont) other++;
+        if (!known && k != kTitleBackdrop && !IsFont(k)) other++;
     }
     if (play >= 3) return FramePlay;
     if (blank == frame_key_count) return FrameNone;   // (nothing shown there)
@@ -796,10 +798,10 @@ extern "C" int albw_overlay_hidden_texture(uint32_t key, float x0, float x1, flo
         }
     }
     if (std::find(test.begin(), test.end(), key) != test.end()) return 1;
-    if (TitleShown() || StoryShown()) return key != kFont;   // (the title's prompt, the story's text alone, the backdrop left out)
+    if (TitleShown() || StoryShown()) return !IsFont(key);   // (the title's prompt, the story's text alone, the backdrop left out)
     if (key == kBlankFill && SkipShown()) return 1;
     if (CardShown())   // (the card alone, its frame, picture and text: not the wood round it, the map's marker of Link, the game's dim)
-        return key != kStanceCard[0] && key != kStanceCard[1] && key != kFont &&
+        return key != kStanceCard[0] && key != kStanceCard[1] && !IsFont(key) &&
                std::find(std::begin(kCardFrame), std::end(kCardFrame), key) == std::end(kCardFrame);
     if (y0 >= kRowTop && key != kBell && MapRowHidden()) return 1;   // (the map's bottom row)
     if (FileList()) {
@@ -810,7 +812,7 @@ extern "C" int albw_overlay_hidden_texture(uint32_t key, float x0, float x1, flo
         // (the Gear screen's own wood grain, its boxes and frames, is kept: left out, the screen lost its design,
         // 2026-12-10, the user's zelda6.png)
         if (key == kWoodFrame || key == kCloseStrip) return 1;
-        if (e == Equip::Items && (key == kRupee || key == kFont) && x0 > 250.f && y1 < 34.f) return 1;   // the rupee count
+        if (e == Equip::Items && (key == kRupee || IsFont(key)) && x0 > 250.f && y1 < 34.f) return 1;   // the rupee count
     }
     return 0;
 }
@@ -847,7 +849,7 @@ extern "C" int albw_top_ui_hidden(uint32_t key, float x0, float x1, float y0, fl
     extern unsigned g_pica_ui_frame;   // (pica_sw.c: the touch screen's frames)
     if (FileSelect()) {   // the ticker: its band and marks, and its text (the font's, in the band)
         if (key == kTicker[0] || key == kTicker[1]) return 1;
-        if (key == kFont && x0 > .75f) return 1;
+        if (IsFont(key) && x0 > .75f) return 1;
     }
     if (HudLayoutNow()) {
         // the game's rolling rupee count (its wooden frame, reels and rupee, sliding in at the upper right as the rupees
@@ -870,7 +872,7 @@ extern "C" int albw_top_ui_hidden(uint32_t key, float x0, float x1, float y0, fl
             return 1;
         }
         const bool strip = equip_strip_frame == g_pica_ui_frame || equip_strip_frame + 1 == g_pica_ui_frame;   // (a band this frame or the one before)
-        if (key == kFont && ((x1 < -.7f && EquipScreen() != Equip::None) || (x1 < -.5f && strip))) return 1;   // the strip's text
+        if (IsFont(key) && ((x1 < -.7f && EquipScreen() != Equip::None) || (x1 < -.5f && strip))) return 1;   // the strip's text
         if (key == kBlankFill && x1 < -.5f && strip) return 1;                                                // (its dark fill)
     }
     return 0;
@@ -966,7 +968,7 @@ extern "C" void albw_overlay_frame_begin(void) {
     story_alpha_now = 0.f;
 }
 extern "C" void albw_overlay_draw_seen(uint32_t key, float x0, float x1, float y0, float y1) {
-    if (key == kFont && x1 > 0.f && x0 < 320.f && y1 > 0.f && y0 < 240.f) {   // (the title's prompt: its text's box)
+    if (IsFont(key) && x1 > 0.f && x0 < 320.f && y1 > 0.f && y0 < 240.f) {   // (the title's prompt: its text's box)
         std::lock_guard<std::mutex> g(title_lock);
         if (title_frame) {
             if (!title_text_now) { title_now[0] = x0; title_now[1] = x1; title_now[2] = y0; title_now[3] = y1; }
@@ -982,7 +984,7 @@ extern "C" void albw_overlay_draw_seen(uint32_t key, float x0, float x1, float y
     if (key == 0xa4258a8bu && y0 >= kRowTop && y0 < 235.f && x1 - x0 < 200.f) map_row_now = true;
 }
 extern "C" void albw_overlay_draw_alpha(uint32_t key, float alpha) {   // (the story's card fades with its text)
-    if (key != kFont) return;
+    if (!IsFont(key)) return;
     std::lock_guard<std::mutex> g(title_lock);
     story_alpha_now = std::max(story_alpha_now, alpha);
 }
@@ -1143,7 +1145,7 @@ constexpr float kSlotScale = .6f;   // a slot's size on the top screen: 60% of t
 constexpr float kBadgeOver = 8.f;   // how far a slot's button badge stands above its ring (touch-screen pixels, its shadow too)
 }
 extern "C" int albw_hud_group(uint32_t key, const float b[4]) {
-    if ((key == kRupeeIcon || key == kFont) && b[0] > .7f && b[3] < -.55f) return PieceAt(P::HudRupees) < 0 ? -1 : 0;
+    if ((key == kRupeeIcon || IsFont(key)) && b[0] > .7f && b[3] < -.55f) return PieceAt(P::HudRupees) < 0 ? -1 : 0;
     if (PieceAt(P::HudItems) < 0) return -1;
     {
         std::lock_guard<std::mutex> g(keys_lock);

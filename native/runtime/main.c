@@ -980,7 +980,7 @@ int main(int argc, char **argv) {
         albw_mods_boot(packs_given);
     }
     {   /* code the module lacks goes beside the settings, where the launcher's next build of the native code reads it; the
-           European game's addresses are its own, so its list too */
+           European and Japanese games' addresses are their own, so their lists too */
         static char entries[4096]; const char *slash = strrchr(settings, '/'), *bslash = strrchr(settings, '\\');
         if (bslash && (!slash || bslash > slash)) slash = bslash;
         snprintf(entries, sizeof entries, "%.*srecomp-jit-entries-%s-native.txt", slash ? (int)(slash - settings + 1) : 0, settings,

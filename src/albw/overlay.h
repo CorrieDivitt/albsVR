@@ -605,7 +605,7 @@ private:
     std::atomic<bool> visible{false};
     std::atomic<bool> typing{false};   ///< ImGui wanted text input in the last frame (Typing)
     std::atomic<int> name_state{0};    ///< the name box: 0 none, 1 open, 2 confirmed, 3 canceled (under `mutex`: name_text)
-    std::array<char, 64> name_text{};
+    std::array<char, 192> name_text{};   ///< (UTF-8: up to three bytes a letter)
     int name_max = 10;
     std::atomic<bool> launcher_active{false};
     std::atomic<double> hint_started{-1.0};

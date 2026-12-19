@@ -40,7 +40,7 @@ double albw_test_clock(double);
 namespace Foes {
 namespace {
 
-// ---- the game (North American addresses; release.h finds the European ones), as its code has them ----
+// ---- the game (North American addresses; release.h finds the European and Japanese ones), as its code has them ----
 //   0x52FBA0  an actor from its handle: the world's actor list (+0x3DBBC) holds a table (+4) up to its end (+0xC), the slot is
 //             the handle's top ten bits, and the actor there is the one only while its handle (+0x2CC) is that and it is not
 //             gone (+0x2D7)

@@ -113,7 +113,7 @@ launcher (src/citra_qt/albw_recomp.cpp)
        Linux:   the system's python3 (else python-build-standalone), Zig 0.15.2, capstone 5.0.9
      build_module.py --setup-kit unpacks Zig (other systems' C libraries removed) and capstone
   2. build_module.py --dump <rom> --user <user> --kit <kit>
-       check    title 00040000000EC300 (USA) or 00040000000EC400 (Europe), and the SHA-256 of the decompressed .code
+       check    title 00040000000EC300 (USA), 00040000000EC400 (Europe) or 00040000000EC200 (Japan), and the SHA-256 of the decompressed .code
        extract  ctr.py
        analyze  analyze.py + generate.py; ticks.cpp compiled with the kit's compiler
        compile  every shard with `zig c++` (-O1, x86-64-v2, no exceptions or RTTI), in parallel
@@ -148,17 +148,21 @@ North American addresses and how far each moved. `build_module.py` translates th
 through it, and alinkbetweenscreens (`native/runtime/release.c`, `albw_addr` and `albw_word`;
 in C++ `GameAddr` and `Rel`) translates its own. Code the European game reached on the
 interpreter goes to its own list, `recomp-jit-entries-europe-native.txt`, which the launcher
-passes only to its builds. The Japanese release is not supported.
+passes only to its builds. The Japanese game (CTR-P-BZLJ) is handled the same way, through
+`release_map_japan.inc`: its text is 8204 bytes longer, and its read-only data, data and bss
+moved too (by 0x2000 and up, not all alike), so an address in them needs translating as well.
 
-`release_map.py` makes that table from both games' code (each `ctr.py`'s output; a
-developer's own dumps): functions matched by their instructions with branch targets left
-out (98.3%; a pair that moved unlike both its neighbors is left to the next step), the code
-the European game changed instruction by instruction (the neighbors' moves tried first),
-data from the matched functions' literal pools, and `release_map_manual.txt` over the rest.
-It agrees with albw-native's `eu_usa_map.json` on 25,981 of its 25,982 sure pairs (the one
-left, USA 0x300598, is a `b` here and a Thumb `bx lr` there). `--check <files>` lists the
-addresses in the port's sources that have no counterpart, or another instruction there. The
-table holds addresses only.
+`release_map.py` makes each table from two games' code, the North American one's and the
+other's (each `ctr.py`'s output; a developer's own dumps): functions matched by their
+instructions with branch targets left out (98.3% in the European game, 97.0% in the Japanese;
+a pair that moved unlike both its neighbors is left to the next step), the code the other game
+changed instruction by instruction (the neighbors' moves tried first), data from the matched
+functions' literal pools, and `release_map_manual.txt` (Europe) or
+`release_map_manual_japan.txt` (none needed so far) over the rest. The European table agrees
+with albw-native's `eu_usa_map.json` on 25,981 of its 25,982 sure pairs (the one left, USA
+0x300598, is a `b` here and a Thumb `bx lr` there). `--check <files>` lists the addresses in
+the port's sources that have no counterpart, or another instruction there. The tables hold
+addresses only.
 
 ## Building a personal build with the code linked in
 

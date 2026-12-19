@@ -56,8 +56,9 @@ struct Rect {   // a glyph's cell in its sheet (pixels, the sheet's rows as the 
     bool ok = false;
 };
 bool Same(const Rect& a, const Rect& c) { return a.ok == c.ok && a.x == c.x && a.y == c.y && a.w == c.w && a.h == c.h; }
-// The sheets drawn into: the game's font sheet as ALBW 4K names its two versions (512x1024 A4)
-constexpr uint64_t kSheets[] = {0x6E6BEE6B031136F8ull, 0xD8373A57FACBA0EAull};
+// The sheets drawn into: the game's font sheet as ALBW 4K names its two versions (512x1024 A4), and the Japanese game's
+// (1024x1024: its kanji too, the cells the same size)
+constexpr uint64_t kSheets[] = {0x6E6BEE6B031136F8ull, 0xD8373A57FACBA0EAull, 0x7BABD0847973CE86ull};
 
 // The cells drawn: the four faces' (U+E000 to U+E003), then L's and R's (U+E004, U+E005; a font without them: theirs left)
 constexpr int kCells = 6;
@@ -367,7 +368,7 @@ bool Cells(const Plan& p, const Saved& s, int k, Block out[kCells]) {
 
 // glyphs.cpp (albw_glyph_sheet): whether a texture is a font sheet the cells are drawn into (by its bytes' hash)
 extern "C" int albw_font_sheet(const uint8_t* level0, uint32_t w, uint32_t h, int fmt) {
-    if (w != 512 || h != 1024 || fmt != 11) return 0;
+    if ((w != 512 && w != 1024) || h != 1024 || fmt != 11) return 0;
     const uint64_t k = Common::CityHash64(reinterpret_cast<const char*>(level0), std::size_t{w} * h / 2);
     for (const uint64_t s : kSheets) if (k == s) return 1;
     return 0;
@@ -401,9 +402,9 @@ extern "C" unsigned albw_font_version(void) { return version.load(std::memory_or
 // (the signposts' arrows, French's oe, the quotation marks, the euro sign, Greek, Cyrillic, kana). They are drawn from the
 // game's own sheet, enlarged to the pack's size: a character there is a white body over a halo of about half its opacity
 // (level 8 of 15), which the pack draws as a sharp body over a soft halo, so each is enlarged on its own and the body's
-// edge sharpened. The sheet's cells: 26 across, 40 down, 18 x 24 texels each, one between.
+// edge sharpened. The sheet's cells: 26 across (the Japanese game's 53), 40 down, 18 x 24 texels each, one between.
 namespace {
-constexpr int kAcross = 26, kDown = 40, kCellW = 18, kCellH = 24;
+constexpr int kDown = 40, kCellW = 18, kCellH = 24;
 // the sheet's texel as the game keeps it (A4, 8 x 8 tiles in Morton order, rows from the top), 0 to 15
 int SheetTexel(const uint8_t* level0, uint32_t w, int x, int y) {
     const uint32_t ux = static_cast<uint32_t>(x), uy = static_cast<uint32_t>(y);
@@ -463,8 +464,8 @@ void Enlarge(const float cell[kCellH][kCellW], int k, const std::vector<Taps>& t
 // the copy that goes there (written only: it may be the GPU's memory), rows bottom first; level0: the game's sheet
 extern "C" void albw_font_sheet_fill(const uint8_t* level0, uint32_t gw, uint32_t gh, const uint8_t* pack, uint8_t* out, uint32_t w, uint32_t h) {
     static const bool off = std::getenv("PWR_ALBW_NO_FONTFILL") != nullptr;   // (a test: as before)
-    if (off || gw != 512 || gh != 1024 || w % gw || h % gh || w / gw != h / gh) return;
-    const int k = static_cast<int>(w / gw);
+    if (off || (gw != 512 && gw != 1024) || gh != 1024 || w % gw || h % gh || w / gw != h / gh) return;
+    const int k = static_cast<int>(w / gw), kAcross = static_cast<int>(gw) / (kCellW + 1);
     const auto t0 = std::chrono::steady_clock::now();
     const auto pixel = [&](int x, int y) { return (static_cast<std::size_t>(h - 1 - static_cast<uint32_t>(y)) * w + static_cast<uint32_t>(x)) * 4; };
     struct Cell { int x, y; };
@@ -656,9 +657,9 @@ extern "C" void albw_font_glyphs_frame(void) {
 // U+E002, U+E004, U+E005), which the cells above show as the device names them. Changed in the message file as the game
 // opens it (LibMessageStudio's LMS_InitMessage, 0x11EE2C: r0 the unpacked MsgStdBn, before any text of it is read; the
 // file select lays its texts out at the title already): each X, L or R standing alone (no letter beside it) in that
-// message, in whatever language. The message file's own memory, nothing else.
+// message, in whatever language; the Japanese one writes the three as one run, XLR. The message file's own memory, nothing else.
 namespace {
-constexpr uint32_t kInitMessage = 0x0011EE2Cu;   // (the same in the European game)
+constexpr uint32_t kInitMessage = 0x0011EE2Cu;   // (the North American game's: albw_addr)
 void PatchMessage(CPU* c) {
     const uint32_t f = c->r[0];
     if (!InRam(f, 0x20) || std::memcmp(g_mem + f, "MsgStdBn", 8) || rd16(f + 8) != 0xFEFF || g_mem[f + 0xC] != 1) return;   // (UTF-16, little-endian)
@@ -699,6 +700,14 @@ void PatchMessage(CPU* c) {
         }
         if (ch == 0x0F) { prev = 0; a += 6; continue; }   // a tag's end
         const uint32_t next = rd16(a + 2);
+        if (ch == 'X' && next == 'L' && rd16(a + 4) == 'R' && !letter(prev) && !letter(rd16(a + 6))) {   // (the Japanese game's)
+            constexpr uint16_t v[3] = {0xE002, 0xE004, 0xE005};
+            std::memcpy(g_mem + a, v, sizeof v);
+            changed += 3;
+            prev = 0;
+            a += sizeof v;
+            continue;
+        }
         if ((ch == 'X' || ch == 'L' || ch == 'R') && !letter(prev) && !letter(next) && next != 0x0E) {
             const uint16_t v = ch == 'X' ? 0xE002 : ch == 'L' ? 0xE004 : 0xE005;
             std::memcpy(g_mem + a, &v, 2);

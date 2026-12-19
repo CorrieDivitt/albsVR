@@ -112,14 +112,17 @@ static void swkbd_start(uint32_t buf, uint32_t size, uint32_t handle) {
     if (m && m->type == KO_SHMEM) { swkbd.mem = m->addr; swkbd.mem_size = m->size; }
     int max = le16_at(swkbd.config + 0x20);
     if (max <= 0 || max > 63) max = 10;
-    char initial[64] = "";   /* the name the game offers (its initial text, ASCII as far as it goes) */
+    char initial[192] = "";   /* the name the game offers (its initial text), in UTF-8 */
     const uint32_t at = le32_at(swkbd.config + 0x120);
     if (swkbd.mem && at != 0xFFFFFFFFu && at + 2 <= swkbd.mem_size) {
-        int n = 0;
-        for (uint32_t o = at; o + 2 <= swkbd.mem_size && n < max && n < 63; o += 2) {
+        int n = 0, letters = 0;
+        for (uint32_t o = at; o + 2 <= swkbd.mem_size && letters < max && n < (int)sizeof initial - 4; o += 2, letters++) {
             const uint16_t ch = le16_at(g_mem + swkbd.mem + o);
             if (!ch) break;
-            initial[n++] = ch < 0x80 ? (char)ch : '?';
+            if (ch < 0x80) initial[n++] = (char)ch;
+            else if (ch < 0x800) { initial[n++] = (char)(0xC0 | ch >> 6); initial[n++] = (char)(0x80 | (ch & 0x3F)); }
+            else if (ch >= 0xD800 && ch < 0xE000) initial[n++] = '?';   /* (half of a pair: no such letter in the game's font) */
+            else { initial[n++] = (char)(0xE0 | ch >> 12); initial[n++] = (char)(0x80 | (ch >> 6 & 0x3F)); initial[n++] = (char)(0x80 | (ch & 0x3F)); }
         }
         initial[n] = 0;
     }
