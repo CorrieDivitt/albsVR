@@ -111,7 +111,7 @@ struct Seed {
 };
 /// What the MODS tab shows of it
 struct Snapshot {
-    int option = 0;       ///< 0 not offered (Android), 1 the launcher's, 2 in the game: only the seed played
+    int option = 0;       ///< 0 not offered (Android), 1 the launcher's, 2 in the game: only the seed played, 3 not with this release
     std::vector<int> values = Standard();
     int state = 0;        ///< 0 none, 1 a seed being made, 2 made, 3 failed
     float progress = -1.f;

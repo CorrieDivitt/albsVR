@@ -299,7 +299,7 @@ std::vector<GameMod> GameMods() {
 std::string Describe(const GameMod& mod) {
     if (mod.path.empty()) return "no mod files found: a mod has romfs, exefs or a code patch";
     if (const std::string seed = ReadText(P(mod.path) / SeedMarker); !seed.empty())   // (made by the launcher's randomizer)
-        return "a randomizer seed, with its own saves: " + JsonString(seed, "hash");
+        return (g_release == ALBW_USA ? "a randomizer seed, with its own saves: " : "a randomizer seed, for the USA game only: not played with this one: ") + JsonString(seed, "hash");
     const fs::path folder = P(mod.path);
     const auto has = [&](const char* file) { return Exists(folder / file) || Exists(folder / "exefs" / file); };
     std::vector<std::string> parts;
@@ -328,6 +328,10 @@ std::string SeedTitle(const GameMod& mod) {
     if (mod.path.empty()) return {};
     const std::string seed = ReadText(P(mod.path) / SeedMarker);
     return seed.empty() ? std::string() : JsonString(seed, "seed") + ": " + JsonString(seed, "hash");
+}
+
+bool Plays(const GameMod& mod) {
+    return mod.enabled && !mod.path.empty() && (g_release == ALBW_USA || SeedTitle(mod).empty());
 }
 
 bool IsRandomizer(const GameMod& mod) {
@@ -418,7 +422,7 @@ void MovePack(const std::string& name, int direction) {
 std::string Pending() {
     std::string lines;
     for (const auto& mod : GameMods()) {
-        if (mod.enabled && !mod.path.empty()) lines += "mod:" + mod.path + "\n";
+        if (Plays(mod)) lines += "mod:" + mod.path + "\n";
     }
     for (const auto& pack : TexturePacks()) {
         if (pack.enabled) lines += pack.name + "\n";
@@ -455,7 +459,11 @@ void Boot(bool packs_given) {
     bool randomizer = false;
     booted_mods.clear();
     for (const auto& mod : GameMods()) {
-        if (!mod.enabled || mod.path.empty()) continue;
+        if (!Plays(mod)) {
+            if (mod.enabled && !mod.path.empty())
+                std::fprintf(stderr, "albw: game mod %s left out: a randomizer seed, for the USA game only\n", AlbwHideHome(mod.path).c_str());
+            continue;
+        }
         std::fprintf(stderr, "albw: game mod %s\n", AlbwHideHome(mod.path).c_str());
         booted_mods.push_back(mod.path);
         randomizer |= IsRandomizer(mod);

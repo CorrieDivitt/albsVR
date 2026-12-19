@@ -72,7 +72,7 @@ ultrawide, at up to 144 FPS and 4K, with HDR, texture packs and save states.
 - **A randomizer**: every item somewhere else, with 30 options for what gets shuffled (the launcher's
   MODS tab). It is rickfay's [A Link Between Worlds
   Randomizer](https://github.com/rickfay/z17-randomizer), fetched and run for you; each seed has its
-  own saves. For the USA game, on Windows, Linux and Mac.
+  own saves. For the USA game only, on Windows, Linux and Mac.
 - **Discord Rich Presence**: your Discord profile shows that you're playing and where you are
   (Hyrule near Kakariko Village, a dungeon, the file select). On by default on PC and Mac, with the
   Discord app open on the same computer; a switch on the GAME tab turns it off.
@@ -197,7 +197,8 @@ The settings menu (F1, Back + Start) has these tabs:
   any at random, **Make a seed** (about half a minute), and which game to play, the normal one or one
   of your seeds. Begin a new file in a seed: its saves and quick save are its own
   (`user/albw/randomizer/saves/`), and the normal game's are never touched. `spoiler.json` in the
-  seed's mod folder tells where everything is. Then game mods (in `user/mods/game/`).
+  seed's mod folder tells where everything is. With the European or Japanese game the randomizer is not
+  offered, and seeds already made wait for the USA one. Then game mods (in `user/mods/game/`).
 - **CONTROLS** and **REPORT** (your session logs, and the bug report form).
 
 ## Saves

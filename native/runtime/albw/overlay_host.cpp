@@ -227,9 +227,12 @@ void RefreshMods();
 /// Each frame: the randomizer's part of the MODS tab where it changed (launcher.cpp), and the mod list with it
 void PollRandomizer() {
     static unsigned seen = 0;
+    static int release = -1;   // (the game file's: another one chosen, the randomizer comes or goes)
     const unsigned now = albw_randomizer_changes();
-    if (now == seen) return;
+    if (now == seen && release == g_release) return;
     const bool list = seen != 0;
+    if (release >= 0 && release != g_release) RefreshMods();   // (what the list says of the seeds)
+    release = g_release;
     seen = now;
     ALBW::Randomizer::Snapshot s;
     if (albw_randomizer_snapshot(s) && list) RefreshMods();   // (a seed more, or another one played)
