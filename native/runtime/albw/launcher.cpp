@@ -2733,7 +2733,7 @@ bool RandomizerCanceled() {
 // a seed is one of the game mods: the folder of the one that is on, or empty
 std::string ActiveSeed() {
     for (const auto& mod : NativeMods::GameMods())
-        if (mod.enabled && !NativeMods::SeedTitle(mod).empty()) return mod.name;
+        if (NativeMods::Plays(mod) && !NativeMods::SeedTitle(mod).empty()) return mod.name;
     return {};
 }
 void UseSeed(const std::string& folder) {
@@ -3828,13 +3828,13 @@ bool albw_randomizer_snapshot(ALBW::Randomizer::Snapshot& out) {
     static std::string last;
     bool in_game;
     { std::scoped_lock lock{S.lock}; in_game = S.in_game; }
-    out.option = !*RandomizerZip ? 0 : in_game ? 2 : 1;
+    out.option = !*RandomizerZip ? 0 : in_game ? 2 : g_release != ALBW_USA ? 3 : 1;
     if (!in_game) out.values = RandomizerValues();
     for (const auto& mod : NativeMods::GameMods()) {
         const std::string title = NativeMods::SeedTitle(mod);
         if (title.empty()) continue;
         out.seeds.push_back({mod.name, title});
-        if (mod.enabled && out.active.empty()) out.active = mod.name;
+        if (NativeMods::Plays(mod) && out.active.empty()) out.active = mod.name;
     }
     {
         std::scoped_lock lock{RJ().lock};

@@ -34,6 +34,9 @@ bool IsRandomizer(const GameMod& mod);
 /// or empty for any other mod
 inline constexpr const char* SeedMarker = "randomizer-seed.json";
 std::string SeedTitle(const GameMod& mod);
+/// Whether the game chosen plays a mod: on, with files, and not a randomizer seed with another release than the USA one
+/// (its code patch is that game's). Such a seed keeps its place and its switch for when the USA game is back.
+bool Plays(const GameMod& mod);
 void SetModEnabled(const std::string& name, bool enabled);
 void MoveMod(const std::string& name, int direction);
 

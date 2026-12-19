@@ -2006,8 +2006,13 @@ void Overlay::DrawRandomizer(float label_width) {
         Note("This game has its own saves. To play another seed or the normal game, quit to the launcher.");
         return;
     }
+    if (r.option == 3) {
+        Note(r.seeds.empty() ? "Only for the USA game: choose it as the game file (the Game tab) to make seeds."
+                             : "Only for the USA game: choose it as the game file (the Game tab) to make seeds or play yours. They are kept.");
+        return;
+    }
     Note("Puts every item somewhere else, for a new game each time. Made by rickfay and the ALBW Randomizer's "
-         "contributors; downloaded from their page the first time (1.3 MB). It needs the USA game.");
+         "contributors; downloaded from their page the first time (1.3 MB).");
     if (!r.seeds.empty()) {
         Label("Game to play", label_width);
         ImGui::SetNextItemWidth(-FLT_MIN);
