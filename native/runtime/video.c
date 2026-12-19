@@ -1484,6 +1484,9 @@ int video_init(int scale) {
     SDL_SetHint(SDL_HINT_JOYSTICK_THREAD, "1");   /* the device notifications on SDL's thread (pad_thread_main) */
 #endif
     if (!g_input_none) steam_pads_prepare();   /* Steam Input's virtual controllers, when a launcher left out Steam's settings (#18) */
+#ifdef SDL_HINT_IME_SHOW_UI
+    SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1");   /* (an input method's own list of kanji, as a Japanese name is typed) */
+#endif
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | (g_input_none ? 0 : SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK))) { fprintf(stderr, "video: SDL_Init: %s\n", SDL_GetError()); return -1; }
     if (!g_input_none) pad_thread_start();
     static const int cw[L_COUNT] = { TOP_W, TOP_W + BOT_W, TOP_W + BOT_W / 2, TOP_W, BOT_W, 0, TOP_W }, chh[L_COUNT] = { 2 * SCR_H, SCR_H, SCR_H, SCR_H, SCR_H, SCR_H, 2 * SCR_H };

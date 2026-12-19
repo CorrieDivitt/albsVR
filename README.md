@@ -88,7 +88,7 @@ ultrawide, at up to 144 FPS and 4K, with HDR, texture packs and save states.
    `alinkbetweenscreens.app`). The Mac app is not notarized: the first time, choose **Open
    Anyway** in System Settings, Privacy & Security.
 3. Start `albs.exe` (or the AppImage). In the launcher's GAME tab, choose your
-   decrypted dump of **The Legend of Zelda: A Link Between Worlds**, the USA or the European
+   decrypted dump of **The Legend of Zelda: A Link Between Worlds**, the USA, European or Japanese
    release: a `.3ds`, `.cci`, `.cxi` or `.zcci` file. The launcher checks it and builds the
    native code (a few minutes, once). On Android, **Browse...** copies the game file into the
    app; the native code is built on a PC (**Build for Android** on its GAME tab), and
@@ -97,15 +97,15 @@ ultrawide, at up to 144 FPS and 4K, with HDR, texture packs and save states.
    program, starts the game without the launcher; so does **Skip the launcher**.
 
 The European release plays in English, French, German, Italian or Spanish, the USA release in
-English, French or Spanish: the launcher's **Language** (GAME tab). Both read the same saves, so
-a file from one continues in the other; save states load only into the release that made them.
-The Japanese release is not supported yet: the launcher says so when it sees it.
+English, French or Spanish: the launcher's **Language** (GAME tab). The Japanese release (*Zelda no
+Densetsu: Kamigami no Triforce 2*) plays in Japanese. All three read the same saves, so a file from one
+continues in another; save states load only into the release that made them.
 
 ## Online co-op (experimental)
 
 Play with up to three friends. Everyone plays their own game, and in the same area you see each other's Link: where they
 are, what they do (merged into a wall too), what they hold, shoot, throw and carry, their tunic's colors, and the sounds
-they make. The North American and European releases can play together.
+they make. The North American, European and Japanese releases can play together.
 
 To share progress, turn on **Co-op save** in the launcher's **CO-OP** tab before Play. The game then plays a save of its own,
 apart from your normal one, and with friends who play theirs you share the story, items, keys, opened chests and doors,
@@ -225,7 +225,7 @@ per issue. What to have at hand:
 
 - **The version**: at the bottom of the launcher's GAME tab and on the log's first line, e.g.
   "A Link Between Screens 0.0.8". Newer versions may already fix it: the launcher offers updates.
-- **Your game**: the USA or the European release (the log's `game:` line names it).
+- **Your game**: the USA, European or Japanese release (the log's `game:` line names it).
 - **What happened and where**: Hyrule or Lorule, the area or dungeon and its floor (or a menu,
   a cutscene, the launcher) and the moment, whether it happens every time, and how to get there.
 - **The session log (required)**: a bug report needs the log of the play session where the

@@ -1,6 +1,6 @@
 // alinkbetweenscreens's launcher: what the program shows when it is started on its own (no options). It is the settings menu
 // (src/albw/overlay.cpp, the same as in play) with Play, the game file and the native code on its Game tab:
-//   - the game file: the player's decrypted A Link Between Worlds dump (USA), typed in or chosen with the system's file dialog,
+//   - the game file: the player's decrypted A Link Between Worlds dump (USA, Europe or Japan), typed in or chosen with the system's file dialog,
 //     kept in user/albw/game-path.txt;
 //   - the native code: the game's code recompiled from that dump (tools/albw/recomp/build_module.py, shipped in recomp/),
 //     built once into user/albw/recomp/. The build tools (Python on Windows, or on Linux when the system has none; Zig;
@@ -774,9 +774,9 @@ std::string CheckGame(const std::string& path) {
     std::uint64_t program = 0;
     for (int i = 7; i >= 0; i--) program = program << 8 | h[0x118 + i];
     const int release = dump_release_of(program);
-    if (release < 0 || release == ALBW_JAPAN)
+    if (release < 0)
         return "This is another 3DS game, or another release of it: A Link Between Screens takes The Legend of Zelda: A Link Between Worlds "
-               "(USA or Europe).";
+               "(USA, Europe or Japan).";
     if (!plain) return "This game file is encrypted: decrypt it first (the readme says how).";
     g_release = release;   // (the native code must be built from this release: CheckCode)
     return {};
@@ -1513,7 +1513,7 @@ HWND DialogOwner() {   // the launcher's window, so the dialog stays in front of
 #endif
 
 // the file dialog's title: the releases alinkbetweenscreens runs
-#define DUMP_TITLE "The Legend of Zelda: A Link Between Worlds (USA), decrypted"
+#define DUMP_TITLE "The Legend of Zelda: A Link Between Worlds (USA, Europe or Japan), decrypted"
 constexpr const char* DumpTitle = DUMP_TITLE;
 
 std::string Browse(const std::string& current) {
@@ -3312,7 +3312,7 @@ std::string IssueBody(const ReportFields& f, const std::vector<std::string>& lin
     body += "\n### Your setup\n\n" + or_none(f.setup) +
             "\n\n### Screenshots or video\n\n" + or_none(f.media) +
             "\n\n### Before you send it\n\n"
-            "- [x] I'm playing my own decrypted dump of The Legend of Zelda: A Link Between Worlds (USA or Europe)\n"
+            "- [x] I'm playing my own decrypted dump of The Legend of Zelda: A Link Between Worlds (USA, Europe or Japan)\n"
             "- [x] The log I attached is from the play session where the problem happened, not from a later start of "
             "the game (I checked its date and time)\n\n"
             "<sub>Sent from A Link Between Screens' REPORT tab, in " + std::string(S.in_game ? "the game's menu" : "the launcher") +
@@ -4423,7 +4423,7 @@ extern "C" int albw_launcher_prepare(const char* game, const char* done) {
     };
     const std::string path = Trim(game && *game ? std::string(game) : ReadText(S.user / "albw" / "game-path.txt"));
     if (path.empty()) {
-        say("wrong-input game Choose your decrypted dump of The Legend of Zelda: A Link Between Worlds (USA).");
+        say("wrong-input game Choose your decrypted dump of The Legend of Zelda: A Link Between Worlds (USA, Europe or Japan).");
         return 1;
     }
     Status("Checking your game file");

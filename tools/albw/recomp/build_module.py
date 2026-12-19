@@ -4,10 +4,10 @@ The launcher runs this (Game tab, "Recompiled code"): any build of the port, the
 included, can then run A Link Between Worlds' code natively instead of on the JIT, while the package
 itself holds no code from the game. The steps, like Woohoo! Flight School's pipeline:
 
-  1. check    the dump: a decrypted A Link Between Worlds (USA or Europe) whose game code has
+  1. check    the dump: a decrypted A Link Between Worlds (USA, Europe or Japan) whose game code has
               the SHA-256 the recompiler's tables were made for (patchable.txt, extra_entries.txt,
-              the port's patches; the European game's through release_map_europe.inc); anything
-              else is refused
+              the port's patches; the European and Japanese games' through release_map_europe.inc
+              and release_map_japan.inc); anything else is refused
   2. extract  the decompressed ExeFS .code and the ExHeader (ctr.py)
   3. analyze  find the code and recompile it to C++ (analyze.py, generate.py), with the timing
               table built from the emulator's own ARM11 cycle model (ticks.cpp)
@@ -67,23 +67,24 @@ sys.path.insert(0, str(HERE))
 
 # The releases the recompiler's tables fit (patchable.txt, extra_entries.txt, the port's patches): by program id, the
 # release's name and the SHA-256 of its decompressed ExeFS .code. The tables name the North American game's addresses
-# (The Legend of Zelda: A Link Between Worlds, 2013); the European game is another build of the same code, its
-# addresses translated (release_map_europe.inc, release_map.py).
+# (The Legend of Zelda: A Link Between Worlds, 2013); the European and Japanese games are other builds of the same code,
+# their addresses translated (release_map_europe.inc, release_map_japan.inc; release_map.py).
 RELEASES = {
     '00040000000EC300': ('USA', 'f1fb7b5a601c89b8f7bd35b05c0ec5399e67af59ddd67ae0d36d91575ff7778f'),
     '00040000000EC400': ('Europe', '3c9c605be4d0788702b11e4da2a17a7fa8552147d0800f2e3da5916fa2e98b5e'),
+    '00040000000EC200': ('Japan', 'ba7e08facfbff52e9f02ab2c2e7cb5948f5d5304d7edaedd3b38b2b603351cdd'),
 }
-EUROPE = '00040000000EC400'
+MAPS = {'00040000000EC400': 'release_map_europe.inc', '00040000000EC200': 'release_map_japan.inc'}
 
 
 def translator(program_id):
     """The North American game's address -> this release's (None: none), for the tables; None: the same addresses."""
-    if program_id != EUROPE:
+    if program_id not in MAPS:
         return None
     import bisect
     import re
     rows = [(int(a, 16), int(b, 16), int(c)) for a, b, c in re.findall(
-        r'\{0x([0-9A-F]+)u, 0x([0-9A-F]+)u, (-?\d+)\}', (HERE / 'release_map_europe.inc').read_text())]
+        r'\{0x([0-9A-F]+)u, 0x([0-9A-F]+)u, (-?\d+)\}', (HERE / MAPS[program_id]).read_text())]
     starts = [r[0] for r in rows]
 
     def translate(address):
@@ -303,7 +304,7 @@ def check_dump(dump):
     except (OSError, struct.error) as error:
         raise BuildError('The dump could not be read (%s).' % error)
     if layout['program_id'] not in RELEASES:
-        raise BuildError('This is not The Legend of Zelda: A Link Between Worlds (USA or Europe): program %s.' %
+        raise BuildError('This is not The Legend of Zelda: A Link Between Worlds (USA, Europe or Japan): program %s.' %
                          layout['program_id'])
     name, expected = RELEASES[layout['program_id']]
     digest = hashlib.sha256(code).hexdigest()

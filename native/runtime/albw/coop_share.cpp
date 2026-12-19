@@ -44,7 +44,7 @@ double albw_test_clock(int);       // (main.c: the test switches' clock)
 namespace Share {
 namespace {
 
-// ---- the game (North American addresses; release.h finds the European ones) ----
+// ---- the game (North American addresses; release.h finds the European and Japanese ones) ----
 //   0x4CDF40  the story's flags: (event manager, flag, value). The flag is first made a bit (0x120B44, by the table at 0x69BC52,
 //             two bytes a flag), kept at the event manager's +0x48; 0x584B94 reads one
 //   0x4AD9E8  every other flag: (course manager, index, kind, value), kind 4 the story's, 3 a course's saved ones, 2 those of

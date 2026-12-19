@@ -40,6 +40,7 @@ body:
       options:
         - USA (CTR-P-BZLE)
         - Europe (CTR-P-BZLP)
+        - Japan (CTR-P-BZLJ)
     validations:
       required: true
 
@@ -97,7 +98,7 @@ body:
     attributes:
       label: Before you send it
       options:
-        - label: "I'm playing my own decrypted dump of The Legend of Zelda: A Link Between Worlds (USA or Europe)"
+        - label: "I'm playing my own decrypted dump of The Legend of Zelda: A Link Between Worlds (USA, Europe or Japan)"
           required: true
         - label: The log I attached is from the play session where the problem happened, not from a later start of the game (I checked its date and time)
           required: true

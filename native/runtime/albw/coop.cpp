@@ -45,7 +45,7 @@ namespace P = ALBW::Presentation;
 
 namespace {
 
-// ---- the game (North American addresses; release.h finds the European ones), as its code has them ----
+// ---- the game (North American addresses; release.h finds the European and Japanese ones), as its code has them ----
 // Link: the player data's +0x10 (0x1DD484 takes it so). +0x2CC his handle, +0x3D0 his place, +0x3E8 his heading, +0x598 his
 // health and +0x599 its most; his items' levels from +0x434 (the sword's; +0x4AC the gloves', +0x4B4 the boots'); +0x600 his
 // model; +0x604 his merging (its +0x28 the wall part, 0x3A8608); +0x620 the handle of what he carries (0x1DD134 looks it up);
