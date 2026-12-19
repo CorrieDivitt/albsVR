@@ -23,7 +23,7 @@
 
    PWR_TEST_STEAM_PAD=<s>:<buttons>[:<left x>:<left y>],...: reports made up from that time on (buttons in hex, as below), through
    the same way in, with no controller; PWR_TEST_STEAM_ECHO=1: with Steam's keys for A, B and the left stick (=2: and
-   those not left out). */
+   those not left out; =3: 3 ms before the reports). */
 #include "steam_controller.h"
 #include "steam_pads.h"
 #include <stdio.h>
@@ -70,7 +70,7 @@ typedef struct {
 } Link;
 static Link links[8];                          /* (a receiver has four places) */
 static SDL_Thread *thread;
-static SDL_atomic_t quitting, in_front, used_at, found, refused, dropped_keys, dropped_clicks;
+static SDL_atomic_t quitting, in_front, used_at, there, found, refused, dropped_keys, dropped_clicks;
 
 /* ---- what a report says ---- */
 static int SDLCALL on_rumble(void *link, Uint16 low, Uint16 high) {   /* (sent by the thread) */
@@ -115,16 +115,16 @@ static void state(Link *l, const Uint8 *b) {   /* id, count, buttons (4), trigge
     const unsigned held = b[2] | (unsigned)b[3] << 8 | (unsigned)b[4] << 16 | (unsigned)b[5] << 24;
     const Sint16 axis[SDL_CONTROLLER_AXIS_MAX] = { word(b + 10), upside(word(b + 12)), word(b + 14), upside(word(b + 16)), pulled(word(b + 6)), pulled(word(b + 8)) };
     int in_use = 0;
+    for (int i = 0; i < BUTTONS; i++) if (held & buttons_of[i].bit) in_use = 1;
+    for (int a = 0; a < SDL_CONTROLLER_AXIS_MAX; a++) if (a < SDL_CONTROLLER_AXIS_TRIGGERLEFT ? abs(axis[a]) > 6000 : axis[a] > -28000) in_use = 1;
+    if (in_use) SDL_AtomicSet(&used_at, (int)(SDL_GetTicks() | 1));   /* (first: what follows may wait for SDL's look at the controllers) */
     for (int i = 0; i < BUTTONS; i++) {
-        if (held & buttons_of[i].bit) in_use = 1;
         if ((held ^ l->held) & buttons_of[i].bit) SDL_JoystickSetVirtualButton(l->joy, buttons_of[i].button, (held & buttons_of[i].bit) ? SDL_PRESSED : SDL_RELEASED);
     }
     l->held = held;
     for (int a = 0; a < SDL_CONTROLLER_AXIS_MAX; a++) {
-        if (a < SDL_CONTROLLER_AXIS_TRIGGERLEFT ? abs(axis[a]) > 6000 : axis[a] > -28000) in_use = 1;
         if (axis[a] != l->axis[a]) SDL_JoystickSetVirtualAxis(l->joy, a, l->axis[a] = axis[a]);
     }
-    if (in_use) SDL_AtomicSet(&used_at, (int)(SDL_GetTicks() | 1));
 }
 static void report(Link *l, const Uint8 *b, int n) {
     if ((b[0] == 0x42 || b[0] == 0x45 || b[0] == 0x47) && n >= 18) state(l, b);   /* (alike as far as the sticks) */
@@ -248,7 +248,8 @@ static void key(SDL_Keycode k, int down) {
     SDL_PushEvent(&e);
 }
 static void test_reports(const char *script) {
-    const int echo = getenv("PWR_TEST_STEAM_ECHO") != NULL;
+    const char *const way = getenv("PWR_TEST_STEAM_ECHO"); const int echo = way != NULL, early = way && *way == '3';
+    SDL_AtomicSet(&there, 1);
     extern double albw_test_clock(double t0);
     const double start = (double)SDL_GetPerformanceCounter() / (double)SDL_GetPerformanceFrequency();
     unsigned was = 0; int wx = 0, wy = 0; Uint8 count = 0;
@@ -262,11 +263,11 @@ static void test_reports(const char *script) {
         }
         Uint8 r[54] = { 0x42, count++, (Uint8)b, (Uint8)(b >> 8), (Uint8)(b >> 16), (Uint8)(b >> 24) };
         r[10] = (Uint8)x; r[11] = (Uint8)(x >> 8); r[12] = (Uint8)y; r[13] = (Uint8)(y >> 8);
-        report(&links[0], r, sizeof r);
+        if (!early) report(&links[0], r, sizeof r);
         if (b != was || x != wx || y != wy) {
             fprintf(stderr, "native: PWR_TEST_STEAM_PAD at %.1f s: %x, left stick %d %d\n", t, b, x, y);
             if (echo) {
-                SDL_Delay(5);   /* (Steam's come after) */
+                if (!early) SDL_Delay(5);   /* (Steam's mostly come after) */
                 if ((b ^ was) & B_A) key(SDLK_RETURN, (b & B_A) != 0);
                 if ((b ^ was) & B_B) key(SDLK_ESCAPE, (b & B_B) != 0);
                 if ((x > 9000) != (wx > 9000)) key(SDLK_RIGHT, x > 9000);
@@ -275,6 +276,7 @@ static void test_reports(const char *script) {
                 if ((y < -9000) != (wy < -9000)) key(SDLK_DOWN, y < -9000);
             }
         }
+        if (early) { if (b != was || x != wx || y != wy) SDL_Delay(3); report(&links[0], r, sizeof r); }
         was = b; wx = x; wy = y;
         SDL_Delay(4);
     }
@@ -306,6 +308,7 @@ static int SDLCALL run(void *unused) {
             command(l);
             live |= l->joy != NULL;
         }
+        SDL_AtomicSet(&there, live);
         SDL_Delay(live ? 2 : open ? 20 : 100);
     }
     for (int k = 0; k < (int)SDL_arraysize(links); k++) {
@@ -335,27 +338,37 @@ void steam_controller_stop(void) {
 }
 void steam_controller_front(int on) { SDL_AtomicSet(&in_front, on); }
 
-/* Steam sends its keys and clicks a few ms after the controller's report, and a held stick's or button's keys repeat. What
-   came down here goes on being left out until it comes up. The F keys are in no desktop layout: they always count. */
+/* 1: the controller is in use. Steam sends its keys and clicks a few ms after the controller's report, but it reads that
+   report too, and now and then its key is here first (2026-12-19, the first session with a real one: the button symbols
+   turned to the keyboard's for a moment in the file select): with the controller on, a key or click of nobody's waits up
+   to 8 ms for the report it may belong to. */
+static int in_use_now(void) {
+    for (int i = 0; ; i++) {
+        const Uint32 used = (Uint32)SDL_AtomicGet(&used_at);
+        if (used && SDL_GetTicks() - used < 150) return 1;
+        if (i == 8 || !SDL_AtomicGet(&there)) return 0;
+        SDL_Delay(1);
+    }
+}
+/* A held stick's or button's keys repeat: what came down here goes on being left out until it comes up. The F keys are in
+   no desktop layout: they always count. */
 int steam_controller_echo(const SDL_Event *e, int typing) {
     static Uint8 keys[SDL_NUM_SCANCODES]; static unsigned clicks;
     static int off = -1;
     if (off < 0) { const char *t = getenv("PWR_TEST_STEAM_ECHO"); off = t && *t == '2'; }
     if (!thread || off) return 0;
-    const Uint32 used = (Uint32)SDL_AtomicGet(&used_at);
-    const int now = used && SDL_GetTicks() - used < 150;
     if (e->type == SDL_KEYDOWN || e->type == SDL_KEYUP) {
         const SDL_Keycode k = e->key.keysym.sym; const unsigned s = (unsigned)e->key.keysym.scancode;
         if (s >= SDL_NUM_SCANCODES) return 0;
         if (keys[s]) { if (e->type == SDL_KEYUP) keys[s] = 0; return 1; }
-        if (e->type == SDL_KEYUP || e->key.repeat || !now || typing || (k >= SDLK_F1 && k <= SDLK_F12)) return 0;   /* (typing: perhaps Steam's on-screen keyboard) */
+        if (e->type == SDL_KEYUP || e->key.repeat || typing || (k >= SDLK_F1 && k <= SDLK_F12) || !in_use_now()) return 0;   /* (typing: perhaps Steam's on-screen keyboard) */
         keys[s] = 1; SDL_AtomicAdd(&dropped_keys, 1);
         return 1;
     }
     if (e->type == SDL_MOUSEBUTTONDOWN || e->type == SDL_MOUSEBUTTONUP) {
         const unsigned bit = 1u << (e->button.button & 31);
         if (e->type == SDL_MOUSEBUTTONUP) { const int was = (clicks & bit) != 0; clicks &= ~bit; return was; }
-        if (!now) return 0;
+        if (!in_use_now()) return 0;
         clicks |= bit; SDL_AtomicAdd(&dropped_clicks, 1);
         return 1;
     }
