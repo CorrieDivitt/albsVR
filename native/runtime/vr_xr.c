@@ -1,17 +1,27 @@
-/* OpenXR host for A Link Between Screens, VR stages 0 and 1 (docs\F4-OPENXR-DESIGN.md): an OpenXR session beside the flat game; the
+/* OpenXR host for A Link Between Screens, VR stages 0, 1, 2a and 2b (docs\F4-OPENXR-DESIGN.md): an OpenXR session beside the flat game; the
  * game's own two eye pictures (the top screen's left and right images, un-rotated by video.c's hi_screen) are copied into two
- * swapchains and shown on world-locked quad layers.
+ * swapchains and shown on world-locked quad layers (stage 1) or, from stage 2a, on a projection layer with the headset's own two
+ * views and fields of view, the head pose FIXED at the moment the session first has focus (the game is drawn for exactly those
+ * poses and fields of view: albw/vr_camera.cpp, albw/screen.cpp; the "table" mode puts the game's world on a table in front of you).
  *
  * Ported from PilotwingsResortVR (F:\PilotwingsResort\PilotwingsResortVR, GPL-3.0), file recomp/runtime/vr_xr.c at commit
  * 07683f2a4cd443b47a79cc9eed28b72a856f7268. Same author as this fork. This file is GPL-3.0-or-later like the rest of the fork.
  * Changes from the source: switch PWR_ALBW_VR (stage number, 1 = quads); the session always uses its own VkQueue (queue index 1 of
  * the graphics family; the "shared queue" mode, the COLORTEST/SWAPFMT/lock-span diagnostics and the 400x240 constants are gone);
  * the quad's height comes from the eye image's own size; the XR-queue lock is video.c's video_xr_lock (the game's queue lock,
- * without its stage labels); statistics once every 300 XR frames.
+ * without its stage labels); statistics once every 300 XR frames. Stage 2a (new here): xrLocateViews once (the fixed head pose and
+ * fields of view, vr_xr_fixed), the render-field maths (5:3 image, fills the headset vertically, overscan sideways), the projection
+ * layer, and PWR_ALBW_VR_FAKEPOSE=1 (the same maths with a made-up head pose, no OpenXR at all).
  * The OpenXR headers are vendored in externals/openxr (Khronos, Apache-2.0 OR MIT).
  *
- * Switch: environment PWR_ALBW_VR=1 (or a higher stage number: only stage 1 exists yet). Unset or 0: nothing in this file runs
- * (no DLL load, no thread, no Vulkan extension, no log line).
+ * Stage 2b (PWR_ALBW_VR=3; method ported from KidIcarus UprisingRecompiledVR vr_input.rs / backend\xr.rs, MIT: a ring of the poses the game was drawn for,
+ * each rendered picture labelled with the pose id it was drawn from, the layer submitted with the poses of its label, never the current one): the XR thread
+ * locates the views each XR frame at a predicted time and publishes the newest; the game thread takes it at P1 into the ring (an id); the id is carried
+ * with the game's GX commands to the display transfer that makes the picture (gsp.c, pica_vk.c); the presenter copies a pair into the swapchains only when
+ * both eyes carry the same id, and the release records the id with the images.
+ *
+ * Switch: environment PWR_ALBW_VR=1 (quads), 2 (projection layer, fixed head pose, table mode) or 3 (the same with the live head pose). Unset or 0: nothing in this file runs
+ * (no DLL load, no thread, no Vulkan extension, no log line). PWR_ALBW_VR_FAKEPOSE=1 alone: only vr_xr_fixed's made-up pose, no OpenXR.
  * Loader: no link dependency. If openxr_loader.dll sits beside the exe it is used; otherwise the active runtime is read from
  * HKLM\SOFTWARE\Khronos\OpenXR\1 (ActiveRuntime, or env XR_RUNTIME_JSON), its library_path is loaded and
  * xrNegotiateLoaderRuntimeInterface gives the getInstanceProcAddr.
@@ -47,7 +57,7 @@ extern unsigned g_gsp_top_swaps, g_vid_presented;
     X(xrResultToString) X(xrGetSystem) X(xrGetSystemProperties) X(xrEnumerateViewConfigurationViews) \
     X(xrEnumerateEnvironmentBlendModes) X(xrCreateSession) X(xrDestroySession) X(xrCreateReferenceSpace) X(xrDestroySpace) \
     X(xrPollEvent) X(xrBeginSession) X(xrEndSession) X(xrRequestExitSession) X(xrWaitFrame) X(xrBeginFrame) X(xrEndFrame) \
-    X(xrLocateSpace) X(xrEnumerateSwapchainFormats) X(xrCreateSwapchain) X(xrDestroySwapchain) X(xrEnumerateSwapchainImages) \
+    X(xrLocateSpace) X(xrLocateViews) X(xrEnumerateSwapchainFormats) X(xrCreateSwapchain) X(xrDestroySwapchain) X(xrEnumerateSwapchainImages) \
     X(xrAcquireSwapchainImage) X(xrWaitSwapchainImage) X(xrReleaseSwapchainImage) \
     X(xrGetVulkanGraphicsRequirements2KHR) X(xrCreateVulkanInstanceKHR) X(xrGetVulkanGraphicsDevice2KHR) X(xrCreateVulkanDeviceKHR)
 #define X(n) static PFN_##n n;
@@ -84,11 +94,321 @@ static const char *rs(XrResult r) {
 }
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 
-/* PWR_ALBW_VR: 0 or unset = off; 1 = stage 1 (quads). Higher stages are not built yet: they run as stage 1. */
-int vr_xr_enabled(void) {
+/* PWR_ALBW_VR: 0 or unset = off; 1 = stage 1 (quads); 2 = stage 2a (projection layer, fixed head pose, table mode); 3 or more = stage 2b (live head pose). */
+int vr_xr_stage(void) {
     static int v = -1;
-    if (v < 0) { const char *e = getenv("PWR_ALBW_VR"); v = e && atoi(e) >= 1 ? 1 : 0; }
+    if (v < 0) { const char *e = getenv("PWR_ALBW_VR"); int n = e ? atoi(e) : 0; v = n >= 3 ? 3 : n >= 2 ? 2 : n >= 1 ? 1 : 0; }
     return v;
+}
+int vr_xr_live(void) { return vr_xr_stage() >= 3; }
+/* PWR_ALBW_VR_FAKEPOSE=1: stage 2a's maths with a made-up head pose and field of view, no OpenXR (the flat desktop check) */
+int vr_xr_fake(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("PWR_ALBW_VR_FAKEPOSE"); v = e && !strcmp(e, "1"); }
+    return v;
+}
+/* PWR_ALBW_VR_FAKEPOSE=base: only the VR presentation (3DS view, the game's own stereo), none of stage 2's writes: the picture to compare stage 2 with */
+static int fake_base(void) { static int v = -1; if (v < 0) { const char *e = getenv("PWR_ALBW_VR_FAKEPOSE"); v = e && !strcmp(e, "base"); } return v; }
+/* PWR_ALBW_VR_FAKEPOSE=1 never opens OpenXR (the flat check without a headset), whatever PWR_ALBW_VR says */
+int vr_xr_enabled(void) { return vr_xr_stage() >= 1 && !vr_xr_fake(); }
+int vr_xr_world(void) { return vr_xr_stage() >= 1 || vr_xr_fake() || fake_base(); }   /* the VR presentation is forced (3DS view, the game's stereo on) */
+
+/* ---------------- the fixed head pose and the fields of view the game is drawn for (stage 2a) ---------------- */
+static vr_fixed_t g_fx;
+static volatile int g_fx_ready;   /* published after g_fx is complete */
+static double g_fx_t;             /* when it was published */
+static int g_fx_failed;
+static void quat_mat(const float q[4], double R[3][3]) {   /* x y z w -> rotation matrix (columns: right, up, back) */
+    double x = q[0], y = q[1], z = q[2], w = q[3], n = sqrt(x * x + y * y + z * z + w * w);
+    if (n < 1e-9) { x = y = z = 0; w = 1; n = 1; }
+    x /= n; y /= n; z /= n; w /= n;
+    R[0][0] = 1 - 2 * (y * y + z * z); R[0][1] = 2 * (x * y - z * w);     R[0][2] = 2 * (x * z + y * w);
+    R[1][0] = 2 * (x * y + z * w);     R[1][1] = 1 - 2 * (x * x + z * z); R[1][2] = 2 * (y * z - x * w);
+    R[2][0] = 2 * (x * z - y * w);     R[2][1] = 2 * (y * z + x * w);     R[2][2] = 1 - 2 * (x * x + y * y);
+}
+/* f has the eyes' poses and the headset's tangents; fills the rest, logs, publishes. The game's image is 5:3 (video.c hi_screen): the
+   render field fills the headset vertically and overscans sideways (the larger of the headset's height and its width over 5:3), centred
+   on the headset's own field's middle, pixels square in tangent space; the layer is submitted with exactly this field. */
+static void pose_derive(vr_fixed_t *f, double *dot_out) {
+    double qs[4], d = 0;
+    for (int i = 0; i < 4; i++) d += (double)f->eye_q[0][i] * f->eye_q[1][i];
+    for (int i = 0; i < 4; i++) qs[i] = f->eye_q[0][i] + (d < 0 ? -1.0 : 1.0) * f->eye_q[1][i];
+    float qc[4]; for (int i = 0; i < 4; i++) qc[i] = (float)qs[i];
+    double R[3][3]; quat_mat(qc, R);
+    for (int i = 0; i < 3; i++) { for (int j = 0; j < 3; j++) f->centre_rot[i * 3 + j] = (float)R[i][j]; f->centre_pos[i] = 0.5f * (f->eye_pos[0][i] + f->eye_pos[1][i]); }
+    double dx = f->eye_pos[0][0] - f->eye_pos[1][0], dy = f->eye_pos[0][1] - f->eye_pos[1][1], dz = f->eye_pos[0][2] - f->eye_pos[1][2];
+    f->ipd = (float)sqrt(dx * dx + dy * dy + dz * dz);
+    double ad = fabs(d) > 1.0 ? 1.0 : fabs(d); f->cant_deg = (float)(2.0 * acos(ad) * 57.29577951308232);
+    for (int e = 0; e < 2; e++) {
+        const float *t = f->tan_hmd[e];   /* left right up down */
+        double hv = t[2] - t[3], hh = t[1] - t[0], H = hv > hh * 3.0 / 5.0 ? hv : hh * 3.0 / 5.0, W = H * 5.0 / 3.0;
+        double cx = 0.5 * (t[0] + t[1]), cy = 0.5 * (t[2] + t[3]);
+        f->tan_render[e][0] = (float)(cx - W / 2); f->tan_render[e][1] = (float)(cx + W / 2);
+        f->tan_render[e][2] = (float)(cy + H / 2); f->tan_render[e][3] = (float)(cy - H / 2);
+    }
+    if (dot_out) *dot_out = d;
+}
+static void fixed_finish(vr_fixed_t *f) {
+    pose_derive(f, NULL);
+    vlog("fixed pose (%s): eyes L (%.4f, %.4f, %.4f) q (%.4f %.4f %.4f %.4f), R (%.4f, %.4f, %.4f) q (%.4f %.4f %.4f %.4f) in LOCAL space; IPD %.1f mm; "
+         "displays' relative rotation %.2f deg%s", f->fake ? "FAKE, no headset" : "from xrLocateViews",
+         f->eye_pos[0][0], f->eye_pos[0][1], f->eye_pos[0][2], f->eye_q[0][0], f->eye_q[0][1], f->eye_q[0][2], f->eye_q[0][3],
+         f->eye_pos[1][0], f->eye_pos[1][1], f->eye_pos[1][2], f->eye_q[1][0], f->eye_q[1][1], f->eye_q[1][2], f->eye_q[1][3],
+         f->ipd * 1000.0, f->cant_deg, f->cant_deg > 1.0 ? " (CANTED: the eye views use the middle orientation, a known approximation)" : "");
+    for (int e = 0; e < 2; e++) {
+        const float *t = f->tan_hmd[e], *r = f->tan_render[e];
+        vlog("fixed fov eye %d: headset tangents l %.3f r %.3f u %.3f d %.3f (angles %.1f %.1f %.1f %.1f deg); rendered l %.3f r %.3f u %.3f d %.3f "
+             "(%.1f x %.1f deg: fills the headset vertically, overscan sideways, 5:3)", e, t[0], t[1], t[2], t[3],
+             atan(t[0]) * 57.29578, atan(t[1]) * 57.29578, atan(t[2]) * 57.29578, atan(t[3]) * 57.29578, r[0], r[1], r[2], r[3],
+             (atan(r[1]) - atan(r[0])) * 57.29578, (atan(r[2]) - atan(r[3])) * 57.29578);
+    }
+    g_fx = *f; g_fx_t = now_s(); __sync_synchronize(); g_fx_ready = 1;
+}
+int vr_xr_fixed(vr_fixed_t *out) { if (!g_fx_ready) return 0; *out = g_fx; return 1; }
+void vr_xr_fake_latch(void) {   /* the made-up head: at the origin, level, looking down -z; the eyes 64 mm apart, 50 degrees each way (2480 x 2480 per eye: the Steam Frame's recommended size) */
+    if (g_fx_ready) return;
+    vr_fixed_t f; memset(&f, 0, sizeof f); f.fake = 1;
+    f.eye_pos[0][0] = -0.032f; f.eye_pos[1][0] = 0.032f; f.eye_q[0][3] = f.eye_q[1][3] = 1.f;
+    const char *pe = getenv("PWR_ALBW_VR_FAKEPITCH");   /* degrees the made-up head looks down (default 0: level); the eyes' x axis does not move */
+    if (pe && *pe) {
+        const double a = atof(pe) * 3.14159265358979 / 180.0;
+        for (int e = 0; e < 2; e++) { f.eye_q[e][0] = (float)sin(-a / 2); f.eye_q[e][3] = (float)cos(a / 2); }
+    }
+    const float tn = (float)tan(50.0 * 3.14159265358979 / 180.0);
+    for (int e = 0; e < 2; e++) { f.tan_hmd[e][0] = -tn; f.tan_hmd[e][1] = tn; f.tan_hmd[e][2] = tn; f.tan_hmd[e][3] = -tn; }
+    fixed_finish(&f);
+}
+
+/* ---------------- stage 2b: the pose ring, the labels, the numbers ---------------- */
+extern int albw_vr2_on(void);       /* albw/vr_camera.cpp: the VR camera is writing (the table view is live) */
+extern int albw_vr3_window(void);   /* albw/vr_camera.cpp: P1 has written the view and the restore has not run yet */
+extern uint32_t gsp_gx_tag(void);   /* gsp.c: the tag (pose id) of the GX command this thread is running */
+#define RING_N 64
+static pthread_mutex_t pose_mx = PTHREAD_MUTEX_INITIALIZER;   /* everything below */
+static struct { int valid; unsigned seq; double wall; long long xr_time; vr_fixed_t p; } g_latest;   /* the XR thread's newest located views */
+static vr_pose_t g_ring[RING_N];
+static uint32_t g_ring_next = 1;
+static unsigned g_p1_since;             /* P1s since the last top-screen display transfer was queued (a clean pair: 1 before its first transfer, none between its two) */
+static volatile uint32_t g_cur_id;      /* the id of the last P1 */
+static pthread_t g_p1_thread; static int g_p1_thread_set;
+static double g_predict_ms = -1;        /* how far ahead of the XR frame's own display time the views are located */
+static void predict_cfg(void) {
+    if (g_predict_ms >= 0) return;
+    /* Why 45 ms (measured in the FAKEPOSE run of 2026-12-20: a picture reaches the presenter 32 ms after the P1 that began it, the game being two frames ahead of what is shown).
+       From P1 to the headset's display: 32 (to the presenter) + ~3 (copy, fence, release) + ~4 (until the next XR frame builds its layers) + ~16 (that XR frame's display time is about
+       that far beyond its xrWaitFrame) = ~55 ms. The sample the game reads at P1 was located up to ~8 ms before (avg 4) and predicted for its XR frame's display time, itself ~16 ms
+       beyond the locate, plus this H: 4 + 55 = 16 + H, so H = ~43, rounded to 45. The log's "display time of the layer minus the time its pose was predicted for" measures the real
+       error: add its average to this value (PWR_ALBW_VR_PREDICT_MS). */
+    const char *e = getenv("PWR_ALBW_VR_PREDICT_MS"); double v = e && *e ? atof(e) : 45.0;
+    g_predict_ms = v >= 0 && v < 200 ? v : 45.0;
+}
+static struct {
+    unsigned take, take_fixed, reuse; double age_sum, age_max;                  /* P1: poses taken; of them the reference pose (no live sample yet); the same sample again; its age (ms) */
+    unsigned loc_ok, loc_bad, fov_dev;                                          /* XR thread: xrLocateViews good / not valid; a headset field of view that moved from the reference one */
+    unsigned pair_ok, pair_lr, pair_none, pair_unposed, pair_unclean;                         /* presenter: both eyes the same id / different ids / unlabelled (skipped) / before the VR camera was live (copied unlabelled) */
+    unsigned lay_n, lay_match, lay_miss, lay_fallback, lay_repeat, lay_gap;     /* layers submitted: label found in the ring / not / the last labelled views used instead / same id as the layer before / ids never shown */
+    double age_loc_sum, age_loc_max, age_p1_sum, age_p1_max, perr_sum, perr_min, perr_max; unsigned perr_n;
+    unsigned enq_list, enq_list_win, enq_list_other, enq_xfer, enq_xfer_win, enq_xfer_other, enq_xfer_tag0, xfer_noted;   /* the game's GX queueing, against P1's window and thread */
+} LS = { .perr_min = 1e9, .perr_max = -1e9 };
+static int g_trace; static unsigned g_trace_n, g_trace_skip;
+
+static void trace_cfg(void) {   /* PWR_ALBW_VR_TRACE=<n>: the order of P1, the restore and the game's GX commands: 600 events after the first n (1 = from the start) */
+    static int done; if (done) return; done = 1;
+    const char *e = getenv("PWR_ALBW_VR_TRACE"); const int v = e ? atoi(e) : 0;
+    g_trace = v > 0; g_trace_skip = v > 1 ? (unsigned)v : 0;
+}
+void vr_xr_trace(const char *what) {
+    trace_cfg();
+    if (!g_trace) return;
+    if (g_trace_skip) { g_trace_skip--; return; }
+    if (g_trace_n >= 600) return;
+    g_trace_n++;
+    fprintf(stderr, "vr: trace %u: %s (current id %u)\n", g_trace_n, what, g_cur_id);
+}
+uint32_t vr_label_current(void) { return g_cur_id; }
+
+static int ring_get(uint32_t id, vr_pose_t *o) {   /* pose_mx held */
+    if (!id || g_ring[id % RING_N].id != id) return 0;
+    *o = g_ring[id % RING_N]; return 1;
+}
+static void mat_quat(const double R[3][3], float q[4]) {
+    double tr = R[0][0] + R[1][1] + R[2][2], x, y, z, w;
+    if (tr > 0) { double s = sqrt(tr + 1.0) * 2; w = 0.25 * s; x = (R[2][1] - R[1][2]) / s; y = (R[0][2] - R[2][0]) / s; z = (R[1][0] - R[0][1]) / s; }
+    else if (R[0][0] > R[1][1] && R[0][0] > R[2][2]) { double s = sqrt(1.0 + R[0][0] - R[1][1] - R[2][2]) * 2; w = (R[2][1] - R[1][2]) / s; x = 0.25 * s; y = (R[0][1] + R[1][0]) / s; z = (R[0][2] + R[2][0]) / s; }
+    else if (R[1][1] > R[2][2]) { double s = sqrt(1.0 + R[1][1] - R[0][0] - R[2][2]) * 2; w = (R[0][2] - R[2][0]) / s; x = (R[0][1] + R[1][0]) / s; y = 0.25 * s; z = (R[1][2] + R[2][1]) / s; }
+    else { double s = sqrt(1.0 + R[2][2] - R[0][0] - R[1][1]) * 2; w = (R[1][0] - R[0][1]) / s; x = (R[0][2] + R[2][0]) / s; y = (R[1][2] + R[2][1]) / s; z = 0.25 * s; }
+    q[0] = (float)x; q[1] = (float)y; q[2] = (float)z; q[3] = (float)w;
+}
+
+/* PWR_ALBW_VR_FAKEPOSE=1 with PWR_ALBW_VR=3: a made-up head that turns about the reference head's middle. PWR_ALBW_VR_FAKESWEEP=<yaw amplitude deg>,<pitch min>,<pitch max>,<period s>
+   (default 60,-50,0,10: yaw sin(2 pi t / T), pitch between min and max with period 1.37 T, so the two never repeat together; yaw + is left, pitch - is down);
+   PWR_ALBW_VR_FAKEHOLD=<yaw>,<pitch> holds one head angle (screenshots). */
+static struct { int init, hold; double yaw_amp, pmin, pmax, period, hyaw, hpitch, t0; double last_yaw, last_pitch; } FK;
+static void fake_cfg(void) {
+    if (FK.init) return; FK.init = 1;
+    FK.yaw_amp = 60; FK.pmin = -50; FK.pmax = 0; FK.period = 10;
+    const char *e = getenv("PWR_ALBW_VR_FAKESWEEP");
+    if (e && *e) { double a, b, c, d; if (sscanf(e, "%lf,%lf,%lf,%lf", &a, &b, &c, &d) == 4 && d > 0.5) { FK.yaw_amp = a; FK.pmin = b; FK.pmax = c; FK.period = d; } }
+    e = getenv("PWR_ALBW_VR_FAKEHOLD");
+    if (e && *e) { double a, b; if (sscanf(e, "%lf,%lf", &a, &b) == 2) { FK.hold = 1; FK.hyaw = a; FK.hpitch = b; } }
+    FK.t0 = now_s();
+    if (FK.hold) vlog("fake head: held at yaw %.1f deg (+ left), pitch %.1f deg (- down) from the reference pose (PWR_ALBW_VR_FAKEHOLD)", FK.hyaw, FK.hpitch);
+    else vlog("fake head: sweeps yaw +-%.1f deg (period %.1f s), pitch %.1f .. %.1f deg (period %.1f s) (PWR_ALBW_VR_FAKESWEEP)", FK.yaw_amp, FK.period, FK.pmin, FK.pmax, FK.period * 1.37);
+}
+static void fake_pose(double now, vr_fixed_t *p) {
+    fake_cfg();
+    const double D2R = 3.14159265358979 / 180.0, t = now - FK.t0;
+    double yaw, pitch;
+    if (FK.hold) { yaw = FK.hyaw; pitch = FK.hpitch; }
+    else { yaw = FK.yaw_amp * sin(2 * 3.14159265358979 * t / FK.period); pitch = 0.5 * (FK.pmin + FK.pmax) + 0.5 * (FK.pmax - FK.pmin) * sin(2 * 3.14159265358979 * t / (FK.period * 1.37)); }
+    FK.last_yaw = yaw; FK.last_pitch = pitch;
+    const double cy = cos(yaw * D2R), sy = sin(yaw * D2R), cp = cos(pitch * D2R), sp = sin(pitch * D2R);
+    const double Ry[3][3] = { { cy, 0, sy }, { 0, 1, 0 }, { -sy, 0, cy } }, Rx[3][3] = { { 1, 0, 0 }, { 0, cp, -sp }, { 0, sp, cp } };
+    double Rr[3][3], A[3][3], R[3][3];
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Rr[i][j] = g_fx.centre_rot[i * 3 + j];
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) A[i][j] = Ry[i][0] * Rx[0][j] + Ry[i][1] * Rx[1][j] + Ry[i][2] * Rx[2][j];
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) R[i][j] = A[i][0] * Rr[0][j] + A[i][1] * Rr[1][j] + A[i][2] * Rr[2][j];
+    *p = g_fx;
+    float q[4]; mat_quat(R, q);
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) p->centre_rot[i * 3 + j] = (float)R[i][j];
+    for (int e = 0; e < 2; e++) {
+        double loc[3];   /* the eye's place in the reference head's frame, turned with the head */
+        for (int i = 0; i < 3; i++) loc[i] = Rr[0][i] * (g_fx.eye_pos[e][0] - g_fx.centre_pos[0]) + Rr[1][i] * (g_fx.eye_pos[e][1] - g_fx.centre_pos[1]) + Rr[2][i] * (g_fx.eye_pos[e][2] - g_fx.centre_pos[2]);
+        for (int i = 0; i < 3; i++) p->eye_pos[e][i] = g_fx.centre_pos[i] + (float)(R[i][0] * loc[0] + R[i][1] * loc[1] + R[i][2] * loc[2]);
+        for (int i = 0; i < 4; i++) p->eye_q[e][i] = q[i];
+    }
+    p->cant_deg = 0;
+}
+
+/* P1 (the game thread): the newest sample into the ring. 0 = no reference pose yet. */
+uint32_t vr_xr_pose_take(vr_pose_t *out) {
+    static unsigned last_seq, fake_seq, n; static int told;
+    trace_cfg(); predict_cfg();
+    if (!g_fx_ready) return 0;
+    const double now = now_s();
+    vr_pose_t s; memset(&s, 0, sizeof s);
+    unsigned seq = 0; int fixed = 0;
+    if (vr_xr_fake()) { fake_pose(now, &s.p); s.wall_sample = now; seq = ++fake_seq; }
+    else {
+        pthread_mutex_lock(&pose_mx);
+        if (g_latest.valid) { s.p = g_latest.p; s.wall_sample = g_latest.wall; s.xr_time = g_latest.xr_time; seq = g_latest.seq; }
+        else { s.p = g_fx; s.wall_sample = g_fx_t; fixed = 1; }
+        pthread_mutex_unlock(&pose_mx);
+    }
+    s.wall_p1 = now;
+    pthread_mutex_lock(&pose_mx);
+    s.id = g_ring_next++;
+    g_ring[s.id % RING_N] = s;
+    g_cur_id = s.id; g_p1_thread = pthread_self(); g_p1_thread_set = 1; g_p1_since++;
+    LS.take++; if (fixed) LS.take_fixed++; else if (seq == last_seq) LS.reuse++;
+    last_seq = seq;
+    const double age = (now - s.wall_sample) * 1000.0; LS.age_sum += age; if (age > LS.age_max) LS.age_max = age;
+    pthread_mutex_unlock(&pose_mx);
+    n++;
+    if (!told) { told = 1; vlog("pose ring: first pose id %u taken at P1 (%s; ring of %d; the views are located %.0f ms ahead of each XR frame's display time, PWR_ALBW_VR_PREDICT_MS)", s.id,
+                                 vr_xr_fake() ? "FAKEPOSE: made-up head, no OpenXR" : fixed ? "the reference pose: no live sample yet" : "a live sample", RING_N, g_predict_ms); }
+    if (vr_xr_fake() && (n <= 2 || n % 120 == 0)) vlog("fake head at id %u: yaw %.1f deg (+ left), pitch %.1f deg (- down)", s.id, FK.last_yaw, FK.last_pitch);
+    if (g_trace) { char b[64]; snprintf(b, sizeof b, "P1 takes pose id %u", s.id); vr_xr_trace(b); }
+    *out = s;
+    return s.id;
+}
+
+/* ---- the labels of the top screen's framebuffers: address -> the id of the display transfer that last filled it ---- */
+#define LBL_N 16
+static struct { uint32_t addr, id, d; } g_lbl[LBL_N];   /* d: the P1s between this transfer's queueing and the one before it */
+static pthread_mutex_t lbl_mx = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_pair_id;   /* the id of the pair the presenter is copying now (the release records it) */
+void vr_label_note_transfer(uint32_t out) {   /* the GX thread (or the game's own, inline) in pica_vk_display_transfer, scan lock held */
+    if (!vr_xr_live()) return;
+    const uint32_t tag = gsp_gx_tag() & 0xFFFFFFu, dd = gsp_gx_tag() >> 24;
+    pthread_mutex_lock(&lbl_mx);
+    int k = -1; static unsigned rr;
+    for (int i = 0; i < LBL_N; i++) if (g_lbl[i].addr == out) { k = i; break; }
+    if (k < 0) k = (int)(rr++ % LBL_N);
+    g_lbl[k].addr = out; g_lbl[k].id = tag; g_lbl[k].d = dd;
+    pthread_mutex_unlock(&lbl_mx);
+    pthread_mutex_lock(&pose_mx); LS.xfer_noted++; pthread_mutex_unlock(&pose_mx);
+    if (g_trace) { char b[96]; snprintf(b, sizeof b, "display transfer into %08x done: labelled with the tag %u", out, tag); vr_xr_trace(b); }
+}
+static uint32_t label_of(uint32_t addr, uint32_t *d) {
+    uint32_t id = 0;
+    pthread_mutex_lock(&lbl_mx);
+    for (int i = 0; i < LBL_N; i++) if (g_lbl[i].addr == addr) { id = g_lbl[i].id; *d = g_lbl[i].d; break; }
+    pthread_mutex_unlock(&lbl_mx);
+    return id;
+}
+/* The game thread (or the interrupt thread) queues a GX command; cur = the pose id current when the hook was entered (before it waited for room in the queue). Returns the tag
+   for the command's queue slot: the id, and for a top-screen display transfer also (high byte) how many P1s came since the previous such transfer. */
+uint32_t vr_label_enqueue(uint32_t type, int top_transfer, uint32_t cur) {
+    uint32_t tag = cur & 0xFFFFFFu;
+    if (type != 1 && !top_transfer) return tag;
+    pthread_mutex_lock(&pose_mx);
+    const int win = albw_vr3_window(), other = g_p1_thread_set && !pthread_equal(g_p1_thread, pthread_self());
+    if (type == 1) { LS.enq_list++; LS.enq_list_win += win; LS.enq_list_other += other; }
+    else { LS.enq_xfer++; LS.enq_xfer_win += win; LS.enq_xfer_other += other; if (!cur) LS.enq_xfer_tag0++; tag |= (g_p1_since > 255 ? 255u : g_p1_since) << 24; g_p1_since = 0; }
+    pthread_mutex_unlock(&pose_mx);
+    if (g_trace) { char b[96]; snprintf(b, sizeof b, "GX %s queued (P1 window %s, %s thread, tag %u, P1s since the last transfer %u)", type == 1 ? "command list" : "top-screen display transfer", win ? "open" : "closed", other ? "another" : "P1's", tag & 0xFFFFFFu, tag >> 24); vr_xr_trace(b); }
+    return tag;
+}
+
+/* a layer was (or, in FAKEPOSE, would have been) submitted with the label id: look it up in the ring and count. disp: the layer's XrTime (0 = FAKEPOSE) */
+static int layer_account(uint32_t id, long long disp, vr_pose_t *e) {
+    static uint32_t prev;
+    const double now = now_s();
+    pthread_mutex_lock(&pose_mx);
+    LS.lay_n++;
+    const int found = ring_get(id, e);
+    if (found) {
+        LS.lay_match++;
+        const double a = (now - e->wall_sample) * 1000.0, b = (now - e->wall_p1) * 1000.0;
+        LS.age_loc_sum += a; if (a > LS.age_loc_max) LS.age_loc_max = a;
+        LS.age_p1_sum += b; if (b > LS.age_p1_max) LS.age_p1_max = b;
+        if (disp && e->xr_time) { const double pe = (double)(disp - e->xr_time) / 1e6; LS.perr_sum += pe; LS.perr_n++; if (pe < LS.perr_min) LS.perr_min = pe; if (pe > LS.perr_max) LS.perr_max = pe; }
+    } else LS.lay_miss++;
+    if (id == prev) LS.lay_repeat++; else if (prev && id > prev + 1) LS.lay_gap += id - prev - 1;
+    prev = id;
+    pthread_mutex_unlock(&pose_mx);
+    return found;
+}
+static void label_stats_print(const char *who, double secs) {
+    pthread_mutex_lock(&pose_mx);
+    const unsigned tk = LS.take;
+    vlog("labels (%s, %.1f s): pairs seen by the presenter: clean (same id on both eyes, one P1 then the two transfers) %u, different ids %u (skipped), same id but a P1 missing or extra around the transfers %u (skipped), unlabelled while posed %u (skipped), before the VR camera was live %u (copied, no label)",
+         who, secs, LS.pair_ok, LS.pair_lr, LS.pair_unclean, LS.pair_none, LS.pair_unposed);
+    vlog("labels: layers %u: label found in the ring %u (%.1f%%), not found %u (used the last labelled views instead %u); repeated the layer before %u; ids never shown %u",
+         LS.lay_n, LS.lay_match, LS.lay_n ? 100.0 * LS.lay_match / LS.lay_n : 0.0, LS.lay_miss, LS.lay_fallback, LS.lay_repeat, LS.lay_gap);
+    vlog("pose age at submit (ms, avg/max): since located %.1f/%.1f, since P1 (the game began that frame) %.1f/%.1f; display time of the layer minus the time its pose was predicted for (ms, avg [min..max]): %.1f [%.1f..%.1f] (%u layers)",
+         LS.lay_match ? LS.age_loc_sum / LS.lay_match : 0.0, LS.age_loc_max, LS.lay_match ? LS.age_p1_sum / LS.lay_match : 0.0, LS.age_p1_max,
+         LS.perr_n ? LS.perr_sum / LS.perr_n : 0.0, LS.perr_n ? LS.perr_min : 0.0, LS.perr_n ? LS.perr_max : 0.0, LS.perr_n);
+    vlog("poses: %u taken at P1 (%u the reference pose, no live sample yet; %u the same sample as the P1 before), sample age at P1 avg %.1f max %.1f ms; located %u ok, %u not valid, %u fields of view moved from the reference",
+         tk, LS.take_fixed, LS.reuse, tk ? LS.age_sum / tk : 0.0, LS.age_max, LS.loc_ok, LS.loc_bad, LS.fov_dev);
+    vlog("order: command lists queued %u (inside P1's window %u, on another thread %u), top-screen display transfers queued %u (inside the window %u, another thread %u, with no pose id yet %u), labelled by the GX side %u",
+         LS.enq_list, LS.enq_list_win, LS.enq_list_other, LS.enq_xfer, LS.enq_xfer_win, LS.enq_xfer_other, LS.enq_xfer_tag0, LS.xfer_noted);
+    memset(&LS, 0, sizeof LS); LS.perr_min = 1e9; LS.perr_max = -1e9;
+    pthread_mutex_unlock(&pose_mx);
+}
+
+int vr_xr_label_pair(uint32_t aL, uint32_t aR) {
+    static unsigned n; static double t_last;
+    uint32_t dl = 0, dr = 0;
+    const uint32_t l = label_of(aL, &dl), r = label_of(aR, &dr);
+    const int posed = albw_vr2_on();
+    int go = 1;
+    pthread_mutex_lock(&pose_mx);
+    if (!posed) { LS.pair_unposed++; g_pair_id = 0; }
+    else if (!l || !r) { LS.pair_none++; go = 0; }
+    else if (l != r) { LS.pair_lr++; go = 0; }
+    else if (dl + dr != 1) { LS.pair_unclean++; go = 0; }   /* the same id, but not one P1 then both transfers: a P1 (another pose) came in between, or none, so the pictures may mix two poses */
+    else { LS.pair_ok++; g_pair_id = l; }
+    pthread_mutex_unlock(&pose_mx);
+    if (!go) vr_xr_pic_skip(VR_SKIP_LABEL);
+    if (g_trace) { char b[96]; snprintf(b, sizeof b, "presenter: eye framebuffers %08x/%08x carry ids %u/%u (P1s before the transfers %u/%u): %s", aL, aR, l, r, dl, dr, go ? "copied" : "skipped"); vr_xr_trace(b); }
+    if (vr_xr_fake()) {   /* no OpenXR: the pair stands for the layer that would be submitted */
+        vr_pose_t e;
+        if (go && l) layer_account(l, 0, &e);
+        if (++n % 300 == 0) { const double t = now_s(); label_stats_print("FAKEPOSE, per 300 presented frames", t_last ? t - t_last : 0.0); t_last = t; }
+    }
+    return go;
 }
 
 /* ---------------- loading the runtime ---------------- */
@@ -226,7 +546,10 @@ int vr_xr_init(void) {
     if (!vr_xr_enabled()) return -1;
     if (g_active) return 0;
     list_switches();
-    vlog("PWR_ALBW_VR on: starting the OpenXR host (stage 1: session, the game's eye images on quad layers); PWR_ALBW_VR_IGNORE_VKMAX=%s",
+    vlog("PWR_ALBW_VR=%d: starting the OpenXR host (%s); PWR_ALBW_VR_IGNORE_VKMAX=%s", vr_xr_stage(),
+         vr_xr_stage() >= 3 ? "stage 2b: session, the game drawn for the live head pose (a pose ring, every picture labelled with the pose it was drawn for), projection layer submitted with the labelled poses"
+                            : vr_xr_stage() >= 2 ? "stage 2a: session, the game drawn for the headset's own views and fields of view, head pose fixed at first focus, projection layer"
+                            : "stage 1: session, the game's eye images on quad layers",
          getenv("PWR_ALBW_VR_IGNORE_VKMAX") && !strcmp(getenv("PWR_ALBW_VR_IGNORE_VKMAX"), "1") ? "1 (on)" : "off");
     if (!g_loaded) { if (load_runtime() || load_global_procs()) { vlog("init: FAILED: no OpenXR runtime; the game continues flat"); return -1; } g_loaded = 1; }
     uint32_t ne = 0; int have = 0;
@@ -352,8 +675,9 @@ static struct {
     int made, dead, released_once[2]; double made_t;   /* under xr_queue_lock */
     int pose_ok, pose_fallback; XrPosef pose; double pose_t0;   /* XR thread */
     int offered_logged, first_layers_logged;
+    uint32_t label_id;   /* under xr_queue_lock: the pose id of the pair released last (0: unlabelled) */
     pthread_mutex_t mx;   /* the counters below */
-    unsigned copies[2], skips[VR_SKIP_N], layer_frames, releases_total, layer_total;
+    unsigned copies[2], skips[VR_SKIP_N], layer_frames, releases_total, layer_total, proj_frames, proj_total;
     double iw_sum, iw_max; unsigned iw_n;
     double xw_sum, xw_max, fw_sum, fw_max; unsigned xw_n, fw_n, fw_to;   /* main thread: xr_queue_lock wait; release fence wait */
     double tm[3][3];   /* XR thread: sum, max, count of xrWaitFrame, xrBeginFrame, xrEndFrame (the call itself, ms) */
@@ -503,14 +827,16 @@ int vr_xr_pic_acquire(uint32_t w, uint32_t h, VkImage out[2]) {   /* main thread
 
 void vr_xr_pic_release(void) {   /* main thread, after the submit and the fence wait */
     xq_lock_timed();
+    int nrel = 0;
     for (int e = 0; e < 2 && P.made; e++) {
         if (P.st[e] != 2) continue;
         XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO };
         XrResult r = xrReleaseSwapchainImage(P.sc[e], &ri);
         if (r != XR_SUCCESS) { pic_kill_locked(e ? "xrReleaseSwapchainImage(1)" : "xrReleaseSwapchainImage(0)", r); break; }
-        P.st[e] = 0; P.released_once[e] = 1;
+        P.st[e] = 0; P.released_once[e] = 1; nrel++;
         pthread_mutex_lock(&P.mx); P.copies[e]++; P.releases_total++; pthread_mutex_unlock(&P.mx);
     }
+    if (nrel == 2) P.label_id = g_pair_id;   /* the label travels with the images: the XR thread builds its layer under this same lock, from the last pair released */
     xqh_unlock();
 }
 
@@ -558,15 +884,78 @@ static int pic_build_layers(XrCompositionLayerQuad quads[2], const XrComposition
     return 2;
 }
 
+/* xr_queue_lock held. Stage 2a: one projection layer, the two eye images with the fixed poses and the fields of view the game was drawn
+   for (vr_xr_fixed: the same numbers the hooks use, constant since they were published). 1 = built; 0 = not yet (quads instead). */
+static int pic_build_proj(XrCompositionLayerProjection *pl, XrCompositionLayerProjectionView pv[2], const XrCompositionLayerBaseHeader *lp[1], XrTime disp) {
+    if (vr_xr_stage() < 2 || !g_fx_ready || P.dead || !P.made || !P.released_once[0] || !P.released_once[1]) return 0;
+    if (now_s() - g_fx_t < 1.0) return 0;                 /* the game has been drawing with the fixed values for 1 s: no image from before is left */
+    if (now_s() - P.made_t < 1.0) return 0;               /* SteamVR first-layer delay */
+    const vr_fixed_t *src = &g_fx;
+    static vr_pose_t lab, last_lab; static int have_last;   /* XR thread only */
+    if (vr_xr_live()) {   /* stage 2b: the poses and fields of view of the label of the pair released last, never the current pose */
+        const uint32_t id = P.label_id;
+        if (!id) return 0;   /* nothing labelled has been released yet (the VR camera was not live): the quads */
+        if (layer_account(id, (long long)disp, &lab)) { last_lab = lab; have_last = 1; src = &lab.p; }
+        else if (have_last) { pthread_mutex_lock(&pose_mx); LS.lay_fallback++; pthread_mutex_unlock(&pose_mx); src = &last_lab.p; }   /* the ring has moved on: repeat the last labelled views, counted */
+        else return 0;
+    }
+    memset(pl, 0, sizeof *pl);
+    pl->type = XR_TYPE_COMPOSITION_LAYER_PROJECTION; pl->space = g_space; pl->viewCount = 2; pl->views = pv;
+    for (int e = 0; e < 2; e++) {
+        XrCompositionLayerProjectionView *v = &pv[e]; memset(v, 0, sizeof *v);
+        v->type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+        v->pose.position.x = src->eye_pos[e][0]; v->pose.position.y = src->eye_pos[e][1]; v->pose.position.z = src->eye_pos[e][2];
+        v->pose.orientation.x = src->eye_q[e][0]; v->pose.orientation.y = src->eye_q[e][1]; v->pose.orientation.z = src->eye_q[e][2]; v->pose.orientation.w = src->eye_q[e][3];
+        v->fov.angleLeft = (float)atan(src->tan_render[e][0]); v->fov.angleRight = (float)atan(src->tan_render[e][1]);
+        v->fov.angleUp = (float)atan(src->tan_render[e][2]); v->fov.angleDown = (float)atan(src->tan_render[e][3]);
+        v->subImage.swapchain = P.sc[P.swapeyes ? 1 - e : e];
+        v->subImage.imageRect.offset.x = 0; v->subImage.imageRect.offset.y = 0;
+        v->subImage.imageRect.extent.width = (int32_t)P.w; v->subImage.imageRect.extent.height = (int32_t)P.h; v->subImage.imageArrayIndex = 0;
+    }
+    lp[0] = (const XrCompositionLayerBaseHeader *)pl;
+    return 1;
+}
+
 /* ---------------- the XR thread ---------------- */
 static const char *state_name(int s) {
     static const char *n[] = { "UNKNOWN", "IDLE", "READY", "SYNCHRONIZED", "VISIBLE", "FOCUSED", "STOPPING", "LOSS_PENDING", "EXITING" };
     return s >= 0 && s <= 8 ? n[s] : "?";
 }
 
+/* XR thread, stage 2b: the views for a time a little beyond this XR frame's display time (predict_cfg: why), published as the newest sample the game's P1 may take */
+static void publish_views(XrTime disp) {
+    static unsigned seq; static int told_bad;
+    predict_cfg();
+    XrViewLocateInfo vli = { XR_TYPE_VIEW_LOCATE_INFO }; vli.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    vli.displayTime = disp + (XrTime)(g_predict_ms * 1e6); vli.space = g_space;
+    XrViewState vs = { XR_TYPE_VIEW_STATE }; XrView views[2] = { { XR_TYPE_VIEW }, { XR_TYPE_VIEW } }; uint32_t nv = 0;
+    const double t_loc = now_s();
+    XrResult lr = xrLocateViews(g_sess, &vli, &vs, 2, &nv, views);
+    const XrViewStateFlags need = XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
+    if (!XR_SUCCEEDED(lr) || nv != 2 || (vs.viewStateFlags & need) != need) {
+        pthread_mutex_lock(&pose_mx); LS.loc_bad++; pthread_mutex_unlock(&pose_mx);
+        if (!told_bad++) vlog("stage 2b: xrLocateViews not valid (%s, %u views, flags 0x%x); the game keeps the last sample", rs(lr), nv, (unsigned)vs.viewStateFlags);
+        return;
+    }
+    vr_fixed_t f; memset(&f, 0, sizeof f);
+    for (int e = 0; e < 2; e++) {
+        f.eye_pos[e][0] = views[e].pose.position.x; f.eye_pos[e][1] = views[e].pose.position.y; f.eye_pos[e][2] = views[e].pose.position.z;
+        f.eye_q[e][0] = views[e].pose.orientation.x; f.eye_q[e][1] = views[e].pose.orientation.y; f.eye_q[e][2] = views[e].pose.orientation.z; f.eye_q[e][3] = views[e].pose.orientation.w;
+        f.tan_hmd[e][0] = tanf(views[e].fov.angleLeft); f.tan_hmd[e][1] = tanf(views[e].fov.angleRight);
+        f.tan_hmd[e][2] = tanf(views[e].fov.angleUp); f.tan_hmd[e][3] = tanf(views[e].fov.angleDown);
+    }
+    pose_derive(&f, NULL);
+    int dev = 0;
+    for (int e = 0; e < 2; e++) for (int i = 0; i < 4; i++) { if (fabsf(f.tan_hmd[e][i] - g_fx.tan_hmd[e][i]) > 2e-3f) dev = 1; f.tan_render[e][i] = g_fx.tan_render[e][i]; }   /* the game was told the reference field: that is what the layer says */
+    pthread_mutex_lock(&pose_mx);
+    g_latest.valid = 1; g_latest.seq = ++seq; g_latest.wall = t_loc; g_latest.xr_time = (long long)vli.displayTime; g_latest.p = f;
+    LS.loc_ok++; LS.fov_dev += dev;
+    pthread_mutex_unlock(&pose_mx);
+}
+
 static void *xr_thread(void *arg) {
     (void)arg;
-    int running = 0, done = 0, exit_asked = 0, fails = 0, first_end = 0;
+    int running = 0, done = 0, exit_asked = 0, fails = 0, first_end = 0, focused = 0, latch_tries = 0, proj_logged = 0; double focus_t = 0;
     unsigned xr_frames = 0, xr_total = 0; double period_hz = 0, last_log = now_s(), stop_t = 0;
     unsigned last_game = g_gsp_top_swaps, last_pres = g_vid_presented;
     pic_cfg();
@@ -584,6 +973,7 @@ static void *xr_thread(void *arg) {
             if (ev.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
                 const XrEventDataSessionStateChanged *c = (const XrEventDataSessionStateChanged *)&ev;
                 vlog("session state -> %s (%d)", state_name((int)c->state), (int)c->state);
+                if (c->state == XR_SESSION_STATE_FOCUSED && !focused) { focused = 1; focus_t = now_s(); }
                 if (c->state == XR_SESSION_STATE_READY) {
                     XrSessionBeginInfo bi = { XR_TYPE_SESSION_BEGIN_INFO }; bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                     xq_lock(); XrResult r = xrBeginSession(g_sess, &bi); xq_unlock();
@@ -611,14 +1001,38 @@ static void *xr_thread(void *arg) {
             if (XR_SUCCEEDED(r)) {
                 XrFrameEndInfo ei = { XR_TYPE_FRAME_END_INFO }; ei.displayTime = fs.predictedDisplayTime; ei.environmentBlendMode = g_blend; ei.layerCount = 0; ei.layers = NULL;
                 XrCompositionLayerQuad quads[2]; const XrCompositionLayerBaseHeader *lp[2];
-                int nl = 0;
+                XrCompositionLayerProjection proj; XrCompositionLayerProjectionView pv[2];
+                int nl = 0, is_proj = 0;
+                if (vr_xr_stage() >= 2 && focused && !g_fx_ready && !g_fx_failed) {   /* the fixed head pose: once, the first valid views after FOCUSED */
+                    XrViewLocateInfo vli = { XR_TYPE_VIEW_LOCATE_INFO }; vli.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+                    vli.displayTime = fs.predictedDisplayTime; vli.space = g_space;
+                    XrViewState vs = { XR_TYPE_VIEW_STATE }; XrView views[2] = { { XR_TYPE_VIEW }, { XR_TYPE_VIEW } }; uint32_t nv = 0;
+                    XrResult lr = xrLocateViews(g_sess, &vli, &vs, 2, &nv, views);
+                    const XrViewStateFlags need = XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
+                    if (XR_SUCCEEDED(lr) && nv == 2 && (vs.viewStateFlags & need) == need) {
+                        vr_fixed_t f; memset(&f, 0, sizeof f);
+                        for (int e = 0; e < 2; e++) {
+                            f.eye_pos[e][0] = views[e].pose.position.x; f.eye_pos[e][1] = views[e].pose.position.y; f.eye_pos[e][2] = views[e].pose.position.z;
+                            f.eye_q[e][0] = views[e].pose.orientation.x; f.eye_q[e][1] = views[e].pose.orientation.y; f.eye_q[e][2] = views[e].pose.orientation.z; f.eye_q[e][3] = views[e].pose.orientation.w;
+                            f.tan_hmd[e][0] = tanf(views[e].fov.angleLeft); f.tan_hmd[e][1] = tanf(views[e].fov.angleRight);
+                            f.tan_hmd[e][2] = tanf(views[e].fov.angleUp); f.tan_hmd[e][3] = tanf(views[e].fov.angleDown);
+                        }
+                        if (f.tan_hmd[0][1] - f.tan_hmd[0][0] > 0.1f && f.tan_hmd[0][2] - f.tan_hmd[0][3] > 0.1f && f.tan_hmd[1][1] - f.tan_hmd[1][0] > 0.1f && f.tan_hmd[1][2] - f.tan_hmd[1][3] > 0.1f)
+                            fixed_finish(&f);
+                        else { g_fx_failed = 1; vlog("stage 2: FAILED: the views' fields of view are empty or inverted (%.3f %.3f %.3f %.3f); stage 1 only", f.tan_hmd[0][0], f.tan_hmd[0][1], f.tan_hmd[0][2], f.tan_hmd[0][3]); }
+                    } else if (++latch_tries == 1 || latch_tries % 120 == 0)
+                        vlog("stage 2: waiting for valid views after FOCUSED: xrLocateViews %s, %u views, flags 0x%x (try %d)", rs(lr), nv, (unsigned)vs.viewStateFlags, latch_tries);
+                    if (!g_fx_ready && !g_fx_failed && now_s() - focus_t > 10.0) { g_fx_failed = 1; vlog("stage 2: FAILED: no valid views within 10 s of FOCUSED; the game stays as in stage 1 (quads)"); }
+                }
+                if (vr_xr_live() && g_fx_ready) publish_views(fs.predictedDisplayTime);   /* stage 2b: the newest views for the game's next P1 */
                 xq_lock();   /* the swapchains change only under this lock */
                 if (P.made && !P.dead && P.released_once[0] && P.released_once[1]) pic_latch_pose(fs.predictedDisplayTime);
-                nl = pic_build_layers(quads, lp);
+                if (pic_build_proj(&proj, pv, lp, fs.predictedDisplayTime)) { nl = 1; is_proj = 1; } else nl = pic_build_layers(quads, lp);
                 if (nl) { ei.layerCount = (uint32_t)nl; ei.layers = lp; }
                 double te1 = now_s(); r = xrEndFrame(g_sess, &ei); double te2 = now_s();
                 if (nl && XR_SUCCEEDED(r)) {
-                    pthread_mutex_lock(&P.mx); P.layer_frames++; P.layer_total++; pthread_mutex_unlock(&P.mx);
+                    pthread_mutex_lock(&P.mx); P.layer_frames++; P.layer_total++; if (is_proj) { P.proj_frames++; P.proj_total++; } pthread_mutex_unlock(&P.mx);
+                    if (is_proj && !proj_logged) { proj_logged = 1; vlog("first frame with a PROJECTION layer submitted (2 views, %ux%u each, the fixed poses and fields of view above)", P.w, P.h); }
                     if (!P.first_layers_logged) { P.first_layers_logged = 1; vlog("first frame with %d quad layer(s) submitted (%s)", nl, P.swapeyes ? "eyes swapped" : "normal"); }
                 }
                 xq_unlock();
@@ -637,23 +1051,24 @@ static void *xr_thread(void *arg) {
         if (xr_frames >= 300) {   /* once every 300 XR frames */
             double t = now_s();
             unsigned g = g_gsp_top_swaps, p = g_vid_presented;
-            unsigned cp[2], sk[VR_SKIP_N], lf, iwn, xwn, fwn, fwt; double iws, iwm, xws, xwm, fws, fwm;
+            unsigned cp[2], sk[VR_SKIP_N], lf, pf, iwn, xwn, fwn, fwt; double iws, iwm, xws, xwm, fws, fwm;
             pthread_mutex_lock(&P.mx);
-            cp[0] = P.copies[0]; cp[1] = P.copies[1]; memcpy(sk, P.skips, sizeof sk); lf = P.layer_frames; iwn = P.iw_n; iws = P.iw_sum; iwm = P.iw_max;
+            cp[0] = P.copies[0]; cp[1] = P.copies[1]; memcpy(sk, P.skips, sizeof sk); lf = P.layer_frames; pf = P.proj_frames; iwn = P.iw_n; iws = P.iw_sum; iwm = P.iw_max;
             xws = P.xw_sum; xwm = P.xw_max; xwn = P.xw_n; fws = P.fw_sum; fwm = P.fw_max; fwn = P.fw_n; fwt = P.fw_to;
             P.xw_sum = P.xw_max = P.fw_sum = P.fw_max = 0; P.xw_n = P.fw_n = P.fw_to = 0; P.iw_n = 0; P.iw_sum = P.iw_max = 0;
-            memset(P.copies, 0, sizeof P.copies); memset(P.skips, 0, sizeof P.skips); P.layer_frames = 0;
+            memset(P.copies, 0, sizeof P.copies); memset(P.skips, 0, sizeof P.skips); P.layer_frames = 0; P.proj_frames = 0;
             pthread_mutex_unlock(&P.mx);
-            vlog("stats: %u XR frames in %.2f s (%.1f/s, headset %.1f Hz, %u with quad layers); game: %u frames presented by the window, %u top-screen swaps; "
-                 "eye pairs copied to XR %u/%u (released), skipped: no-left %u no-right %u wait-timeout %u acquire-fail %u size %u%s",
-                 xr_frames, t - last_log, (t - last_log) > 0 ? xr_frames / (t - last_log) : 0.0, period_hz, lf, p - last_pres, g - last_game, cp[0], cp[1],
-                 sk[VR_SKIP_NO_HIRES_L], sk[VR_SKIP_NO_HIRES_R], sk[VR_SKIP_WAIT_TIMEOUT], sk[VR_SKIP_ACQUIRE_FAIL], sk[VR_SKIP_SIZE], P.dead ? " [picture path DISABLED]" : "");
+            vlog("stats: %u XR frames in %.2f s (%.1f/s, headset %.1f Hz, %u with layers, %u of them projection layers); game: %u frames presented by the window, %u top-screen swaps; "
+                 "eye pairs copied to XR %u/%u (released), skipped: no-left %u no-right %u wait-timeout %u acquire-fail %u size %u label %u%s",
+                 xr_frames, t - last_log, (t - last_log) > 0 ? xr_frames / (t - last_log) : 0.0, period_hz, lf, pf, p - last_pres, g - last_game, cp[0], cp[1],
+                 sk[VR_SKIP_NO_HIRES_L], sk[VR_SKIP_NO_HIRES_R], sk[VR_SKIP_WAIT_TIMEOUT], sk[VR_SKIP_ACQUIRE_FAIL], sk[VR_SKIP_SIZE], sk[VR_SKIP_LABEL], P.dead ? " [picture path DISABLED]" : "");
             vlog("waits (ms, avg/max): xrWaitFrame %.3f/%.3f, xrBeginFrame %.3f/%.3f, xrEndFrame %.3f/%.3f | main thread: xr_queue_lock %.3f/%.3f (%u), "
                  "swapchain image wait %.3f/%.3f (%u), release fence wait %.3f/%.3f (%u, %u timeouts)",
                  P.tm[0][2] ? P.tm[0][0] / P.tm[0][2] : 0.0, P.tm[0][1], P.tm[1][2] ? P.tm[1][0] / P.tm[1][2] : 0.0, P.tm[1][1],
                  P.tm[2][2] ? P.tm[2][0] / P.tm[2][2] : 0.0, P.tm[2][1], xwn ? xws / xwn : 0.0, xwm, xwn, iwn ? iws / iwn : 0.0, iwm, iwn,
                  fwn ? fws / fwn : 0.0, fwm, fwn, fwt);
             memset(P.tm, 0, sizeof P.tm);
+            if (vr_xr_live()) label_stats_print("OpenXR, per 300 XR frames", t - last_log);
             xr_frames = 0; last_game = g; last_pres = p; last_log = t;
         }
     }

@@ -2056,6 +2056,7 @@ static int xr_pic_frame(const ScreenSource *top, const Img *l, const Img *r) {
     if (!r) vr_xr_pic_skip(VR_SKIP_NO_HIRES_R);
     if (!l || !r) return 0;
     if (l->w != r->w || l->h != r->h) { vr_xr_pic_skip(VR_SKIP_SIZE); return 0; }
+    if (vr_xr_live() && !vr_xr_label_pair(top->addr, top->right)) return 0;   /* stage 2b: only a pair whose two eyes were drawn for the same head pose; the headset repeats the last one otherwise */
     VkImage out[2];
     if (vr_xr_pic_acquire(l->w, l->h, out)) return 0;
     xr_pic_copy(l, out[0]); xr_pic_copy(r, out[1]);
@@ -2936,6 +2937,7 @@ int video_frame(void) {
         const Img *sr = NULL;
         if (stereo_mode && top.right) { ScreenSource r = top; r.addr = top.right; sr = hi_screen(2, &r, TOP_W); }
         if (vr_xr_pic_enabled()) xr_pic = xr_pic_frame(&top, st, stereo_mode && top.right ? sr : NULL);   /* before the stand-ins below: only real per-eye images */
+        else if (vr_xr_live() && vr_xr_fake() && stereo_mode && top.right) vr_xr_label_pair(top.addr, top.right);   /* PWR_ALBW_VR_FAKEPOSE: no swapchains; the pair's labels are checked and counted all the same */
         if (!st) st = &tex_top; if (!sb) sb = &tex_bot;
         if (!sr) sr = st;
         const Img *sbeams = single && need_bottom ? beam_slots(sb) : sb;   /* R held: the beam slots before it (outside the passes) */

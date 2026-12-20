@@ -2415,6 +2415,7 @@ int pica_vk_display_transfer(uint32_t in, uint32_t out, uint32_t in_dim, uint32_
     scan_used[sc] = r == VK_SUCCESS;
     if (r) rb_pending[sc] = 0;
     scans[k].valid = r == VK_SUCCESS;
+    if (r == VK_SUCCESS && oh == 400) { extern void vr_label_note_transfer(uint32_t out); vr_label_note_transfer(out); }   /* PWR_ALBW_VR=3: the top screen's picture carries the pose id its commands were tagged with (vr_xr.c) */
     pthread_mutex_unlock(&scan_lock);
     return r == VK_SUCCESS;
 }

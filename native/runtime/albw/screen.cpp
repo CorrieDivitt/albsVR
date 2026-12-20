@@ -1535,6 +1535,35 @@ bool TurnedProjection(uint32_t a) {   // a world camera's projection at the 3DS'
     return Fs(rd32(a)) == 0.f && Fs(rd32(a + 0x14)) == 0.f && p01 > 0.f && p10 < 0.f && std::fabs(p01 / -p10 - 400.f / 240.f) < .01f;
 }
 std::atomic<uint32_t> culling_widened{0};
+// Stage 2a of the OpenXR host (vr_camera.cpp): the headset's fields of view per eye (tangents left, right, up, down), the eye of the draw in hand
+extern "C" int albw_vr2_on(void);
+extern "C" int albw_vr2_eye(void);
+extern "C" int albw_vr2_tangents(int eye, float t[4], int culling);
+extern "C" void albw_vr2_note_frustum(int eye, const float game[4], const float wrote[4], float near_plane);
+extern "C" void albw_vr2_note_frustum_skip(void);
+extern "C" void albw_vr2_note_cull(const float left[4], const float right[4]);
+extern "C" float albw_vr2_world_cot(void);
+// The culling's two projections (r1 the left eye's, r2 the right's) as 5:3 world projections made from the headset's fields (copies below the
+// stack, as WidenCulling's; the depth rows kept): row 0 (0, 2 / (u - d), (u + d) / (u - d), 0), row 1 (-2 / (r - l), 0, -(r + l) / (r - l), 0), the 3DS's
+// turned form (the near plane cancels). The field is the rendered one widened about its middle (PWR_ALBW_VR_CULL_MARGIN). true: done.
+bool VrCulling(CPU* c) {
+    if (!albw_vr2_on() || !TurnedProjection(c->r[1]) || !TurnedProjection(c->r[2])) return false;
+    const float cot = albw_vr2_world_cot();   // the world camera's own: another camera's (layer 1: a narrower field) is left as the game made it
+    if (!(cot > 0.f) || std::fabs(Fs(rd32(c->r[1] + 4)) - cot) > .02f * cot || std::fabs(Fs(rd32(c->r[2] + 4)) - cot) > .02f * cot) return false;
+    float t[2][4];
+    if (!albw_vr2_tangents(0, t[0], 1) || !albw_vr2_tangents(1, t[1], 1)) return false;
+    uint32_t copy = (c->r[13] - 0x400u) & ~15u;
+    for (int m = 1; m <= 2; m++, copy += 64) {
+        const float* f = t[m - 1];   // r1 = left (0x12FC20's target 0), r2 = right
+        for (uint32_t i = 0; i < 64; i += 4) wr32(copy + i, rd32(c->r[m] + i));
+        const float vu = f[2] - f[3], hw = f[1] - f[0];
+        wr32(copy + 0x04, Ws(2.f / vu)); wr32(copy + 0x08, Ws((f[2] + f[3]) / vu));
+        wr32(copy + 0x10, Ws(-2.f / hw)); wr32(copy + 0x18, Ws(-(f[1] + f[0]) / hw));
+        c->r[m] = copy;
+    }
+    albw_vr2_note_cull(t[0], t[1]);
+    return true;
+}
 // the world camera as the game last culled with it: its place and the way back from what it looks at (r3: its turned
 // axes and its place, 3 x 4), and how many times it was seen (neighbours.cpp; on the game's thread, as that)
 float world_cam[6];
@@ -1555,6 +1584,7 @@ void WidenCulling(CPU* c) {
             world_view_cot = Fs(rd32(c->r[1] + 4));
         }
     }
+    if (VrCulling(c)) return;   // stage 2a: the headset's fields (the zoom and widescreen are off then: the 3DS view is forced)
     if (!(across > 1.f) || !TurnedProjection(c->r[1]) || !TurnedProjection(c->r[2])) return;
     const float k = 1.f / (across * 1.04f), kv = up > 1.f ? 1.f / (up * 1.04f) : 1.f;
     uint32_t copy = (c->r[13] - 0x400u) & ~15u;
@@ -1582,6 +1612,24 @@ void WidenCulling(CPU* c) {
 // ~170 against ~200, 2026-12-08.)
 const GameAddr kSetFrustum{0x494EAC}, kBuildProjection{0x57EFC0};
 bool wide_camera_test = false;
+// Stage 2a: at 0x494EAC (where the frustum is stored; 0x57EFC0 builds the projection from what is stored, and takes no s0-s3) a 5:3 frustum of a
+// draw of one of the eyes (the target of the last 0x12FC20: 0 left, 1 right) becomes that eye's rendered field of the headset, at the same near plane.
+bool VrFrustum(CPU* c) {
+    if (!albw_vr2_on()) return false;
+    const int eye = albw_vr2_eye();
+    float tn[4];
+    if (eye < 0 || !albw_vr2_tangents(eye, tn, 0)) return false;
+    const float t = Fs(c->s[0]), b = Fs(c->s[1]), l = Fs(c->s[2]), r = Fs(c->s[3]), native = 400.f / 240.f;
+    if (!(t - b > 0.f) || !(r - l > 0.f) || std::fabs((r - l) / (t - b) - native) > .01f) { albw_vr2_note_frustum_skip(); return false; }
+    const uint32_t obj = c->r[0];
+    if (obj < 0x00100000u || !k_region_state(obj + 0x94)) { albw_vr2_note_frustum_skip(); return false; }
+    const float nearp = Fs(rd32(obj + 0x94));   // 0x57EFC0 reads the near plane here
+    if (!(nearp > 1e-4f && nearp < 100.f)) { albw_vr2_note_frustum_skip(); return false; }
+    const float game[4] = {t, b, l, r}, wrote[4] = {nearp * tn[2], nearp * tn[3], nearp * tn[0], nearp * tn[1]};
+    c->s[0] = Ws(wrote[0]); c->s[1] = Ws(wrote[1]); c->s[2] = Ws(wrote[2]); c->s[3] = Ws(wrote[3]);
+    albw_vr2_note_frustum(eye, game, wrote, nearp);
+    return true;
+}
 void FrustumHook(CPU* c) {
     const float zf = ZoomFactor(), g = wide_camera_test ? WideGain() : 1.f, native = 400.f / 240.f;
     if (zf == 1.f && g == 1.f) return;
@@ -1593,6 +1641,7 @@ void FrustumHook(CPU* c) {
     c->s[2] = Ws(mid - half);
     c->s[3] = Ws(mid + half);
 }
+void FrustumSetHook(CPU* c) { if (!VrFrustum(c)) FrustumHook(c); }
 }  // namespace
 // neighbours.cpp: the world camera's place (3) and the way back from what it looks at (3), and how many times it was seen
 extern "C" unsigned albw_world_camera(float out[6]) {
@@ -1630,7 +1679,7 @@ extern "C" void albw_sm3dl_fixes_install(void) {
     }
     const char* on = std::getenv("PWR_ALBW_WIDE_CAMERA");
     wide_camera_test = on && *on == '1';
-    rt_add_call_hook(kSetFrustum, FrustumHook);
+    rt_add_call_hook(kSetFrustum, FrustumSetHook);   // (stage 2a's per-eye field first, else the zoom)
     rt_add_call_hook(kBuildProjection, FrustumHook);
     std::fprintf(stderr, "albw: the world camera's frustum hooked for the camera zoom (0x%06X, 0x%06X)%s\n", static_cast<uint32_t>(kSetFrustum),
                  static_cast<uint32_t>(kBuildProjection),

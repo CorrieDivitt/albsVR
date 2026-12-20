@@ -259,13 +259,13 @@ extern "C" int albw_settings_aspect_4_3(void) {
 // main.c, once the settings are read: 3DS mode when the player's setting has it. Published again as played
 // (PlayerSettings::AsPlayed: the 3DS's 5:3 view); main.c then gives video.c the two screens. The player's own settings
 // stay as they are, and are saved as they are; the video and texture settings apply as usual.
-extern "C" int vr_xr_enabled(void);   // vr_xr.c: PWR_ALBW_VR is 1 or more
+extern "C" int vr_xr_world(void);   // vr_xr.c: PWR_ALBW_VR is 1 or more, or PWR_ALBW_VR_FAKEPOSE=1 (the VR presentation)
 extern "C" int albw_original_3ds_start(void) {
     auto& overlay = ALBW::GetOverlay();
     const ALBW::PlayerSettings p = overlay.GetPlayerSettings();
     // PWR_ALBW_VR: the 3DS's view (the per-eye pictures the headset gets exist only in its 5:3 shape) with the game's own stereo on at
     // full depth, both forced as played only (AsPlayed); the player's settings stay as they are
-    const bool vr = vr_xr_enabled() != 0;
+    const bool vr = vr_xr_world() != 0;
     if (!p.original_3ds && !vr) return 0;
     ALBW::Presentation::original.store(true, std::memory_order_relaxed);
     if (vr) {

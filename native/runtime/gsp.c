@@ -264,8 +264,10 @@ static void push_irq(int id) {
    up only while the presenter shows both eyes (video_stereo: not with OpenGL), and written every VBlank, so a save
    state made with another value cannot keep it. */
 static uint32_t right_eye(uint32_t right, uint32_t format) { return (format & 0x20) ? right : 0; }
+extern int albw_vr2_slider_owned(void);   /* albw/vr_camera.cpp: PWR_ALBW_VR stage 2a sets the slider word itself (the eyes the headset's IPD apart) */
 static void stereo_slider(void) {
     float depth = 0.f; int swap;
+    if (albw_vr2_slider_owned()) return;
     if (!video_stereo() || !albw_stereo(&depth, &swap)) depth = 0.f;
     uint32_t u; memcpy(&u, &depth, 4);
     wr32(VA_SHARED + 0x80, u);
@@ -576,11 +578,20 @@ static void texture_copy(uint32_t in, uint32_t out, uint32_t size, uint32_t in_w
 #define MAX_GSP_QUEUES 4
 static struct { uint32_t va, size; uint8_t *data; } snaps[MAX_GSP_QUEUES][15];   /* under G */
 static int snap_n;   /* copies held (gsp_hang_report) */
+/* PWR_ALBW_VR=3 (vr_xr.c): each GX command carries the pose id that was current when the game queued it (the tag of its queue slot); the thread that runs the command
+   (the worker, or the game's own inline) reads it through gsp_gx_tag, and the top screen's display transfer labels its picture with it (pica_vk.c) */
+static uint32_t gx_tag[MAX_GSP_QUEUES][15];
+static __thread uint32_t g_gx_tag;
+uint32_t gsp_gx_tag(void) { return g_gx_tag; }
+extern int vr_xr_live(void);
+extern uint32_t vr_label_current(void);
+extern uint32_t vr_label_enqueue(uint32_t type, int top_transfer, uint32_t cur);
 static pthread_cond_t gx_wake, gx_idle; static int gx_pending;   /* the worker's (below) */
 
 void gsp_gx_enqueue_hook(CPU *c);
 void gsp_gx_enqueue_hook(CPU *c) {   /* r0 -> pointer to the queue header, r1 = the 0x20-byte command */
     static int off = -1; if (off < 0) off = getenv("PWR_GX_NO_SNAPSHOT") != NULL;
+    const uint32_t vr_cur = vr_xr_live() ? vr_label_current() : 0;   /* PWR_ALBW_VR=3: the pose id now, before any wait for room in the queue below (the command was built before this call) */
     uint32_t q = rd32(c->r[0]), cmd = c->r[1];
     if (!q) return;
     /* The game never finds the queue full: a full queue fails the enqueue, and Samus Returns has two threads queueing GX
@@ -604,6 +615,14 @@ void gsp_gx_enqueue_hook(CPU *c) {   /* r0 -> pointer to the queue header, r1 = 
         pthread_mutex_unlock(&G);
         k_wait_outside_end();
         if (own0) g_k_frame_at = was;
+    }
+    if (vr_xr_live()) {   /* tag the command's slot with the pose id current now (the slot as the snapshot below finds it: first + count of the header) */
+        const uint32_t type = rd8(cmd), h0 = __atomic_load_n(hdr(q), __ATOMIC_SEQ_CST), f0 = h0 & 0xff, n0 = (h0 >> 8) & 0xff;
+        g_lock();
+        const int t0 = shmem && shmem->addr && q >= sh() + 0x800u ? (int)((q - sh() - 0x800u) / 0x200u) : -1;
+        pthread_mutex_unlock(&G);
+        const uint32_t tag = vr_label_enqueue(type, type == 0x03 && (rd32(cmd + 16) >> 16) == 400, vr_cur);
+        if (t0 >= 0 && t0 < MAX_GSP_QUEUES && n0 < 15) gx_tag[t0][(f0 + n0) % 15] = tag;
     }
     if (off || rd8(cmd) != 0x01) return;
     uint32_t h = __atomic_load_n(hdr(q), __ATOMIC_SEQ_CST), first = h & 0xff, count = (h >> 8) & 0xff;
@@ -677,7 +696,7 @@ static int pop_gx(uint32_t w[8], int qs[2]) {
             qs[0] = t; qs[1] = (int)(first % 15);
             nw = (old & 0xffff0000u) | (count - 1) << 8 | (first + 1) % 15;
         } while (!__atomic_compare_exchange_n(hdr(q), &old, nw, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
-        if ((old >> 8) & 0xff) return 1;
+        if ((old >> 8) & 0xff) { g_gx_tag = gx_tag[qs[0]][qs[1]]; return 1; }
     }
     return 0;
 }
