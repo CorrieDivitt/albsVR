@@ -23,6 +23,11 @@ inline std::atomic<bool> enabled{false};
 /// them. Set once at the start (settings.cpp albw_original_3ds_start); never in the launcher.
 inline std::atomic<bool> original{false};
 
+/// PWR_ALBW_VR (the OpenXR host, native/runtime/vr_xr.c): the game plays in 3DS mode's view with its own stereoscopic 3D on at the 3DS's
+/// full depth, whatever the player's settings say (PlayerSettings::AsPlayed; the settings file itself is not changed). Set once at the
+/// start (settings.cpp albw_original_3ds_start).
+inline std::atomic<bool> vr{false};
+
 /// Widen the top screen to 16:9: depth-tested world draws are squeezed by NativeAspect /
 /// WideAspect before clipping, revealing more of the level, and presentation stretches it back.
 inline std::atomic<bool> widescreen{true};

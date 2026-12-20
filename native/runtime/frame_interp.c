@@ -98,6 +98,7 @@ static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t
 
 extern int albw_vrcam_active(void);   /* albw/vr_camera.cpp */
 void fi_set_enabled(int enabled) {
+    { extern int vr_xr_enabled(void); static int told; if (enabled && vr_xr_enabled()) { enabled = 0; if (!told++) fprintf(stderr, "vr: frame interpolation forced off (PWR_ALBW_VR)\n"); } }
     if (enabled && albw_vrcam_active()) { enabled = 0; fprintf(stderr, "vrcam: frame interpolation forced off (PWR_ALBW_VR_CAM)\n"); }
     pthread_mutex_lock(&L);
     if (on != (enabled != 0)) { on = enabled != 0; phase = 0; cur_i = prev_i = -1; rec_i = 0; }

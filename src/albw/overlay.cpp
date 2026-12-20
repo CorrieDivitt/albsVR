@@ -668,6 +668,9 @@ PlayerSettings PlayerSettings::AsPlayed() const {
     if (s.aspect_4_3) {   // 4:3 mode: the 3DS's width (the player's widescreen settings kept for when it is off)
         s.widescreen = s.ultrawide = s.fill_16_10 = false;
     }
+    if (Presentation::vr.load(std::memory_order_relaxed)) {   // PWR_ALBW_VR: the game's own two eyes at the 3DS slider's top (half width: the window's side by side)
+        s.stereo = 1; s.stereo_depth = 1.f; s.stereo_swap = false;
+    }
     if (!Presentation::original.load(std::memory_order_relaxed)) return s;
     // 3DS mode: the 3DS's 5:3 view at the game's own camera (the screens are video.c's, set by main.c at the start). The
     // two-screen layouts neither squeeze nor zoom the world's draws (albw_single), so a wider view or a zoom would only

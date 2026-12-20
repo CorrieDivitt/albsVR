@@ -39,6 +39,7 @@
 #include "vk_rp.h"
 #include "vk_wait.h"
 #include "vk_diag.h"
+#include "vr_xr.h"   /* PWR_ALBW_VR: the OpenXR host (vr_xr.c); inert unless the switch is set */
 #ifdef ALBW_OPENGL
 #include "video_gl.h"
 #endif
@@ -1112,7 +1113,12 @@ static int vk_open(int win_w, int win_h, int probe) {
                              .apiVersion = inst_version < VK_API_VERSION_1_1 ? VK_API_VERSION_1_0 : force11 ? VK_API_VERSION_1_1 : VK_API_VERSION_1_3 };
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai, .enabledExtensionCount = ne, .ppEnabledExtensionNames = exts,
         .flags = has_portability_enum ? VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR : 0 };
-    VK(vkCreateInstance(&ici, NULL, &inst));
+    int xr_on = 0;   /* PWR_ALBW_VR>=1: the Vulkan instance and device are made THROUGH the OpenXR runtime (vr_xr.c); unset: vkCreateInstance as before */
+    if (vr_xr_enabled() && !vr_xr_init()) {
+        if (vr_xr_create_vk_instance(&ici, &inst) == VK_SUCCESS) xr_on = 1;
+        else { inst = VK_NULL_HANDLE; vr_xr_abort(); }
+    }
+    if (!xr_on) VK(vkCreateInstance(&ici, NULL, &inst));
 #ifdef ALBW_VOLK
     volkLoadInstance(inst);
 #endif
@@ -1162,6 +1168,19 @@ static int vk_open(int win_w, int win_h, int probe) {
         snprintf(init_error, sizeof init_error, "no Vulkan device can show the window (%u found)", np);
         return -1;
     }
+    if (xr_on) {   /* the physical device the runtime wants must be the one we use (PWR_VK_DEVICE yields to it) */
+        VkPhysicalDevice xp = vr_xr_graphics_device(inst);
+        if (xp && xp == phys) fprintf(stderr, "vr: the runtime's physical device is the one chosen for the window\n");
+        else if (xp) {
+            fprintf(stderr, "vr: the runtime's physical device DIFFERS from the one chosen for the window; using the runtime's\n");
+            uint32_t nq = 16; VkQueueFamilyProperties qp[16]; vkGetPhysicalDeviceQueueFamilyProperties(xp, &nq, qp); int found = 0;
+            for (uint32_t q = 0; q < nq && !found; q++) {
+                VkBool32 pres = 0; vkGetPhysicalDeviceSurfaceSupportKHR(xp, q, surf, &pres);
+                if ((qp[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) && pres) { phys = xp; qfam = q; found = 1; }
+            }
+            if (!found) { fprintf(stderr, "vr: the runtime's device cannot present to the window; flat only\n"); xr_on = 0; vr_xr_abort(); }
+        } else { xr_on = 0; vr_xr_abort(); }
+    }
     VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(phys, &pp);
     vk_vendor = pp.vendorID;
     {   /* its kind and memory, for the logs players send (integrated graphics share the computer's memory) */
@@ -1201,7 +1220,7 @@ static int vk_open(int win_w, int win_h, int probe) {
     }
     if (!g_vk_driver_id && pp.vendorID == 0x13B5) g_vk_driver_id = VK_DRIVER_ID_ARM_PROPRIETARY;
     if (!g_vk_driver_id && pp.vendorID == 0x5143) g_vk_driver_id = VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
-    float prio = 1;
+    float prio = 1, prio2[2] = { 1, 1 };
     VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = qfam, .queueCount = 1, .pQueuePriorities = &prio };
     /* the hardware PICA renderer (pica_vk.c) and the GPU presenter need Vulkan 1.3 dynamic rendering + extended dynamic state and push descriptors */
     VkPhysicalDeviceVulkan13Features f13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
@@ -1245,6 +1264,13 @@ static int vk_open(int win_w, int win_h, int probe) {
        first there (as before the mode existed: video_init), then this. */
     g_vk_rp = !vk13 && inst_version >= VK_API_VERSION_1_1 && pp.apiVersion >= VK_API_VERSION_1_1 && !(no_vk && !strcmp(no_vk, "13"));
     vk_hw = vk13 || g_vk_rp;
+    uint32_t xr_fq = 0;   /* the graphics family's queue count: the OpenXR session needs queue index 1 for itself */
+    if (xr_on && !vk_hw) { fprintf(stderr, "vr: needs the hardware Vulkan renderer (Vulkan 1.3 or the 1.1 mode); flat only\n"); xr_on = 0; vr_xr_abort(); }
+    if (xr_on) {
+        uint32_t nq = 16; VkQueueFamilyProperties qp[16]; vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, qp); if (qfam < nq) xr_fq = qp[qfam].queueCount;
+        if (xr_fq >= 2) { qci.queueCount = 2; qci.pQueuePriorities = prio2; }
+        else { fprintf(stderr, "vr: queue family %u has only %u queue(s); the session needs its own: flat only\n", qfam, xr_fq); xr_on = 0; vr_xr_abort(); }
+    }
     if (probe && !vk13 && !force11) {   /* OpenGL first (video_init) */
         fprintf(stderr, "video: Vulkan %u.%u without 1.3's dynamic rendering (%d) and demote to helper (%d): trying OpenGL\n",
                 VK_API_VERSION_MAJOR(pp.apiVersion), VK_API_VERSION_MINOR(pp.apiVersion), (int)f13.dynamicRendering, (int)f13.shaderDemoteToHelperInvocation);
@@ -1292,7 +1318,8 @@ static int vk_open(int win_w, int win_h, int probe) {
                        VK_API_VERSION_MAJOR(pp.apiVersion), VK_API_VERSION_MINOR(pp.apiVersion), (int)f13.dynamicRendering,
                        (int)f13.shaderDemoteToHelperInvocation);
     stage_set(STAGE_MAIN, "creating the Vulkan device");
-    VK(vkCreateDevice(phys, &dci, NULL, &dev));
+    if (xr_on && vr_xr_create_vk_device(phys, &dci, &dev) != VK_SUCCESS) { xr_on = 0; dev = VK_NULL_HANDLE; qci.queueCount = 1; qci.pQueuePriorities = &prio; vr_xr_abort(); }
+    if (!xr_on) VK(vkCreateDevice(phys, &dci, NULL, &dev));
 #ifdef ALBW_VOLK
     volkLoadDevice(dev);   /* the device's own functions, and Vulkan 1.3's (albw_vk13_load below) */
 #endif
@@ -1303,6 +1330,7 @@ static int vk_open(int win_w, int win_h, int probe) {
     { extern void albw_vk13_load(VkDevice d); if (vk13) albw_vk13_load(dev); }   /* vk13_load.c */
 #endif
     vkGetDeviceQueue(dev, qfam, 0, &queue);
+    if (xr_on) vr_xr_start(inst, phys, dev, qfam, xr_fq);   /* the session on queue index 1, spaces, the XR thread; logs and stays flat on failure */
     vk_diag_init(dev, queue, diag_fault, diag_marks);
 #ifdef __APPLE__
     export_metal = has_metal_objects ? (PFN_vkExportMetalObjectsEXT)vkGetDeviceProcAddr(dev, "vkExportMetalObjectsEXT") : NULL;
@@ -2006,6 +2034,32 @@ static const Img *hi_screen(int i, const ScreenSource *s, int screen_w) {
     end_pass();
     barrier_img(t->img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     return t;
+}
+
+/* PWR_ALBW_VR: the two eye pictures (hi_scr, R8G8B8A8_UNORM, upright, the 3DS's 5:3 at the internal scale) copied raw into the acquired
+   OpenXR swapchain images (R8G8B8A8_SRGB, same size). hi_scr goes back to SHADER_READ_ONLY (the window path samples it); the swapchain image
+   ends in COLOR_ATTACHMENT_OPTIMAL as the release needs. Ported from PilotwingsResortVR video.c xr_pic_copy/xr_pic_frame (07683f2, GPL-3.0). */
+static void xr_pic_copy(const Img *src, VkImage dst) {
+    barrier_img(src->img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    barrier_img(dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkImageCopy ic = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .extent = { src->w, src->h, 1 } };
+    vkCmdCopyImage(cmdbuf, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    barrier_img(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    barrier_img(src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT);
+}
+/* inside the scan lock window, after hi_screen for both eyes (l, r: NULL when that eye has no image at the internal resolution). Returns 1
+   when swapchain images were acquired and the copies recorded: the caller releases them (vr_xr_pic_release) after the submit and its fence. */
+static int xr_pic_frame(const ScreenSource *top, const Img *l, const Img *r) {
+    vr_xr_pic_note_source(0, top->addr, l ? l->w : 0, l ? l->h : 0);
+    vr_xr_pic_note_source(1, top->right, r ? r->w : 0, r ? r->h : 0);
+    if (!l) vr_xr_pic_skip(VR_SKIP_NO_HIRES_L);
+    if (!r) vr_xr_pic_skip(VR_SKIP_NO_HIRES_R);
+    if (!l || !r) return 0;
+    if (l->w != r->w || l->h != r->h) { vr_xr_pic_skip(VR_SKIP_SIZE); return 0; }
+    VkImage out[2];
+    if (vr_xr_pic_acquire(l->w, l->h, out)) return 0;
+    xr_pic_copy(l, out[0]); xr_pic_copy(r, out[1]);
+    return 1;
 }
 
 /* Samus Returns: copies of the bottom screen for the compositor's quads that show it as it was (AlbwQuad.source), at
@@ -2860,6 +2914,7 @@ int video_frame(void) {
     }
     static uint32_t frame_mark; frame_mark++;
     vk_mark(cmdbuf, VKM_FRAME, frame_mark);   /* (vk_diag.h: where the GPU was, if it is lost) */
+    int xr_pic = 0;   /* PWR_ALBW_VR: swapchain images acquired for this frame, their copies recorded */
     if (gpu_ok && vk_hw) pica_vk_scan_lock(1);   /* until submitted: a 3D resolution change must not free a scan-out image in use */
     if (gpu_ok) {
         float W = (float)eye_w(), H = (float)eye_h();   /* (stereo: one eye's window) */
@@ -2880,6 +2935,7 @@ int video_frame(void) {
         /* stereo: the right eye's top screen (pica_vk's scan-out of the game's right framebuffer); without one, the left's */
         const Img *sr = NULL;
         if (stereo_mode && top.right) { ScreenSource r = top; r.addr = top.right; sr = hi_screen(2, &r, TOP_W); }
+        if (vr_xr_pic_enabled()) xr_pic = xr_pic_frame(&top, st, stereo_mode && top.right ? sr : NULL);   /* before the stand-ins below: only real per-eye images */
         if (!st) st = &tex_top; if (!sb) sb = &tex_bot;
         if (!sr) sr = st;
         const Img *sbeams = single && need_bottom ? beam_slots(sb) : sb;   /* R held: the beam slots before it (outside the passes) */
@@ -3043,6 +3099,11 @@ int video_frame(void) {
     }
     g_vid_wait_present += wait_clock() - w2;
     queue_release();   /* (with what the GX thread submitted meanwhile) */
+    if (xr_pic) {   /* the session is on another queue: nothing orders its use of the images behind our copy, so wait for the submit's fence first */
+        double tf = now_s(); VkResult wr = vkWaitForFences(dev, 1, &fence, VK_TRUE, 100000000ull);
+        vr_xr_note_fence_wait((now_s() - tf) * 1000.0, wr != VK_SUCCESS);
+        vr_xr_pic_release();
+    }
     if (dump_peak >= 0) { dump_write(dump_paper, dump_peak, dump_knee, dump_desat); dump_peak = -1; }   /* PWR_HDR_DUMP */
     stage_set(STAGE_MAIN, stage_was);
 #ifdef __ANDROID__
@@ -3088,6 +3149,9 @@ void video_queue_lock(void) {
     stage_set(STAGE_GX, "using the Vulkan queue");
 }
 void video_queue_unlock(void) { queue_release(); stage_set(STAGE_GX, gx_stage_was); }
+/* the same queue lock for vr_xr.c (PWR_ALBW_VR), without the GX thread's stage labels */
+void video_xr_lock(void) { queue_acquire(); }
+void video_xr_unlock(void) { queue_release(); }
 /* Presenting holds the queue long (video_frame: the present's time, averaged): only then are the GX thread's
    submissions kept. Elsewhere (a present of 0.07 ms on an RTX 5090, mailbox) it waits for the queue as in 2.0.7: the
    keeping is for the drivers that block in the present (#49), and a GPU lost on 2026-11-14 (an RTX 5090, 9x, HDR, a
@@ -3133,6 +3197,7 @@ VkResult video_queue_submit(uint32_t n, const VkCommandBuffer *cbs, VkFence f) {
 }
 
 void video_shutdown(void) {
+    vr_xr_shutdown();   /* PWR_ALBW_VR: the XR thread, session and instance go before the device does (no-op when it is off) */
     safe_end();
 #ifdef __ANDROID__
     if (dev) bottom_release();

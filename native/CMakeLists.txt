@@ -189,7 +189,7 @@ if (ALBW_OPENGL)
 endif()
 
 set(ALBW_NATIVE_SOURCES
-  runtime/main.c runtime/frame_interp.c runtime/kernel.c runtime/services.c runtime/sysdata.c runtime/fs.c runtime/dump.c runtime/gsp.c runtime/pica.c runtime/video.c
+  runtime/main.c runtime/frame_interp.c runtime/kernel.c runtime/services.c runtime/sysdata.c runtime/fs.c runtime/dump.c runtime/gsp.c runtime/pica.c runtime/video.c runtime/vr_xr.c
   runtime/dsp.c runtime/pica_sw.c runtime/input.c runtime/pica_vk.c runtime/pica_vsgen.c runtime/runtime.c
   runtime/stubs.c runtime/interp.c runtime/interp_full.c runtime/dispatch.cpp runtime/state.c runtime/state_saves.cpp runtime/vk_push.c runtime/vk_rp.c runtime/vk_diag.c
   runtime/log.c runtime/release.c runtime/soc.c runtime/steam_pads.c runtime/steam_controller.c
@@ -280,6 +280,8 @@ target_include_directories(alinkbetweenscreens PRIVATE runtime/albw/compat runti
                            ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 # The music mods' decoders (runtime/albw/music.cpp; externals/audio-decoders, unmodified: their warnings left out)
 target_include_directories(alinkbetweenscreens PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../externals/audio-decoders)
+# The OpenXR headers (Khronos, Apache-2.0 OR MIT), vendored: runtime/vr_xr.c (PWR_ALBW_VR) loads the runtime itself, so no loader is linked
+target_include_directories(alinkbetweenscreens SYSTEM PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../externals/openxr)
 set_source_files_properties(runtime/albw/music_decoders.c PROPERTIES COMPILE_OPTIONS "-w")
 target_compile_definitions(alinkbetweenscreens PRIVATE _FILE_OFFSET_BITS=64 ALBW_AOT_RUNTIME_SHA256="${ALBW_AOT_RUNTIME_SHA256}" ALBW_NATIVE
                            ALBW_NATIVE_VERSION="${ALBW_NATIVE_VERSION}" ALBW_UPDATE_REPO="${ALBW_UPDATE_REPO}")
