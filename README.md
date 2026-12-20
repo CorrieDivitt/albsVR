@@ -1,3 +1,57 @@
+# A Link Between Screens VR
+
+*The Legend of Zelda: A Link Between Worlds* (Nintendo 3DS) in virtual reality, on PC.
+
+This is a fork of [A Link Between Screens](https://github.com/gminustwo/albs) by gminustwo, a native PC port of the game
+made by recompiling its own code. We are adding VR on top of it: the game's world shown in a PC VR headset through OpenXR,
+with head tracking. The goal is to see Hyrule and Lorule as a living diorama in front of you, and later to try standing in
+the world at Link's scale.
+
+> **Status: early research, not playable in VR yet.** There is nothing to download here: no release, no VR mode for players.
+
+## Where the project stands
+
+- **Done:** the game's own stereoscopic 3D (the 3DS's two eye pictures) works in A Link Between Screens on PC, at a steady
+  60 fps on Vulkan. We measured the two pictures and they show correct depth.
+- **Done:** a test switch that turns and moves the game's camera, so the whole world, both eyes and the game's culling follow
+  (tested at 10 and 30 degrees, indoors and outdoors). This is the basis for head tracking.
+- **Next:** an OpenXR host that shows the two eye pictures in the headset, then head tracking, then controllers.
+- **Known issues:** areas the game doesn't expect to be seen (exposed by turning the camera) are drawn as bare terrain;
+  the base port has open reports of crashes in some dungeons (Tower of Hera, Death Mountain).
+
+Our target headset is the Steam Frame on SteamVR; Quest 3 through Virtual Desktop may follow.
+
+## The camera test switch (for developers)
+
+Build as in [native/README.md](native/README.md), then start the game with an environment variable:
+
+```powershell
+$env:PWR_ALBW_VR_CAM = '30,0.5'   # <yaw degrees>[,<sideways shift>[,<pivot distance>]]
+```
+
+Unset, nothing changes. The code is in [native/runtime/albw/vr_camera.cpp](native/runtime/albw/vr_camera.cpp). Our work is
+on the `vr` branch; `main` follows the original project.
+
+## Rules this fork keeps
+
+- **Nothing from the game is in this repository**, and no build of it will ever be shared here: a build contains code
+  translated from the game. You need your own decrypted dump of the game.
+- Every VR change can be switched off, so the unmodified port stays the reference.
+
+## Credits and licence
+
+All of the port is the work of gminustwo and the contributors of
+[A Link Between Screens](https://github.com/gminustwo/albs); please support and report port bugs there, not here, unless
+they only happen with our changes. This fork keeps its licences: `native/` is GPL-3.0-or-later, `src/` and `tools/` are
+GPL-2.0-or-later (see `native/LICENSE` and `license.txt`), so the fork as a whole is GPL-3.0-or-later.
+
+> **Disclaimer.** This is an unofficial fan project, not affiliated with, endorsed or sponsored by Nintendo.
+> *The Legend of Zelda* and *Nintendo 3DS* are trademarks of Nintendo. Please don't ask for ROMs or built binaries.
+
+---
+
+*The original project's README follows.*
+
 # A Link Between Screens
 
 [![release](https://img.shields.io/github/v/release/gminustwo/albs?filter=v%2A&sort=semver&display_name=tag&label=release&color=orange)](https://github.com/gminustwo/albs/releases/latest)
