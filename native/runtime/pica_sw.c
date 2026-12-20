@@ -2288,7 +2288,8 @@ int pica_touch_cover_draw(int indexed) {
 }
 int pica_screen_quad(void) { return screen_quad_probe_last; }
 static int ui_world_probe(void) {
-    extern int albw_map_shown(void); extern int pica_overlay_replaying(void);
+    extern int albw_map_shown(void); extern int pica_overlay_replaying(void); extern int albw_vrcam_active(void);
+    if (albw_vrcam_active()) return 0;   /* PWR_ALBW_VR_CAM: no world/UI guess by screen position while the camera is turned */
     if (!albw_single() || !ui_ngroups || !(R(0x107) & 1) || (R(0x100) & 3) == 3 || f24(R(0x041)) != 120.f || f24(R(0x043)) != 200.f ||
         pica_overlay_replaying() || !nvlist || !albw_map_shown()) return 0;
     const float au = pica_world_aspect(), g = au > 1.7f ? au * (240.f / 400.f) : 1.f;   /* (the camera widened, or the 3DS's) */

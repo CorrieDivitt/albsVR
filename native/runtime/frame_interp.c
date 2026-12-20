@@ -96,7 +96,9 @@ static double period = 1.0 / 60;   /* the time between the game's frames (fi_not
 
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + t.tv_nsec * 1e-9; }
 
+extern int albw_vrcam_active(void);   /* albw/vr_camera.cpp */
 void fi_set_enabled(int enabled) {
+    if (enabled && albw_vrcam_active()) { enabled = 0; fprintf(stderr, "vrcam: frame interpolation forced off (PWR_ALBW_VR_CAM)\n"); }
     pthread_mutex_lock(&L);
     if (on != (enabled != 0)) { on = enabled != 0; phase = 0; cur_i = prev_i = -1; rec_i = 0; }
     pthread_mutex_unlock(&L);

@@ -149,6 +149,8 @@ void albw_ui_edges(float *ex, float *ey);
 void albw_world_shift(float *ox, float *oy);   /* the world's clip offset with its zoom (screen.cpp: a world map's) */
 int albw_world_in_play(void);   /* the compositor's "in play" (the zoom applies) */
 void albw_camera_frame(double now);   /* each VBlank: the game's camera gets the field of view the zoomed view needs (camera_fov.cpp) */
+void albw_vrcam_frame(void);   /* each VBlank: installs the PWR_ALBW_VR_CAM test's hooks once (vr_camera.cpp) */
+int albw_vrcam_active(void);   /* PWR_ALBW_VR_CAM is set (vr_camera.cpp) */
 float albw_fov_gain(float px);   /* the renderer: how much wider than the game's that field of view is, for a draw with the camera's projection (x scale px) */
 int albw_samus_view(float *h, float *v);   /* Samus on the top screen in the game's own view (5:3, zoom 1): h right, v up, -1..1; 0 if none */
 int albw_map_marker(float *x, float *y);   /* minimap.cpp: her marker on the HUD's map as the game draws it (bottom screen pixels); 0 if none */

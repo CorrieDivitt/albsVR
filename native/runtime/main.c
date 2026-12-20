@@ -1105,6 +1105,7 @@ int main(int argc, char **argv) {
         { extern void albw_watch_tick(void); albw_watch_tick(); }   /* PWR_ALBW_WATCH: a test (dispatch.cpp) */
         { extern void albw_coop_tick(void); albw_coop_tick(); }   /* online co-op: what the others are told while Link stands still (albw/coop.cpp) */
         albw_camera_frame(now_s());   /* the camera zoom: the game's field of view widened for it (albw/camera_fov.cpp) */
+        albw_vrcam_frame();   /* PWR_ALBW_VR_CAM: a test, the world camera turned (albw/vr_camera.cpp) */
         pt3 = now_s();
         if (fi_enabled() && !video_stereo() && !fast_forward) {   /* frame interpolation: the picture for this moment, made by the GX worker
                                                    (gsp.c); not with stereoscopic 3D (it makes the left eye's only) */
