@@ -1107,6 +1107,275 @@ static void pool_run(JobFn job) {
     pthread_mutex_unlock(&PM);
 }
 
+/* PWR_ALBW_NEIGHBOUR_CHECK (diagnostic H22, pica.c): these vertices through the vertex shader on this thread. ndc: x/w min max, y/w min max, w min max
+   (of the vertices with w > 0); obj: attribute 0's x y z min and max as fetched; bad_w: w <= 0 (behind the eye); far_ndc: |x/w| or |y/w| > 8 */
+int pica_check_shade(const uint32_t *index, uint32_t count, float ndc[6], float obj[6], uint32_t *bad_w, uint32_t *far_ndc) {
+    if (!count || count > 65536) return 0;
+    for (int i = 0; i < 3; i++) { ndc[2 * i] = obj[2 * i] = 1e30f; ndc[2 * i + 1] = obj[2 * i + 1] = -1e30f; }
+    *bad_w = *far_ndc = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        V4 a[16]; if (pica_fetch_attrs(index[i], a) > 0) {
+            const float c[3] = { a[0].x, a[0].y, a[0].z };
+            for (int k = 0; k < 3; k++) { if (c[k] < obj[2 * k]) obj[2 * k] = c[k]; if (c[k] > obj[2 * k + 1]) obj[2 * k + 1] = c[k]; }
+        }
+        const Vtx v = shade_vertex(index[i]);
+        if (!(v.pos.w > 1e-6f)) { (*bad_w)++; continue; }
+        const float x = v.pos.x / v.pos.w, y = v.pos.y / v.pos.w;
+        if (fabsf(x) > 8.f || fabsf(y) > 8.f) (*far_ndc)++;
+        const float q[3] = { x, y, v.pos.w };
+        for (int k = 0; k < 3; k++) { if (q[k] < ndc[2 * k]) ndc[2 * k] = q[k]; if (q[k] > ndc[2 * k + 1]) ndc[2 * k + 1] = q[k]; }
+    }
+    return 1;
+}
+
+/* PWR_ALBW_NEIGHBOUR_LOD (H45, pica.c nb_lod): the object-space box of the draw in hand's attribute 0 (the position), as its middle c and the box's half diagonal r.
+   Reads each index once (the caller keeps the result for the draw's buffers). 0 if the draw has no usable box. */
+int pica_lod_bounds(float c[3], float *r) {
+    const uint32_t n = R(0x228), ib = R(0x227), ibase = vtx_va(ib & 0x0fffffff);
+    const int idx16 = (int)(ib >> 31);
+    if (!n || n > 65536 || (R(0x201) == 0 && R(0x202) == 0)) return 0;
+    float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
+    uint32_t seen = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t v = idx16 ? rd16(ibase + 2 * i) : rd8(ibase + i);
+        V4 a[16]; if (pica_fetch_attrs(v, a) <= 0) continue;
+        const float p[3] = { a[0].x, a[0].y, a[0].z };
+        for (int k = 0; k < 3; k++) { if (p[k] < lo[k]) lo[k] = p[k]; if (p[k] > hi[k]) hi[k] = p[k]; }
+        seen++;
+    }
+    if (!seen) return 0;
+    float d2 = 0;
+    for (int k = 0; k < 3; k++) { c[k] = (lo[k] + hi[k]) * .5f; const float h = (hi[k] - lo[k]) * .5f; d2 += h * h; }
+    *r = sqrtf(d2);
+    return (c[0] == c[0] && c[1] == c[1] && c[2] == c[2] && *r == *r);
+}
+
+/* PWR_ALBW_DRAWDUMP=<frame>[-<frame>],... (diagnostic H33, off unless set; nothing here changes what is drawn). In each listed frame (the neighbour hook's count) every
+   draw the game issues is written as one line to <PWR_ALBW_DRAWDUMP_DIR>/draws_<frame>.txt (the directory is required, and refused inside albsVR); the tables the lines
+   refer to (R: loader/attribute registers 0x200..0x254, 0x25E, 0x2B9..0x2BD; U: all 96 float, 4 int and the bool uniforms) go to tables.txt, each once.
+   Per draw: key (index buffer address, count, format), each loader's address/stride/components and where the address lies (slot and area of our block, the block
+   outside a live slot, VRAM, the game's heap), hashes of the registers (not the draw trigger / immediate / jump registers), shader program (code, swizzles, entry),
+   uniforms (all; c24 on and ints and bools), the command segment, the viewport, and the vertices through the vertex shader as pica_check_shade does (NDC box,
+   w range, count of w <= 0, |ndc| > 8). research\evidence\H33\drawdiff.py diffs two frames. */
+extern unsigned albw_neighbour_frame(void);
+extern int albw_neighbour_slot_info(uint32_t va, char *name, size_t n);
+extern int albw_neighbour_lookup(uint32_t va, char *out, size_t n);
+static uint64_t dd64(uint64_t h, const void *p, size_t n) { const uint8_t *b = p; for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull; return h; }
+static void ddw_where(uint32_t a, char *o, size_t n) {
+    if (!a) snprintf(o, n, "none");
+    else if (a >= 0x18800000u && a < 0x1C000000u) {
+        char nm[40]; const int s = albw_neighbour_slot_info(a, nm, sizeof nm);
+        if (s >= 0) snprintf(o, n, "S%d:%s", s, nm);
+        else { char t[160]; t[0] = 0; albw_neighbour_lookup(a, t, sizeof t); for (char *c = t; *c; c++) if (*c == ' ') *c = '_'; t[56] = 0; snprintf(o, n, "BLOCK:%s", t); }
+    }
+    else if (a >= 0x1F000000u && a < 0x1F600000u) snprintf(o, n, "VRAM");
+    else if (a >= 0x14000000u && a < 0x18000000u) snprintf(o, n, "GAMEHEAP");
+    else if (a >= 0x08000000u && a < 0x14000000u) snprintf(o, n, "APPHEAP");
+    else snprintf(o, n, "other");
+}
+static uint64_t dd_seen_u[1 << 18];   /* (open addressing; 0 = free) */
+static uint64_t dd_seen_r[1 << 16];   /* (the register sets seen; open addressing; 0 = free) */
+/* H53 PWR_ALBW_CAPTURE=1 (albw/capture.cpp): the owner's "capture this frame": for the frames lo..hi (the neighbour hook's count) the dump is written into dir
+   (draws_<frame>.txt, tables.txt, segs and lists_<frame>.txt: the draws and indices per place: the game's own area (VRAM), each neighbour slot), without PWR_ALBW_DRAWDUMP.
+   Nothing runs per draw outside a capture: pica.c calls pica_drawdump only while g_dd_cap_active (or PWR_ALBW_DRAWDUMP) is set. */
+volatile int g_dd_cap_active;
+static volatile unsigned cap_lo = 1, cap_hi, cap_serial; static volatile int cap_end; static char cap_dir[600];
+static int cap_cur; static unsigned cap_seen;
+void pica_drawdump_arm(unsigned lo, unsigned hi, const char *dir) { snprintf(cap_dir, sizeof cap_dir, "%s", dir); cap_lo = lo; cap_hi = hi; cap_end = 0; cap_serial++; g_dd_cap_active = 1; }
+void pica_drawdump_end(void) { if (g_dd_cap_active) cap_end = 1; }
+static struct { char k[48]; unsigned draws, big; unsigned long long idx; } dd_sum[128]; static unsigned dd_nsum;
+static void dd_sum_add(const char *w, unsigned n) {
+    char k[48]; snprintf(k, sizeof k, "%s", w); char *c = strchr(k, ':'); if (c && k[0] == 'B') c[0] = 0;   /* (BLOCK:<what> -> BLOCK) */
+    unsigned i = 0; for (; i < dd_nsum; i++) if (!strcmp(dd_sum[i].k, k)) break;
+    if (i == dd_nsum) { if (dd_nsum >= 128) return; dd_nsum++; snprintf(dd_sum[i].k, sizeof dd_sum[i].k, "%s", k); dd_sum[i].draws = dd_sum[i].big = 0; dd_sum[i].idx = 0; }
+    dd_sum[i].draws++; dd_sum[i].idx += n; if (n >= 3000) dd_sum[i].big++;
+}
+static void dd_sum_write(const char *dir, unsigned f) {   /* lists_<f>.txt: per place, the draws, the big ones (>= 3000 indices: the ground's rule) and the indices; VRAM = the game's own area and actors */
+    if (!dd_nsum) return;
+    char p[700]; snprintf(p, sizeof p, "%s/lists_%u.txt", dir, f); FILE *o = fopen(p, "w");
+    if (o) { fprintf(o, "frame %u: place draws big(>=3000 indices) indices\n", f); for (unsigned i = 0; i < dd_nsum; i++) fprintf(o, "%s %u %u %llu\n", dd_sum[i].k, dd_sum[i].draws, dd_sum[i].big, dd_sum[i].idx); fclose(o); }
+    dd_nsum = 0;
+}
+static struct ddu { uint64_t uh; uint32_t ub[5]; V4 c[96]; } dd_uprev[2][2048]; static unsigned dd_unprev[2];   /* uniforms of the last two dumped frames' draws, for the crossing's "before" */
+static void ddw_putu(FILE *tf, uint64_t uh, const uint32_t *ub, const V4 *c) {   /* the uniforms in full, once for each distinct set */
+    unsigned k = (unsigned)uh & 0x3ffff; while (dd_seen_u[k] && dd_seen_u[k] != uh) k = (k + 1) & 0x3ffff;
+    if (dd_seen_u[k] == uh) return;
+    dd_seen_u[k] = uh; fprintf(tf, "U %016llx bool=%04x int=%08x,%08x,%08x,%08x", (unsigned long long)uh, ub[0], ub[1], ub[2], ub[3], ub[4]);
+    for (int i = 0; i < 96; i++) fprintf(tf, " c%d=%.9g,%.9g,%.9g,%.9g", i, c[i].x, c[i].y, c[i].z, c[i].w);
+    fprintf(tf, "\n");
+}
+void pica_drawdump(int indexed, int skipped, int top) {
+    static int on = -1, nr, nfull; static unsigned lo[32], hi[32], st[32], flo[32], fhi[32], after_n, full_after = 40; static char dir[600];
+    if (on < 0) {
+        on = 0; const char *e = getenv("PWR_ALBW_DRAWDUMP"), *d = getenv("PWR_ALBW_DRAWDUMP_DIR");
+        if (e && *e) {
+            char low[600]; size_t k = 0; if (d) for (; d[k] && k + 1 < sizeof low; k++) low[k] = d[k] == '\\' ? '/' : (char)((d[k] >= 'A' && d[k] <= 'Z') ? d[k] + 32 : d[k]);
+            low[k] = 0;
+            if (!d || !*d) fprintf(stderr, "albw: DRAWDUMP: PWR_ALBW_DRAWDUMP_DIR is required: off\n");
+            else if (strstr(low, "albsvr")) fprintf(stderr, "albw: DRAWDUMP: refusing a directory inside albsVR (%s): off\n", d);
+            else {
+                snprintf(dir, sizeof dir, "%s", d);
+                /* <a>[-<b>[/<step>]],...: frames a to b (every step-th) */
+                for (const char *p = e; *p && nr < 32; ) { char *q; unsigned a = (unsigned)strtoul(p, &q, 10); if (q == p) break; unsigned b = a, s = 1; if (*q == '-') { p = q + 1; b = (unsigned)strtoul(p, &q, 10); if (*q == '/') { p = q + 1; s = (unsigned)strtoul(p, &q, 10); } } lo[nr] = a; hi[nr] = b; st[nr++] = s ? s : 1; p = q; if (*p == ',') p++; }
+                /* PWR_ALBW_DRAWDUMP_AFTER=<n>: also every frame from each area change (after frame 600) for n frames, whenever it comes (the walk is timed by the clock, not the frame count: dumping every frame early
+                   would slow the game so much that Link never reaches the edge); the last frames dumped before it are then written with their uniforms in full, and
+                   PWR_ALBW_DRAWDUMP_FULL_AFTER=<m> (40): the first m frames after it too */
+                if ((e = getenv("PWR_ALBW_DRAWDUMP_AFTER")) != NULL) after_n = (unsigned)strtoul(e, NULL, 10);
+                if ((e = getenv("PWR_ALBW_DRAWDUMP_FULL_AFTER")) != NULL) full_after = (unsigned)strtoul(e, NULL, 10);
+                /* PWR_ALBW_DRAWDUMP_FULL=<a>[-<b>],...: frames whose every draw gets its uniforms written in full (the others only the draws with a vertex at w <= 0 or |ndc| > 8: the tables would be gigabytes) */
+                if ((e = getenv("PWR_ALBW_DRAWDUMP_FULL")) != NULL) for (const char *p = e; *p && nfull < 32; ) { char *q; unsigned a = (unsigned)strtoul(p, &q, 10); if (q == p) break; unsigned b = a; if (*q == '-') { p = q + 1; b = (unsigned)strtoul(p, &q, 10); } flo[nfull] = a; fhi[nfull++] = b; p = q; if (*p == ',') p++; }
+                on = nr > 0 || after_n; if (on) fprintf(stderr, "albw: DRAWDUMP: %d frame range(s) from PWR_ALBW_DRAWDUMP=%s into %s\n", nr, e, dir);
+            }
+        }
+    }
+    if (!on && !g_dd_cap_active) return;
+    static FILE *fp, *tf; static unsigned cur = ~0u, di, xing_seen; static int cur_ok, cur_full, ucur;
+    const unsigned f = albw_neighbour_frame();
+    if (cap_end) {   /* H53: the capture is over: the last frame's file and the lists */
+        if (fp) { fclose(fp); fp = NULL; dd_sum_write(dir, cur); }
+        if (tf) { fclose(tf); tf = NULL; }
+        cap_end = 0; cap_cur = 0; cur = ~0u; g_dd_cap_active = 0; if (!on) return;
+    }
+    if (!on && !(cap_serial && f >= cap_lo && f <= cap_hi) && f == cur && !fp) return;
+    if (f != cur) {
+        if (fp) { fclose(fp); fp = NULL; if (tf) fflush(tf); if (cap_cur) dd_sum_write(dir, cur); }
+        cur = f; di = 0; cur_ok = cur_full = 0; cap_cur = 0;
+        if (cap_serial && f >= cap_lo && f <= cap_hi) {   /* H53: a capture's frame (a new capture: its own folder, its own tables) */
+            if (cap_seen != cap_serial) { cap_seen = cap_serial; if (tf) { fclose(tf); tf = NULL; } memset(dd_seen_u, 0, sizeof dd_seen_u); memset(dd_seen_r, 0, sizeof dd_seen_r); snprintf(dir, sizeof dir, "%s", cap_dir); dd_nsum = 0; }
+            cap_cur = 1; cur_ok = 1; cur_full = 1;
+        }
+        { extern unsigned albw_neighbour_area_change_frame(void); const unsigned acf = albw_neighbour_area_change_frame();
+          if (after_n && acf != ~0u && acf > 600 && f >= acf && f - acf <= after_n) cur_ok = 1;
+          if (acf != ~0u && acf > 600 && f >= acf && f - acf <= full_after) cur_full = 1;
+          for (int i = 0; i < nr; i++) if (f >= lo[i] && f <= hi[i] && (f - lo[i]) % st[i] == 0) cur_ok = 1;
+          if (cur_ok) { ucur ^= 1; dd_unprev[ucur] = 0; }   /* (a new dumped frame: the one before it is "last") */
+          if (acf != ~0u && acf > 600 && f >= acf && acf != xing_seen && cur_ok) {   /* the first dumped frame after a crossing: the one before it, in full */
+              xing_seen = acf;
+              if (!tf) { char p[700]; snprintf(p, sizeof p, "%s/tables.txt", dir); tf = fopen(p, "a"); }
+              if (tf) { const struct ddu *u = dd_uprev[ucur ^ 1]; for (unsigned i = 0; i < dd_unprev[ucur ^ 1]; i++) ddw_putu(tf, u[i].uh, u[i].ub, u[i].c); fprintf(stderr, "albw: DRAWDUMP: crossing at frame %u, first frame after dumped: %u (the one before it: %u draws' uniforms written)\n", acf, f, dd_unprev[ucur ^ 1]); }
+          } }
+        for (int i = 0; i < nfull; i++) if (f >= flo[i] && f <= fhi[i]) cur_full = 1;
+        if (cur_ok) { char p[700]; snprintf(p, sizeof p, "%s/draws_%u.txt", dir, f); fp = fopen(p, "w"); if (!fp) { fprintf(stderr, "albw: DRAWDUMP: cannot write %s\n", p); on = 0; return; }
+            extern int albw_neighbour_slot_text(int i, char *out, size_t n);
+            for (int i = 0; i < 64; i++) { char t[120]; if (albw_neighbour_slot_text(i, t, sizeof t) && strncmp(t, "empty", 5)) fprintf(fp, "SLOT %d %s\n", i, t); } }
+    }
+    if (!cur_ok || !fp) return;
+    if (!tf) { char p[700]; snprintf(p, sizeof p, "%s/tables.txt", dir); tf = fopen(p, "a"); if (!tf) { on = 0; return; } }
+    /* the draw's indices */
+    const uint32_t n = R(0x228), first = R(0x22A), ib = R(0x227), ibase = vtx_va(ib & 0x0fffffff);
+    const int idx16 = (int)(ib >> 31), topo = (int)((R(0x25E) >> 8) & 3);
+    /* registers */
+    static const uint16_t rr[] = { 0x25E, 0x2B9, 0x2BA, 0x2BB, 0x2BC, 0x2BD };
+    uint64_t rh = 1469598103934665603ull, rh_all = rh; uint32_t rv[0x55 + 6]; int nrv = 0;
+    for (uint32_t r = 0x200; r <= 0x254; r++) { rv[nrv++] = R(r); if (r == 0x22E || r == 0x22F || (r >= 0x232 && r <= 0x23D)) continue; rh = dd64(rh, &R(r), 4); }
+    for (unsigned k = 0; k < sizeof rr / sizeof *rr; k++) { rv[nrv++] = R(rr[k]); rh = dd64(rh, &R(rr[k]), 4); }
+    (void)rh_all;
+    int known = 0; { unsigned k = (unsigned)rh & 0xffff; while (dd_seen_r[k] && dd_seen_r[k] != rh) k = (k + 1) & 0xffff; known = dd_seen_r[k] == rh; if (!known) dd_seen_r[k] = rh; }
+    if (!known) {
+        fprintf(tf, "R %016llx", (unsigned long long)rh);
+        for (int i = 0; i < nrv; i++) fprintf(tf, " %03x=%08x", i < 0x55 ? 0x200 + i : rr[i - 0x55], rv[i]);
+        fprintf(tf, "\n");
+    }
+    /* uniforms */
+    uint64_t uh = 1469598103934665603ull, uf = uh; uint32_t ub[5] = { R(0x2B0), R(0x2B1), R(0x2B2), R(0x2B3), R(0x2B4) };
+    uh = dd64(uh, pica_vs_cf, sizeof pica_vs_cf); uh = dd64(uh, ub, sizeof ub);
+    uf = dd64(uf, pica_vs_cf + 24, sizeof(V4) * 72); uf = dd64(uf, ub, sizeof ub);
+    /* shader program */
+    static uint64_t ph; static unsigned pver = ~0u; static uint32_t pent = ~0u;
+    if (pver != pica_vs_version || pent != (R(0x2BA) & 0xffff)) { pver = pica_vs_version; pent = R(0x2BA) & 0xffff; ph = dd64(1469598103934665603ull, pica_vs_prog, sizeof(uint32_t) * (4096 + 128)); ph = dd64(ph, &pent, 4); }
+    /* loaders */
+    char line[8000]; int o = snprintf(line, sizeof line, "D i=%u f=%u key=%08x/%u/%s/t%d%s", di, f, indexed ? ibase : first, n, indexed ? (idx16 ? "i16" : "i8") : "arr", topo, indexed ? "" : "(first)");
+    { char w[100]; ddw_where(indexed ? ibase : 0, w, sizeof w); o += snprintf(line + o, sizeof line - (size_t)o, " idx@=%s", indexed ? w : "-"); if (cap_cur) dd_sum_add(indexed ? w : "-", n); }
+    { char w[100]; const uint32_t b = vtx_va(0); ddw_where(b, w, sizeof w); o += snprintf(line + o, sizeof line - (size_t)o, " base=%08x:%s", b, w); }
+    for (int l = 0; l < 12; l++) {
+        const uint32_t off = R(0x203 + 3 * l), ch = R(0x205 + 3 * l);
+        if (!(ch >> 28) && !off) continue;
+        char w[100]; const uint32_t a = vtx_va(off); ddw_where(a, w, sizeof w);
+        o += snprintf(line + o, sizeof line - (size_t)o, " L%d=%08x/s%u/c%u/%s", l, a, (ch >> 16) & 0xff, ch >> 28, w);
+    }
+    /* vertices through the shader */
+    float ndc[6], nd2[4] = { 1e30f, -1e30f, 1e30f, -1e30f }, obj[6], bw[2] = { 1e30f, -1e30f }; uint32_t bad_w = 0, far_ndc = 0, nv = 0, maxidx = 0, badv = ~0u, nbadv = 0;
+    for (int i = 0; i < 3; i++) { ndc[2 * i] = obj[2 * i] = 1e30f; ndc[2 * i + 1] = obj[2 * i + 1] = -1e30f; }
+    if (n && n <= 65536) {
+        static uint32_t stamp[65536], gen;
+        if (++gen == 0) { memset(stamp, 0, sizeof stamp); gen = 1; }
+        for (uint32_t i = 0; i < n; i++) {
+            const uint32_t v = indexed ? (idx16 ? rd16(ibase + 2 * i) : rd8(ibase + i)) : first + i, slot = indexed ? v : i;
+            if (slot >= 65536 || stamp[slot] == gen) continue;
+            stamp[slot] = gen; nv++; if (v > maxidx) maxidx = v;
+            { V4 at[16]; if (pica_fetch_attrs(v, at) > 0) { const float c[3] = { at[0].x, at[0].y, at[0].z }; for (int k = 0; k < 3; k++) { if (c[k] < obj[2 * k]) obj[2 * k] = c[k]; if (c[k] > obj[2 * k + 1]) obj[2 * k + 1] = c[k]; }
+                if (fabsf(c[0]) > 1e6f || fabsf(c[1]) > 1e6f || fabsf(c[2]) > 1e6f || c[0] != c[0]) { nbadv++; if (badv == ~0u) badv = v; } } }
+            const Vtx vt = shade_vertex(v);
+            if (!(vt.pos.w > 1e-6f)) { bad_w++; continue; }
+            const float x = vt.pos.x / vt.pos.w, y = vt.pos.y / vt.pos.w;
+            if (fabsf(x) > 8.f || fabsf(y) > 8.f) far_ndc++;
+            if (vt.pos.w >= .5f) { if (x < nd2[0]) nd2[0] = x; if (x > nd2[1]) nd2[1] = x; if (y < nd2[2]) nd2[2] = y; if (y > nd2[3]) nd2[3] = y; }
+            const float q[3] = { x, y, vt.pos.w };
+            for (int k = 0; k < 3; k++) { if (q[k] < ndc[2 * k]) ndc[2 * k] = q[k]; if (q[k] > ndc[2 * k + 1]) ndc[2 * k + 1] = q[k]; }
+        }
+    }
+    if (cur_full || bad_w || far_ndc) ddw_putu(tf, uh, ub, pica_vs_cf);
+    if (dd_unprev[ucur] < 2048) { struct ddu *u = &dd_uprev[ucur][dd_unprev[ucur]++]; u->uh = uh; memcpy(u->ub, ub, sizeof ub); memcpy(u->c, pica_vs_cf, sizeof u->c); }
+    (void)bw;
+    extern uint32_t g_pica_list_va; extern unsigned g_gsp_top_swaps;
+    o += snprintf(line + o, sizeof line - (size_t)o, " reg=%016llx prog=%016llx ent=%04x u=%016llx uf=%016llx seg=%08x tgt=%08x vp=%gx%g top=%d sk=%d sw=%u nv=%u bad_w=%u far=%u ndc=%g,%g,%g,%g w=%g,%g ndcw5=%g,%g,%g,%g obj=%g,%g,%g,%g,%g,%g",
+                  (unsigned long long)rh, (unsigned long long)ph, R(0x2BA) & 0xffff, (unsigned long long)uh, (unsigned long long)uf, g_pica_list_va, pa_to_va((R(0x11D) & 0x0fffffff) << 3),
+                  f24(R(0x041)), f24(R(0x043)), top, skipped, g_gsp_top_swaps, nv, bad_w, far_ndc, ndc[0], ndc[1], ndc[2], ndc[3], ndc[4], ndc[5], nd2[0], nd2[1], nd2[2], nd2[3], obj[0], obj[1], obj[2], obj[3], obj[4], obj[5]);
+    o += snprintf(line + o, sizeof line - (size_t)o, " maxidx=%u badv=%d nbadv=%u", maxidx, (int)badv, nbadv);
+    {   /* hashes of the bytes the draw reads: each loader's (0 .. max index), the index buffer's */
+        uint64_t ih = 0; if (indexed && n <= 65536) ih = dd64(1469598103934665603ull, g_mem + ibase, n * (idx16 ? 2u : 1u));
+        o += snprintf(line + o, sizeof line - (size_t)o, " ih=%08x vh=", (unsigned)(ih ^ ih >> 32));
+        for (int l = 0; l < 12 && o + 40 < (int)sizeof line; l++) {
+            const uint32_t off = R(0x203 + 3 * l), ch = R(0x205 + 3 * l), stv = (ch >> 16) & 0xff;
+            if (!(ch >> 28) && !off) continue;
+            uint32_t len = (maxidx + 1) * stv; if (len > 0x100000u) len = 0x100000u;
+            const uint32_t av = vtx_va(off); uint64_t h = av ? dd64(1469598103934665603ull, g_mem + av, len) : 0;
+            o += snprintf(line + o, sizeof line - (size_t)o, "%s%08x", l ? "," : "", (unsigned)(h ^ h >> 32));
+        }
+    }
+    if (nbadv) {   /* the first garbage vertex's bytes in loader 0 (and the one before it) */
+        const uint32_t ch0 = R(0x205), st0 = (ch0 >> 16) & 0xff, a0 = vtx_va(R(0x203)) + badv * st0;
+        o += snprintf(line + o, sizeof line - (size_t)o, " badraw@%08x=", a0);
+        for (uint32_t k = 0; k < st0 && k < 48; k++) o += snprintf(line + o, sizeof line - (size_t)o, "%02x", rd8(a0 + k));
+        if (badv) { o += snprintf(line + o, sizeof line - (size_t)o, " prevraw="); for (uint32_t k = 0; k < st0 && k < 48; k++) o += snprintf(line + o, sizeof line - (size_t)o, "%02x", rd8(a0 - st0 + k)); }
+    }
+    {   /* PWR_ALBW_DRAWDUMP_WHO=1 (H34): textures, the segment, the list it came from, the words that wrote the loader 0 address, the index address and count */
+        static int who = -1; if (who < 0) { const char *e = getenv("PWR_ALBW_DRAWDUMP_WHO"); who = e && *e == '1'; }
+        if (who) {
+            extern uint32_t g_pica_list_va, g_dd_wp[0x300], g_dd_ws[0x300], g_dd_top, g_dd_jfrom, g_dd_pseg, g_dd_jidx, g_dd_segn, g_dd_listn, g_dd_pn, g_dd_topn;
+            static const uint16_t treg[3] = { 0x085, 0x095, 0x09D };
+            o += snprintf(line + o, sizeof line - (size_t)o, " tex=");
+            for (int u = 0; u < 3; u++) { const uint32_t a = pa_to_va((R(treg[u]) & 0x0fffffffu) << 3); o += snprintf(line + o, sizeof line - (size_t)o, "%s%08x", u ? "," : "", (R(0x080) >> u & 1) ? a : 0u); }
+            { char w[100]; ddw_where(g_pica_list_va, w, sizeof w);
+              o += snprintf(line + o, sizeof line - (size_t)o, " segn=%x segw=%s list=%u top=%08x jfrom=%08x pseg=%08x jidx=%u", g_dd_segn, w, g_dd_listn, g_dd_top, g_dd_jfrom, g_dd_pseg, g_dd_jidx); }
+            static const uint16_t wr[] = { 0x200, 0x203, 0x205, 0x227, 0x228, 0x25E, 0x2BA, 0x085, 0x22F, 0x22E };
+            o += snprintf(line + o, sizeof line - (size_t)o, " wr=");
+            for (unsigned k = 0; k < sizeof wr / sizeof *wr; k++) o += snprintf(line + o, sizeof line - (size_t)o, "%s%03x@%08x/%08x", k ? "," : "", wr[k], g_dd_ws[wr[k]], g_dd_wp[wr[k]]);
+            /* the segment's bytes, once for each distinct content (segs.txt) */
+            static FILE *sf; static uint64_t seen_s[1 << 16];
+            const uint32_t sv = g_pica_list_va, sn = g_dd_segn < 0x2000 ? g_dd_segn : 0x2000;
+            if (sv && sn) {
+                const uint64_t h = dd64(1469598103934665603ull ^ sv, g_mem + sv, sn); unsigned k = (unsigned)h & 0xffff; while (seen_s[k] && seen_s[k] != h) k = (k + 1) & 0xffff;
+                if (seen_s[k] != h) { seen_s[k] = h;
+                    if (!sf) { char p[700]; snprintf(p, sizeof p, "%s/segs.txt", dir); sf = fopen(p, "a"); }
+                    if (sf) { fprintf(sf, "S %08x %x h=%016llx", sv, sn, (unsigned long long)h); for (uint32_t q = 0; q + 4 <= sn; q += 4) fprintf(sf, "%s%08x", (q & 15) ? "" : " ", rd32(sv + q)); fprintf(sf, "\n"); fflush(sf); } }
+                o += snprintf(line + o, sizeof line - (size_t)o, " segh=%08x", (unsigned)(h ^ h >> 32));
+            }
+            /* the segment the jump came from (pseg) and the list's start (top): "P"/"T" lines in segs.txt, once for each distinct content */
+            for (int w = 0; w < 2; w++) {
+                const uint32_t pv = w ? g_dd_top : g_dd_pseg, pn0 = w ? g_dd_topn : g_dd_pn, pn = pn0 < (w ? 0x600u : 0x800u) ? pn0 : (w ? 0x600u : 0x800u);
+                if (!pv || !pn) continue;
+                const uint64_t h = dd64(1469598103934665603ull ^ pv, g_mem + pv, pn); unsigned k = (unsigned)h & 0xffff; while (seen_s[k] && seen_s[k] != h) k = (k + 1) & 0xffff;
+                if (seen_s[k] == h) continue; seen_s[k] = h;
+                if (!sf) { char p[700]; snprintf(p, sizeof p, "%s/segs.txt", dir); sf = fopen(p, "a"); }
+                if (sf) { fprintf(sf, "%c %08x %x h=%016llx", w ? 'T' : 'P', pv, pn, (unsigned long long)h); for (uint32_t q = 0; q + 4 <= pn; q += 4) fprintf(sf, "%s%08x", (q & 15) ? "" : " ", rd32(pv + q)); fprintf(sf, "\n"); fflush(sf); }
+            }
+        }
+    }
+    fprintf(fp, "%s\n", line);
+    di++;
+}
+
 /* ---------------- draw ---------------- */
 /* vertex cache: slot = index (indexed draws) or position in the draw (arrays); each slot is shaded once per draw */
 static Vtx vcache[65536];
@@ -2353,6 +2622,17 @@ void pica_sw_draw(int indexed) {
     uint32_t ibase = vtx_va(ib & 0x0fffffff);
     int idx16 = (int)(ib >> 31), topo = (int)((R(0x25E) >> 8) & 3);
     if (n > 65536) return;
+    /* PWR_VK_NB_CACHE (H46, pica_vk.c): a neighbour draw whose vertices and indices the renderer holds on the GPU already (its slot unchanged) needs no walk of its
+       indices here, no vertex copy and no index conversion there; the checks below that the draw would meet are the ones its first sight did */
+    if (indexed && !imm_active && !(R(0x229) & 3)) {
+        extern uint32_t pica_nb_va(void); extern int pica_vk_nbc_find(uint32_t va, uint32_t *nv); extern int albw_map_shown(void);
+        uint32_t nv = 0;
+        if (pica_vk_enabled() && pica_vk_gpu_vs() && !pica_top_ui() && !pica_overlay_replaying() && !albw_map_shown() && pica_vk_nbc_find(pica_nb_va(), &nv)) {
+            screen_quad_probe_last = 0;
+            pica_vk_draw(NULL, NULL, NULL, nv, NULL, n, topo);
+            return;
+        }
+    }
     static uint32_t idx[65536];   /* cache slot of each vertex in draw order */
     if (++draw_stamp == 0) { memset(vstamp, 0, sizeof vstamp); draw_stamp = 1; }
     nvlist = 0;

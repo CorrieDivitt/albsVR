@@ -176,6 +176,14 @@ void vr_xr_fake_latch(void) {   /* the made-up head: at the origin, level, looki
     }
     const float tn = (float)tan(50.0 * 3.14159265358979 / 180.0);
     for (int e = 0; e < 2; e++) { f.tan_hmd[e][0] = -tn; f.tan_hmd[e][1] = tn; f.tan_hmd[e][2] = tn; f.tan_hmd[e][3] = -tn; }
+    {   /* PWR_ALBW_VR_FAKEFOV=<l,r,u,d> tangents (l and d negative), both eyes; or eight numbers, left eye then right (the headset's, from a log's "fixed fov" lines): a flat check with the headset's field (diagnostic H22) */
+        const char *fe = getenv("PWR_ALBW_VR_FAKEFOV"); double v[8];
+        if (fe && *fe) {
+            const int n = sscanf(fe, "%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf", v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7);
+            if (n == 4 || n == 8) { for (int e = 0; e < 2; e++) for (int i = 0; i < 4; i++) f.tan_hmd[e][i] = (float)v[n == 8 ? e * 4 + i : i]; vlog("fake head: field of view from PWR_ALBW_VR_FAKEFOV (%d numbers)", n); }
+            else vlog("fake head: PWR_ALBW_VR_FAKEFOV ignored (needs l,r,u,d or eight numbers)");
+        }
+    }
     fixed_finish(&f);
 }
 
@@ -242,32 +250,38 @@ static void mat_quat(const double R[3][3], float q[4]) {
 
 /* PWR_ALBW_VR_FAKEPOSE=1 with PWR_ALBW_VR=3: a made-up head that turns about the reference head's middle. PWR_ALBW_VR_FAKESWEEP=<yaw amplitude deg>,<pitch min>,<pitch max>,<period s>
    (default 60,-50,0,10: yaw sin(2 pi t / T), pitch between min and max with period 1.37 T, so the two never repeat together; yaw + is left, pitch - is down);
-   PWR_ALBW_VR_FAKEHOLD=<yaw>,<pitch> holds one head angle (screenshots). */
-static struct { int init, hold; double yaw_amp, pmin, pmax, period, hyaw, hpitch, t0; double last_yaw, last_pitch; } FK;
+   PWR_ALBW_VR_FAKEHOLD=<yaw>,<pitch>[,<roll deg>[,<x>,<y>,<z> metres, tracking space]] holds one head angle (screenshots); H52: the roll turns about the head's own view axis.
+   PWR_ALBW_VR_FAKESWEEP's optional 5th number is a roll amplitude in degrees (roll sin(2 pi t / (T * 0.81)); default 0). */
+static struct { int init, hold; double yaw_amp, pmin, pmax, period, hyaw, hpitch, hroll, hpos[3], roll_amp, t0; double last_yaw, last_pitch, last_roll; } FK;
 static void fake_cfg(void) {
     if (FK.init) return; FK.init = 1;
     FK.yaw_amp = 60; FK.pmin = -50; FK.pmax = 0; FK.period = 10;
     const char *e = getenv("PWR_ALBW_VR_FAKESWEEP");
-    if (e && *e) { double a, b, c, d; if (sscanf(e, "%lf,%lf,%lf,%lf", &a, &b, &c, &d) == 4 && d > 0.5) { FK.yaw_amp = a; FK.pmin = b; FK.pmax = c; FK.period = d; } }
+    if (e && *e) { double a, b, c, d, r = 0; if (sscanf(e, "%lf,%lf,%lf,%lf,%lf", &a, &b, &c, &d, &r) >= 4 && d > 0.5) { FK.yaw_amp = a; FK.pmin = b; FK.pmax = c; FK.period = d; FK.roll_amp = r; } }
     e = getenv("PWR_ALBW_VR_FAKEHOLD");
-    if (e && *e) { double a, b; if (sscanf(e, "%lf,%lf", &a, &b) == 2) { FK.hold = 1; FK.hyaw = a; FK.hpitch = b; } }
+    if (e && *e) { double a, b, r = 0, x = 0, y = 0, z = 0; if (sscanf(e, "%lf,%lf,%lf,%lf,%lf,%lf", &a, &b, &r, &x, &y, &z) >= 2) { FK.hold = 1; FK.hyaw = a; FK.hpitch = b; FK.hroll = r; FK.hpos[0] = x; FK.hpos[1] = y; FK.hpos[2] = z; } }
     FK.t0 = now_s();
-    if (FK.hold) vlog("fake head: held at yaw %.1f deg (+ left), pitch %.1f deg (- down) from the reference pose (PWR_ALBW_VR_FAKEHOLD)", FK.hyaw, FK.hpitch);
-    else vlog("fake head: sweeps yaw +-%.1f deg (period %.1f s), pitch %.1f .. %.1f deg (period %.1f s) (PWR_ALBW_VR_FAKESWEEP)", FK.yaw_amp, FK.period, FK.pmin, FK.pmax, FK.period * 1.37);
+    if (FK.hold) vlog("fake head: held at yaw %.1f deg (+ left), pitch %.1f deg (- down), roll %.1f deg, shift %.2f %.2f %.2f m from the reference pose (PWR_ALBW_VR_FAKEHOLD)", FK.hyaw, FK.hpitch, FK.hroll, FK.hpos[0], FK.hpos[1], FK.hpos[2]);
+    else vlog("fake head: sweeps yaw +-%.1f deg (period %.1f s), pitch %.1f .. %.1f deg (period %.1f s), roll +-%.1f deg (PWR_ALBW_VR_FAKESWEEP)", FK.yaw_amp, FK.period, FK.pmin, FK.pmax, FK.period * 1.37, FK.roll_amp);
 }
 static void fake_pose(double now, vr_fixed_t *p) {
     fake_cfg();
     const double D2R = 3.14159265358979 / 180.0, t = now - FK.t0;
-    double yaw, pitch;
-    if (FK.hold) { yaw = FK.hyaw; pitch = FK.hpitch; }
+    double yaw, pitch, roll = 0;
+    if (FK.hold) { yaw = FK.hyaw; pitch = FK.hpitch; roll = FK.hroll; }
     else { yaw = FK.yaw_amp * sin(2 * 3.14159265358979 * t / FK.period); pitch = 0.5 * (FK.pmin + FK.pmax) + 0.5 * (FK.pmax - FK.pmin) * sin(2 * 3.14159265358979 * t / (FK.period * 1.37)); }
-    FK.last_yaw = yaw; FK.last_pitch = pitch;
+    if (!FK.hold && FK.roll_amp != 0) roll = FK.roll_amp * sin(2 * 3.14159265358979 * t / (FK.period * 0.81));
+    FK.last_yaw = yaw; FK.last_pitch = pitch; FK.last_roll = roll;
+    const double cr = cos(roll * D2R), sr = sin(roll * D2R);
+    const double Rz[3][3] = { { cr, -sr, 0 }, { sr, cr, 0 }, { 0, 0, 1 } };
     const double cy = cos(yaw * D2R), sy = sin(yaw * D2R), cp = cos(pitch * D2R), sp = sin(pitch * D2R);
     const double Ry[3][3] = { { cy, 0, sy }, { 0, 1, 0 }, { -sy, 0, cy } }, Rx[3][3] = { { 1, 0, 0 }, { 0, cp, -sp }, { 0, sp, cp } };
     double Rr[3][3], A[3][3], R[3][3];
     for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Rr[i][j] = g_fx.centre_rot[i * 3 + j];
     for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) A[i][j] = Ry[i][0] * Rx[0][j] + Ry[i][1] * Rx[1][j] + Ry[i][2] * Rx[2][j];
-    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) R[i][j] = A[i][0] * Rr[0][j] + A[i][1] * Rr[1][j] + A[i][2] * Rr[2][j];
+    double B[3][3];   /* the reference head's own axes, rolled about its view axis (columns of Rr are right, up, back) */
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) B[i][j] = Rr[i][0] * Rz[0][j] + Rr[i][1] * Rz[1][j] + Rr[i][2] * Rz[2][j];
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) R[i][j] = A[i][0] * B[0][j] + A[i][1] * B[1][j] + A[i][2] * B[2][j];
     *p = g_fx;
     float q[4]; mat_quat(R, q);
     for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) p->centre_rot[i * 3 + j] = (float)R[i][j];
@@ -276,9 +290,13 @@ static void fake_pose(double now, vr_fixed_t *p) {
         for (int i = 0; i < 3; i++) loc[i] = Rr[0][i] * (g_fx.eye_pos[e][0] - g_fx.centre_pos[0]) + Rr[1][i] * (g_fx.eye_pos[e][1] - g_fx.centre_pos[1]) + Rr[2][i] * (g_fx.eye_pos[e][2] - g_fx.centre_pos[2]);
         for (int i = 0; i < 3; i++) p->eye_pos[e][i] = g_fx.centre_pos[i] + (float)(R[i][0] * loc[0] + R[i][1] * loc[1] + R[i][2] * loc[2]);
         for (int i = 0; i < 4; i++) p->eye_q[e][i] = q[i];
+        if (FK.hold) for (int i = 0; i < 3; i++) p->eye_pos[e][i] += (float)FK.hpos[i];
     }
+    if (FK.hold) for (int i = 0; i < 3; i++) p->centre_pos[i] += (float)FK.hpos[i];
     p->cant_deg = 0;
 }
+
+int vr_xr_fake_angles(double *yaw, double *pitch) { if (!vr_xr_fake()) return 0; *yaw = FK.last_yaw; *pitch = FK.last_pitch; return 1; }
 
 /* P1 (the game thread): the newest sample into the ring. 0 = no reference pose yet. */
 uint32_t vr_xr_pose_take(vr_pose_t *out) {
@@ -307,7 +325,7 @@ uint32_t vr_xr_pose_take(vr_pose_t *out) {
     n++;
     if (!told) { told = 1; vlog("pose ring: first pose id %u taken at P1 (%s; ring of %d; the views are located %.0f ms ahead of each XR frame's display time, PWR_ALBW_VR_PREDICT_MS)", s.id,
                                  vr_xr_fake() ? "FAKEPOSE: made-up head, no OpenXR" : fixed ? "the reference pose: no live sample yet" : "a live sample", RING_N, g_predict_ms); }
-    if (vr_xr_fake() && (n <= 2 || n % 120 == 0)) vlog("fake head at id %u: yaw %.1f deg (+ left), pitch %.1f deg (- down)", s.id, FK.last_yaw, FK.last_pitch);
+    if (vr_xr_fake() && (n <= 2 || n % 120 == 0)) vlog("fake head at id %u: yaw %.1f deg (+ left), pitch %.1f deg (- down), roll %.1f deg", s.id, FK.last_yaw, FK.last_pitch, FK.last_roll);
     if (g_trace) { char b[64]; snprintf(b, sizeof b, "P1 takes pose id %u", s.id); vr_xr_trace(b); }
     *out = s;
     return s.id;
@@ -683,9 +701,47 @@ static struct {
     double tm[3][3];   /* XR thread: sum, max, count of xrWaitFrame, xrBeginFrame, xrEndFrame (the call itself, ms) */
 } P = { .mx = PTHREAD_MUTEX_INITIALIZER };
 
+/* PWR_ALBW_VR_CAPTURE=<s>[,<s>...] + PWR_ALBW_VR_CAPTURE_DIR=<folder> [+ PWR_ALBW_VR_CAPTURE_COUNT=<n>, default 8] (2026-12-20, a test; unset = off, nothing runs):
+   at each time (seconds after the first projection layer) the next COUNT copied eye pairs are read back from the swapchain images as the game's submit
+   left them (video.c xr_pic_frame / xr_cap_write) and written as PNGs; the XR thread logs one line per projection layer submitted meanwhile. */
+static struct {
+    int on, cfg; double t[16]; int nt, next; unsigned count, left, idx, serial, layer_log; char dir[1024];
+    double t0;   /* the first projection layer's time (under P.mx) */
+    uint32_t lay_id; double lay_age; int lay_rep, lay_found;   /* XR thread: the layer last built (label id, age of its pose sample, same id as the layer before, found in the ring) */
+} CAP;
+static void cap_cfg(void) {
+    CAP.cfg = 1;
+    const char *e = getenv("PWR_ALBW_VR_CAPTURE"); if (!e || !*e) return;
+    const char *d = getenv("PWR_ALBW_VR_CAPTURE_DIR");
+    if (!d || !*d) { vlog("capture: PWR_ALBW_VR_CAPTURE needs PWR_ALBW_VR_CAPTURE_DIR; capture off"); return; }
+    {   /* game images: never inside the repository (F:\ZeldaALBW\albsVR, or the folder above the working folder) */
+        char a[1024], b[1024]; a[0] = b[0] = 0;
+#ifdef _WIN32
+        if (!_fullpath(a, d, sizeof a)) a[0] = 0;
+        _fullpath(b, "..", sizeof b);
+#else
+        if (!realpath(d, a)) snprintf(a, sizeof a, "%s", d);
+        if (!realpath("..", b)) b[0] = 0;
+#endif
+        for (char *c = a; *c; c++) { if (*c == '\\') *c = '/'; if (*c >= 'A' && *c <= 'Z') *c += 32; }
+        for (char *c = b; *c; c++) { if (*c == '\\') *c = '/'; if (*c >= 'A' && *c <= 'Z') *c += 32; }
+        const char *roots[2] = { "f:/zeldaalbw/albsvr", b };
+        for (int i = 0; i < 2; i++) {
+            const size_t n = strlen(roots[i]);
+            if (n > 3 && !strncmp(a, roots[i], n) && (a[n] == 0 || a[n] == '/')) { vlog("capture: REFUSED: %s is inside %s (game images are never kept in the repository); capture off", d, roots[i]); return; }
+        }
+    }
+    for (const char *p = e; *p && CAP.nt < 16; ) { char *end; double t = strtod(p, &end); if (end == p) break; CAP.t[CAP.nt++] = t; p = *end == ',' ? end + 1 : end; }
+    const char *c = getenv("PWR_ALBW_VR_CAPTURE_COUNT"); CAP.count = c && atoi(c) > 0 ? (unsigned)atoi(c) : 8;
+    snprintf(CAP.dir, sizeof CAP.dir, "%s", d);
+    CAP.on = CAP.nt > 0;
+    if (CAP.on) vlog("capture on: %d time(s) after the first projection layer, %u eye pairs each, PNGs and one log line per layer, into %s", CAP.nt, CAP.count, CAP.dir);
+}
+
 static void pic_cfg(void) {
     if (P.cfg_done) return;
     P.cfg_done = 1;
+    if (!CAP.cfg) cap_cfg();
     const char *e = getenv("PWR_ALBW_VR_SWAPEYES"); P.swapeyes = e && !strcmp(e, "1");
     P.quad_dist = 2.0f; P.quad_w = 1.4f;
     e = getenv("PWR_ALBW_VR_QUAD");   /* <distance m>,<width m> */
@@ -762,7 +818,7 @@ static int pic_create_locked(uint32_t w, uint32_t h) {
     P.fmt = FMT_SRGB;
     for (int e = 0; e < 2; e++) {
         XrSwapchainCreateInfo ci = { XR_TYPE_SWAPCHAIN_CREATE_INFO };
-        ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT; ci.format = P.fmt; ci.sampleCount = 1;
+        ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT | (CAP.on ? XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT : 0); ci.format = P.fmt; ci.sampleCount = 1;
         ci.width = w; ci.height = h; ci.faceCount = 1; ci.arraySize = 1; ci.mipCount = 1;
         r = xrCreateSwapchain(g_sess, &ci, &P.sc[e]);
         if (r != XR_SUCCESS) { P.sc[e] = XR_NULL_HANDLE; pic_kill_locked(e ? "xrCreateSwapchain(1)" : "xrCreateSwapchain(0)", r); return -1; }
@@ -840,6 +896,28 @@ void vr_xr_pic_release(void) {   /* main thread, after the submit and the fence 
     xqh_unlock();
 }
 
+/* main thread, in xr_pic_frame after the two copies were recorded: 1 when this pair is to be read back too (PWR_ALBW_VR_CAPTURE); *idx the capture's number,
+   *serial the pair's number in it, *label the pose id it carries, *dir the folder, *fmt the swapchain's Vulkan format (R8G8B8A8_SRGB: the bytes are what the layer shows) */
+int vr_xr_capture_begin(uint32_t *idx, uint32_t *serial, uint32_t *label, const char **dir, uint32_t *count) {
+    if (!CAP.cfg) cap_cfg();
+    if (!CAP.on) return 0;
+    int r = 0;
+    pthread_mutex_lock(&P.mx);
+    if (!CAP.left && CAP.t0 > 0 && CAP.next < CAP.nt && now_s() - CAP.t0 >= CAP.t[CAP.next]) {
+        CAP.left = CAP.count; CAP.idx = (unsigned)++CAP.next; CAP.serial = 0; CAP.layer_log = CAP.count + 6;
+        vlog("capture %u: starts (%.1f s after the first projection layer): the next %u eye pairs", CAP.idx, now_s() - CAP.t0, CAP.count);
+    }
+    if (CAP.left) {
+        CAP.left--; *idx = CAP.idx; *serial = CAP.serial++; *label = g_pair_id; *dir = CAP.dir; r = 1;
+        if (count) *count = CAP.count > 16 ? 16 : CAP.count;
+        if (!CAP.left) {   /* one capture never leads straight into the next: times that passed meanwhile are dropped */
+            while (CAP.next < CAP.nt && now_s() - CAP.t0 >= CAP.t[CAP.next]) { vlog("capture time %.1f s skipped: it passed while capture %u was running", CAP.t[CAP.next], CAP.idx); CAP.next++; }
+        }
+    }
+    pthread_mutex_unlock(&P.mx);
+    return r;
+}
+
 /* XR thread: the quad pose, once, ahead of the initial head position (yaw only, level) */
 static void pic_latch_pose(XrTime t) {
     if (P.pose_ok) return;
@@ -895,7 +973,9 @@ static int pic_build_proj(XrCompositionLayerProjection *pl, XrCompositionLayerPr
     if (vr_xr_live()) {   /* stage 2b: the poses and fields of view of the label of the pair released last, never the current pose */
         const uint32_t id = P.label_id;
         if (!id) return 0;   /* nothing labelled has been released yet (the VR camera was not live): the quads */
-        if (layer_account(id, (long long)disp, &lab)) { last_lab = lab; have_last = 1; src = &lab.p; }
+        static uint32_t prev_id;
+        CAP.lay_id = id; CAP.lay_rep = id == prev_id; prev_id = id; CAP.lay_found = 0; CAP.lay_age = 0;
+        if (layer_account(id, (long long)disp, &lab)) { last_lab = lab; have_last = 1; src = &lab.p; CAP.lay_found = 1; CAP.lay_age = (now_s() - lab.wall_sample) * 1000.0; }
         else if (have_last) { pthread_mutex_lock(&pose_mx); LS.lay_fallback++; pthread_mutex_unlock(&pose_mx); src = &last_lab.p; }   /* the ring has moved on: repeat the last labelled views, counted */
         else return 0;
     }
@@ -1032,6 +1112,15 @@ static void *xr_thread(void *arg) {
                 double te1 = now_s(); r = xrEndFrame(g_sess, &ei); double te2 = now_s();
                 if (nl && XR_SUCCEEDED(r)) {
                     pthread_mutex_lock(&P.mx); P.layer_frames++; P.layer_total++; if (is_proj) { P.proj_frames++; P.proj_total++; } pthread_mutex_unlock(&P.mx);
+                    if (is_proj && CAP.on) {
+                        int logit = 0;
+                        pthread_mutex_lock(&P.mx);
+                        if (CAP.t0 == 0) CAP.t0 = now_s();
+                        if (CAP.layer_log) { CAP.layer_log--; logit = 1; }
+                        pthread_mutex_unlock(&P.mx);
+                        if (logit) vlog("capture layer: XR frame %u, pose label %u (%s), pose sample age %.1f ms, display time %lld, %s", xr_total + 1, CAP.lay_id,
+                                        CAP.lay_found ? "in the ring" : "not in the ring: last labelled views", CAP.lay_age, (long long)fs.predictedDisplayTime, CAP.lay_rep ? "a repeated layer (same label as the one before)" : "a new label");
+                    }
                     if (is_proj && !proj_logged) { proj_logged = 1; vlog("first frame with a PROJECTION layer submitted (2 views, %ux%u each, the fixed poses and fields of view above)", P.w, P.h); }
                     if (!P.first_layers_logged) { P.first_layers_logged = 1; vlog("first frame with %d quad layer(s) submitted (%s)", nl, P.swapeyes ? "eyes swapped" : "normal"); }
                 }

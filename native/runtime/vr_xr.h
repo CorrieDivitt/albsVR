@@ -36,6 +36,7 @@ uint32_t vr_label_enqueue(uint32_t type, int top_transfer, uint32_t cur);   /* g
 void vr_label_note_transfer(uint32_t out_addr);   /* pica_vk.c, in the display transfer into a top-screen framebuffer (scan lock held): the label of that address = the tag of the command running */
 int vr_xr_label_pair(uint32_t addr_l, uint32_t addr_r);   /* the presenter (scan lock held): both eyes' framebuffers labelled alike? 1 = go on (copy), 0 = skip (counted) */
 int vr_xr_fixed(vr_fixed_t *out);       /* 1 and the values once they exist (any thread), else 0 */
+int vr_xr_fake_angles(double *yaw, double *pitch);   /* the made-up head's angles at the last P1 (0: not fake) */
 void vr_xr_fake_latch(void);            /* PWR_ALBW_VR_FAKEPOSE: publish the made-up pose (once) */
 int vr_xr_init(void);      /* load the runtime, instance, system, requirements, views, blend modes; 0 = ok */
 VkResult vr_xr_create_vk_instance(const VkInstanceCreateInfo *ci, VkInstance *out);   /* xrCreateVulkanInstanceKHR; VK_SUCCESS = ok */
@@ -56,5 +57,7 @@ void vr_xr_pic_skip(int reason);   /* count a skipped frame (VR_SKIP_*) */
 /* creates/recreates the swapchains for w x h, acquires and waits (100 ms) for one image of each; 0 = ok, out[eye] are the images to
    copy into (transition from UNDEFINED, leave in COLOR_ATTACHMENT_OPTIMAL). Non-zero: skipped (counted) or picture path disabled. */
 int vr_xr_pic_acquire(uint32_t w, uint32_t h, VkImage out[2]);
+/* PWR_ALBW_VR_CAPTURE (a test, off unless set): 1 when the pair just copied is to be read back too (its capture number, its number in the capture, its pose label, the folder) */
+int vr_xr_capture_begin(uint32_t *idx, uint32_t *serial, uint32_t *label, const char **dir, uint32_t *count);
 void vr_xr_pic_release(void);  /* after the vkQueueSubmit that recorded the copies and the fence wait: xrReleaseSwapchainImage for each image */
 #endif

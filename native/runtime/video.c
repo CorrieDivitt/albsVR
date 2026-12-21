@@ -50,6 +50,8 @@
 #include <string.h>
 #include <pthread.h>
 extern int g_input_none;
+/* PWR_TEST_PAD (2026-12-20): the agents' hidden test mode (--input=none) still reads that scripted virtual pad; real devices stay closed (pad_open) */
+#define g_input_none (g_input_none && !getenv("PWR_TEST_PAD"))
 
 #define TOP_W 400
 #define BOT_W 320
@@ -309,15 +311,25 @@ static void apply_fullscreen(void) {
 /* A window to go fullscreen is made hidden and shown once it is: made at its windowed size, it showed for two frames
    first, a small window with a blank title bar in the middle of the screen (2026-11-14, the user's video: "a flash"
    as the game started from Steam) */
+/* PWR_TEST_HIDDEN=1 (or --hidden): the agents' test mode. No window shown, no sound, no input devices (main.c); the window
+   is made hidden. PWR_TEST_SHOTS=<s>[,<s>...] + PWR_TEST_SHOT_DIR=<folder>: the presented image saved as PNG at those times
+   after the first frame; PWR_TEST_EXIT_AT=<s>: the run ends then. All off without the switches. */
+static int test_hidden(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("PWR_TEST_HIDDEN"); v = e && *e && *e != '0'; }
+    return v;
+}
+static int test_shots_on(void) { static int v = -1; if (v < 0) v = test_hidden() && getenv("PWR_TEST_SHOTS") && *getenv("PWR_TEST_SHOTS"); return v; }
 static Uint32 hidden_until_fullscreen(void) {
 #ifdef __ANDROID__
     return 0;
 #else
-    return opt_fs ? SDL_WINDOW_HIDDEN : 0;
+    return (opt_fs || test_hidden()) ? SDL_WINDOW_HIDDEN : 0;
 #endif
 }
 static void show_fullscreen(void) {
 #ifndef __ANDROID__
+    if (test_hidden()) return;
     SDL_ShowWindow(win);
     SDL_RaiseWindow(win);
 #endif
@@ -760,7 +772,7 @@ static int create_swapchain(void) {
     uint32_t n = caps.minImageCount + 1; if (caps.maxImageCount && n > caps.maxImageCount) n = caps.maxImageCount;
     VkSwapchainCreateInfoKHR ci = { .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = surf, .minImageCount = n,
         .imageFormat = sc_format, .imageColorSpace = cs, .imageExtent = sc_extent, .imageArrayLayers = 1,
-        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (test_shots_on() ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
         .preTransform = transform, .compositeAlpha = alpha,
         .presentMode = present_mode(), .clipped = VK_TRUE, .oldSwapchain = swap };
     sc_present_mode = ci.presentMode;
@@ -1516,7 +1528,7 @@ int video_init(int scale) {
 #ifdef _WIN32
     SDL_SetHint(SDL_HINT_JOYSTICK_THREAD, "1");   /* the device notifications on SDL's thread (pad_thread_main) */
 #endif
-    if (!g_input_none) steam_pads_prepare();   /* Steam Input's virtual controllers, when a launcher left out Steam's settings (#18) */
+    if (!g_input_none && !getenv("PWR_TEST_PAD")) steam_pads_prepare();   /* Steam Input's virtual controllers, when a launcher left out Steam's settings (#18) */
 #ifdef SDL_HINT_IME_SHOW_UI
     SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1");   /* (an input method's own list of kanji, as a Japanese name is typed) */
 #endif
@@ -1930,6 +1942,7 @@ static void next_layout(void) {
     fprintf(stderr, "pwr: layout %s\n", layout_names[opt_layout]);
 }
 
+extern int albw_capture_pending(void); extern int albw_capture_eye_take(unsigned *n, unsigned *k, char *dir, size_t dn); extern void albw_capture_request(void); extern int albw_capture_enabled(void);   /* albw/capture.cpp */
 /* hotkeys (never passed to the game): F11 / Alt+Enter fullscreen, F9 next layout. Returns 1 when the key was a hotkey. */
 static int hotkey(const SDL_KeyboardEvent *k) {
     if (k->type != SDL_KEYDOWN || k->repeat) return k->keysym.sym == SDLK_F11 || k->keysym.sym == SDLK_F9 || k->keysym.sym == SDLK_F5 || k->keysym.sym == SDLK_F8 || (k->keysym.sym == SDLK_RETURN && (k->keysym.mod & KMOD_ALT));
@@ -1938,7 +1951,7 @@ static int hotkey(const SDL_KeyboardEvent *k) {
     if (k->keysym.sym == SDLK_F11 || (k->keysym.sym == SDLK_RETURN && (k->keysym.mod & KMOD_ALT))) {
         opt_fs = opt_fs ? 0 : fs_last; apply_fullscreen(); albw_overlay_fullscreen(opt_fs != 0); return 1;
     }
-    if (k->keysym.sym == SDLK_F9) { if (debug_layout()) next_layout(); return 1; }
+    if (k->keysym.sym == SDLK_F9) { if (albw_capture_enabled()) albw_capture_request(); else if (debug_layout()) next_layout(); return 1; }   /* (H53: with PWR_ALBW_CAPTURE=1 F9 is "capture this frame") */
     return 0;
 }
 
@@ -2049,6 +2062,118 @@ static void xr_pic_copy(const Img *src, VkImage dst) {
 }
 /* inside the scan lock window, after hi_screen for both eyes (l, r: NULL when that eye has no image at the internal resolution). Returns 1
    when swapchain images were acquired and the copies recorded: the caller releases them (vr_xr_pic_release) after the submit and its fence. */
+/* PWR_ALBW_VR_CAPTURE (vr_xr.c; a test, off unless set): the pair just copied is also read back, in the same submit, from the swapchain images as they
+   are submitted (R8G8B8A8_SRGB: the bytes are the 8-bit values the layer shows; copied tightly packed, no row pitch), and written to PNGs after the fence. */
+/* Capture pool (2026-12-20): the game's submit only records the GPU copy into a slot's host-visible buffers (two per eye pair, ~2 x w*h*4 bytes). After the
+   submit's fence the slot is handed to one background writer thread (no copy: the writer reads the mapped memory), which encodes the PNGs and frees the slot.
+   No file I/O and no encoding on the game or XR threads. Slots are made on demand, at most the capture's pair count (<= 16); with no free slot the pair is
+   skipped (logged), never waited for. Slot states: 0 free, 1 recorded (game thread, until its fence), 2 queued (writer), 3 being written. */
+typedef struct { int state; unsigned seq; uint32_t idx, serial, label, w, h; int eye, eye_n; char dir[1024]; VkBuffer buf[2]; VkDeviceMemory mem[2]; uint8_t *ptr[2]; VkDeviceSize cap; double tq; } XrCapSlot;
+static struct { XrCapSlot s[16]; int n; XrCapSlot *cur; unsigned seq; int thread; pthread_mutex_t mx; pthread_cond_t cv; } xr_cap = { .mx = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+static void shot_chunk(FILE *f, const char *type, const uint8_t *d, uint32_t n);
+static void png_write_rgba8(const char *path, uint32_t w, uint32_t h, const uint8_t *px) {   /* writer thread; stored zlib blocks (level 0), RGB */
+    const size_t rowb = (size_t)w * 3 + 1, raw = rowb * h;
+    uint8_t *img = malloc(raw); FILE *f = img ? fopen(path, "wb") : NULL;
+    if (!f) { free(img); fprintf(stderr, "vr: capture: cannot write %s\n", path); return; }
+    setvbuf(f, NULL, _IOFBF, 1 << 20);
+    for (uint32_t y = 0; y < h; y++) { uint8_t *o = img + y * rowb; const uint8_t *s = px + (size_t)y * w * 4; *o++ = 0; for (uint32_t x = 0; x < w; x++, s += 4) { *o++ = s[0]; *o++ = s[1]; *o++ = s[2]; } }
+    uint32_t a = 1, b = 0;
+    for (size_t off = 0; off < raw; ) { const size_t n = raw - off < 5552 ? raw - off : 5552; for (size_t i = 0; i < n; i++) { a += img[off + i]; b += a; } a %= 65521; b %= 65521; off += n; }
+    const size_t nb = (raw + 65534) / 65535, zn = 2 + raw + nb * 5 + 4;
+    uint8_t *z = malloc(zn); if (!z) { fclose(f); free(img); return; }
+    size_t zp = 0; z[zp++] = 0x78; z[zp++] = 0x01;
+    for (size_t off = 0; off < raw; off += 65535) {
+        const size_t n = raw - off < 65535 ? raw - off : 65535;
+        z[zp++] = off + n >= raw; z[zp++] = (uint8_t)n; z[zp++] = (uint8_t)(n >> 8); z[zp++] = (uint8_t)~n; z[zp++] = (uint8_t)(~n >> 8);
+        memcpy(z + zp, img + off, n); zp += n;
+    }
+    z[zp++] = (uint8_t)(b >> 8); z[zp++] = (uint8_t)b; z[zp++] = (uint8_t)(a >> 8); z[zp++] = (uint8_t)a;
+    static const uint8_t sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+    uint8_t ihdr[13] = { (uint8_t)(w >> 24), (uint8_t)(w >> 16), (uint8_t)(w >> 8), (uint8_t)w, (uint8_t)(h >> 24), (uint8_t)(h >> 16), (uint8_t)(h >> 8), (uint8_t)h, 8, 2, 0, 0, 0 };
+    fwrite(sig, 1, 8, f); shot_chunk(f, "IHDR", ihdr, 13); shot_chunk(f, "IDAT", z, (uint32_t)zp); shot_chunk(f, "IEND", NULL, 0);
+    fclose(f); free(z); free(img);
+}
+static void *xr_cap_writer(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&xr_cap.mx);
+        XrCapSlot *s = NULL;
+        for (;;) {
+            for (int i = 0; i < xr_cap.n; i++) if (xr_cap.s[i].state == 2 && (!s || xr_cap.s[i].seq < s->seq)) s = &xr_cap.s[i];
+            if (s) break;
+            pthread_cond_wait(&xr_cap.cv, &xr_cap.mx);
+        }
+        s->state = 3;
+        pthread_mutex_unlock(&xr_cap.mx);
+        const double t0 = now_s(); char path[1200];
+        for (int e = 0; e < 2; e++) {
+            if (s->eye) {   /* (PWR_TEST_SHOTS in FAKEPOSE: eye_NN_L.png, or eye_NN_KK_L.png in a burst) */
+                if (s->eye_n > 1) snprintf(path, sizeof path, "%s/eye_%02u_%02u_%c.png", s->dir, s->idx, s->serial, e ? 'R' : 'L');
+                else snprintf(path, sizeof path, "%s/eye_%02u_%c.png", s->dir, s->idx, e ? 'R' : 'L');
+            } else snprintf(path, sizeof path, "%s/xr_%u_%u_%c.png", s->dir, s->idx, s->serial, e ? 'R' : 'L');
+            png_write_rgba8(path, s->w, s->h, s->ptr[e]);
+        }
+        if (s->eye) fprintf(stderr, "test: eye shot %u frame %u of %d written in %s (%ux%u an eye, %.0f ms)\n", s->idx, s->serial, s->eye_n, s->dir, s->w, s->h, (now_s() - t0) * 1e3);
+        else fprintf(stderr, "vr: capture %u pair %u: pose label %u, %ux%u, written %s/xr_%u_%u_L.png and _R.png in %.0f ms (queued %.0f ms before)\n", s->idx, s->serial, s->label, s->w, s->h, s->dir, s->idx, s->serial, (now_s() - t0) * 1e3, (t0 - s->tq) * 1e3);
+        pthread_mutex_lock(&xr_cap.mx); s->state = 0; pthread_mutex_unlock(&xr_cap.mx);
+    }
+    return NULL;
+}
+static void xr_cap_free(XrCapSlot *s) {
+    for (int e = 0; e < 2; e++) if (s->buf[e]) { vkUnmapMemory(dev, s->mem[e]); vkDestroyBuffer(dev, s->buf[e], NULL); vkFreeMemory(dev, s->mem[e], NULL); s->buf[e] = VK_NULL_HANDLE; }
+    s->cap = 0;
+}
+static int xr_cap_alloc(XrCapSlot *s, VkDeviceSize need) {
+    xr_cap_free(s);
+    for (int e = 0; e < 2; e++) {
+        VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = need, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT };
+        if (vkCreateBuffer(dev, &bi, NULL, &s->buf[e]) != VK_SUCCESS) { s->buf[e] = VK_NULL_HANDLE; xr_cap_free(s); return 0; }
+        VkMemoryRequirements mr; vkGetBufferMemoryRequirements(dev, s->buf[e], &mr);
+        VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
+            .memoryTypeIndex = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) };
+        if (vkAllocateMemory(dev, &ai, NULL, &s->mem[e]) != VK_SUCCESS) { vkDestroyBuffer(dev, s->buf[e], NULL); s->buf[e] = VK_NULL_HANDLE; xr_cap_free(s); return 0; }
+        vkBindBufferMemory(dev, s->buf[e], s->mem[e], 0);
+        if (vkMapMemory(dev, s->mem[e], 0, need, 0, (void **)&s->ptr[e]) != VK_SUCCESS) { vkFreeMemory(dev, s->mem[e], NULL); vkDestroyBuffer(dev, s->buf[e], NULL); s->buf[e] = VK_NULL_HANDLE; xr_cap_free(s); return 0; }
+    }
+    s->cap = need; return 1;
+}
+static void xr_cap_record(const uint32_t idx, const uint32_t serial, const uint32_t label, const char *dir, uint32_t count, uint32_t w, uint32_t h, const VkImage img[2]) {
+    const VkDeviceSize need = (VkDeviceSize)w * h * 4;
+    XrCapSlot *s = NULL;
+    pthread_mutex_lock(&xr_cap.mx);
+    for (int i = 0; i < xr_cap.n && !s; i++) if (xr_cap.s[i].state == 0) s = &xr_cap.s[i];
+    if (!s && xr_cap.n < 16 && (unsigned)xr_cap.n < count) { s = &xr_cap.s[xr_cap.n++]; }
+    if (s) s->state = 1;
+    pthread_mutex_unlock(&xr_cap.mx);
+    if (!s) { fprintf(stderr, "vr: capture %u pair %u: SKIPPED (pose label %u): the writer is behind, all %d slots busy\n", idx, serial, label, xr_cap.n); return; }
+    if (s->cap < need) {   /* a new slot, or the pictures grew: the buffers are made here (once per slot) */
+        if (!xr_cap_alloc(s, need)) { fprintf(stderr, "vr: capture %u pair %u: SKIPPED: cannot allocate %.0f MB\n", idx, serial, 2.0 * (double)need / 1048576.0); s->state = 0; return; }
+        fprintf(stderr, "vr: capture pool: slot %d made, %.0f MB (%ux%u x2 eyes); the pool is now %d slot(s) = %.0f MB, at most %u\n", (int)(s - xr_cap.s) + 1, 2.0 * (double)need / 1048576.0, w, h, xr_cap.n, xr_cap.n * 2.0 * (double)need / 1048576.0, count);
+    }
+    for (int e = 0; e < 2; e++) {
+        barrier_img(img[e], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        VkBufferImageCopy c = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { w, h, 1 } };
+        vkCmdCopyImageToBuffer(cmdbuf, img[e], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->buf[e], 1, &c);
+        barrier_img(img[e], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    }
+    s->eye = 0; s->idx = idx; s->serial = serial; s->label = label; s->w = w; s->h = h; snprintf(s->dir, sizeof s->dir, "%s", dir);
+    xr_cap.cur = s;
+    fprintf(stderr, "vr: capture %u pair %u: recorded (pose label %u), slot %d\n", idx, serial, label, (int)(s - xr_cap.s) + 1);
+}
+/* after the submit's fence wait (ok: it succeeded; the GPU copy is done): hand the slot to the writer, or give it back */
+static void xr_cap_write(int ok) {
+    XrCapSlot *s = xr_cap.cur; if (!s) return;
+    xr_cap.cur = NULL;
+    pthread_mutex_lock(&xr_cap.mx);
+    if (!ok) s->state = 0;   /* (the GPU may still write it later: the next capture into it would be wrong; this only happens when the fence timed out) */
+    else {
+        if (!xr_cap.thread) { pthread_t t; if (pthread_create(&t, NULL, xr_cap_writer, NULL) == 0) { pthread_detach(t); xr_cap.thread = 1; } }
+        if (xr_cap.thread) { s->state = 2; s->seq = ++xr_cap.seq; s->tq = now_s(); pthread_cond_signal(&xr_cap.cv); }
+        else s->state = 0;
+    }
+    pthread_mutex_unlock(&xr_cap.mx);
+    fprintf(stderr, "vr: capture %u pair %u: %s\n", s->idx, s->serial, ok && xr_cap.thread ? "queued for the writer" : "DROPPED (fence failed or no writer thread)");
+}
 static int xr_pic_frame(const ScreenSource *top, const Img *l, const Img *r) {
     vr_xr_pic_note_source(0, top->addr, l ? l->w : 0, l ? l->h : 0);
     vr_xr_pic_note_source(1, top->right, r ? r->w : 0, r ? r->h : 0);
@@ -2060,6 +2185,7 @@ static int xr_pic_frame(const ScreenSource *top, const Img *l, const Img *r) {
     VkImage out[2];
     if (vr_xr_pic_acquire(l->w, l->h, out)) return 0;
     xr_pic_copy(l, out[0]); xr_pic_copy(r, out[1]);
+    { uint32_t ci, cs, cl, cn = 8; const char *cd; if (vr_xr_capture_begin(&ci, &cs, &cl, &cd, &cn)) xr_cap_record(ci, cs, cl, cd, cn, l->w, l->h, out); }   /* (PWR_ALBW_VR_CAPTURE) */
     return 1;
 }
 
@@ -2222,6 +2348,124 @@ static int gl_frame(int dw, int dh, const ScreenSource *top, const ScreenSource 
    tools/dev/hdr_sim.py works out the HDR picture from them for any settings (2026-11-15: an HDR10 window's screen
    captures look washed out, so the output itself cannot be judged from one) */
 static VkBuffer dump_buf; static VkDeviceMemory dump_mem; static uint8_t *dump_ptr; static VkDeviceSize dump_size;
+/* ---- PWR_TEST_SHOTS: the presented image as PNG (uncompressed deflate: no zlib needed) ---- */
+static VkBuffer shot_buf; static VkDeviceMemory shot_mem; static uint8_t *shot_ptr; static VkDeviceSize shot_cap;
+static uint32_t shot_w, shot_h; static int shot_bgra, shot_n, shot_pending;
+static double shot_t0 = -1;
+static int shot_due(void) {
+    const char *list = getenv("PWR_TEST_SHOTS");
+    if (shot_t0 < 0) shot_t0 = now_s();
+    const double t = now_s() - shot_t0;
+    for (int i = 0; list && *list; i++) {
+        char *end; const double at = strtod(list, &end);
+        if (end == list) break;
+        if (i == shot_n) return t >= at;
+        list = *end == ',' ? end + 1 : end;
+    }
+    return 0;
+}
+static int shot_record(uint32_t idx) {
+    if (!shot_due()) return 0;
+    if (sc_format != VK_FORMAT_B8G8R8A8_UNORM && sc_format != VK_FORMAT_B8G8R8A8_SRGB && sc_format != VK_FORMAT_R8G8B8A8_UNORM && sc_format != VK_FORMAT_R8G8B8A8_SRGB) {
+        fprintf(stderr, "test: shot skipped: swapchain format %d is not 8-bit RGBA/BGRA\n", (int)sc_format); shot_n++; return 0;
+    }
+    const VkDeviceSize need = (VkDeviceSize)sc_extent.width * sc_extent.height * 4;
+    if (shot_cap < need) {
+        if (shot_buf) { vkUnmapMemory(dev, shot_mem); vkDestroyBuffer(dev, shot_buf, NULL); vkFreeMemory(dev, shot_mem, NULL); shot_buf = VK_NULL_HANDLE; shot_cap = 0; }
+        VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = need, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT };
+        if (vkCreateBuffer(dev, &bi, NULL, &shot_buf) != VK_SUCCESS) { shot_buf = VK_NULL_HANDLE; return 0; }
+        VkMemoryRequirements mr; vkGetBufferMemoryRequirements(dev, shot_buf, &mr);
+        VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
+            .memoryTypeIndex = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) };
+        if (vkAllocateMemory(dev, &ai, NULL, &shot_mem) != VK_SUCCESS) { vkDestroyBuffer(dev, shot_buf, NULL); shot_buf = VK_NULL_HANDLE; return 0; }
+        vkBindBufferMemory(dev, shot_buf, shot_mem, 0);
+        if (vkMapMemory(dev, shot_mem, 0, need, 0, (void **)&shot_ptr) != VK_SUCCESS) return 0;
+        shot_cap = need;
+    }
+    barrier_img(sc_images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    VkBufferImageCopy c = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { sc_extent.width, sc_extent.height, 1 } };
+    vkCmdCopyImageToBuffer(cmdbuf, sc_images[idx], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, shot_buf, 1, &c);
+    shot_w = sc_extent.width; shot_h = sc_extent.height; shot_bgra = sc_format == VK_FORMAT_B8G8R8A8_UNORM || sc_format == VK_FORMAT_B8G8R8A8_SRGB;
+    return 1;
+}
+/* PWR_TEST_SHOTS in FAKEPOSE (no swapchain images): each eye's picture at its render size, copied from hi_screen's image into a capture slot in the frame's
+   own command buffer and written by the capture writer thread (no encoding or file I/O on the game thread; the frame's fence is waited for as for shot_write).
+   PWR_TEST_SHOT_BURST=<n>: n consecutive frames per shot time. Files: eye_NN_L.png / _R.png (NN: the window shot's number), eye_NN_KK_L.png in a burst. */
+static int eye_burst = -1, eye_left, eye_k, eye_for = -1;
+/* H53 (PWR_ALBW_CAPTURE): the eyes' copy for a capture's frame (albw/capture.cpp), into its folder, as eye_<n>_<k>_L.png / _R.png: the same record and writer */
+static int eye_shot_rec(const Img *l, const Img *r, uint32_t shot, uint32_t k, int burst, const char *dirp);
+static int eye_shot_frame(const Img *l, const Img *r) {
+    if (eye_burst < 0) { const char *e = getenv("PWR_TEST_SHOT_BURST"); eye_burst = e ? atoi(e) : 1; if (eye_burst < 1) eye_burst = 1; if (eye_burst > 64) eye_burst = 64; }
+    if (!eye_left && shot_due() && eye_for != shot_n) { eye_for = shot_n; eye_left = eye_burst; eye_k = 0; }
+    if (!eye_left) return 0;
+    eye_left--;
+    return eye_shot_rec(l, r, (uint32_t)eye_for, (uint32_t)eye_k++, eye_burst, getenv("PWR_TEST_SHOT_DIR"));
+}
+static int eye_shot_rec(const Img *l, const Img *r, uint32_t shot, uint32_t k, int burst, const char *dirp) {
+    const uint32_t w = l->w, h = l->h;
+    const VkDeviceSize need = (VkDeviceSize)w * h * 4; const unsigned count = burst < 2 ? 2 : burst > 16 ? 16 : (unsigned)burst;
+    XrCapSlot *s = NULL;
+    pthread_mutex_lock(&xr_cap.mx);
+    for (int i = 0; i < xr_cap.n && !s; i++) if (xr_cap.s[i].state == 0) s = &xr_cap.s[i];
+    if (!s && xr_cap.n < 16 && (unsigned)xr_cap.n < count) s = &xr_cap.s[xr_cap.n++];
+    if (s) s->state = 1;
+    pthread_mutex_unlock(&xr_cap.mx);
+    if (!s) { fprintf(stderr, "test: eye shot %u frame %u SKIPPED: the writer is behind, all %d slots busy\n", shot, k, xr_cap.n); return 0; }
+    if (s->cap < need && !xr_cap_alloc(s, need)) { fprintf(stderr, "test: eye shot %u frame %u SKIPPED: cannot allocate %.0f MB\n", shot, k, 2.0 * (double)need / 1048576.0); s->state = 0; return 0; }
+    const Img *src[2] = { l, r };
+    for (int e = 0; e < 2; e++) {
+        barrier_img(src[e]->img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        VkBufferImageCopy c = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { w, h, 1 } };
+        vkCmdCopyImageToBuffer(cmdbuf, src[e]->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->buf[e], 1, &c);
+        barrier_img(src[e]->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT);
+    }
+    s->eye = 1; s->eye_n = burst; s->idx = shot; s->serial = k; s->label = 0; s->w = w; s->h = h;
+    snprintf(s->dir, sizeof s->dir, "%s", dirp && *dirp ? dirp : ".");
+    xr_cap.cur = s;
+    return 1;
+}
+static uint32_t shot_crc(uint32_t c, const uint8_t *p, size_t n) {
+    static uint32_t tab[256];
+    if (!tab[1]) for (uint32_t i = 0; i < 256; i++) { uint32_t v = i; for (int k = 0; k < 8; k++) v = v & 1 ? 0xEDB88320u ^ (v >> 1) : v >> 1; tab[i] = v; }
+    c = ~c; for (size_t i = 0; i < n; i++) c = tab[(c ^ p[i]) & 255] ^ (c >> 8); return ~c;
+}
+static void shot_chunk(FILE *f, const char *type, const uint8_t *d, uint32_t n) {
+    uint8_t h[8] = { (uint8_t)(n >> 24), (uint8_t)(n >> 16), (uint8_t)(n >> 8), (uint8_t)n, (uint8_t)type[0], (uint8_t)type[1], (uint8_t)type[2], (uint8_t)type[3] };
+    fwrite(h, 1, 8, f); if (n) fwrite(d, 1, n, f);
+    uint32_t c = shot_crc(shot_crc(0, h + 4, 4), d, n);
+    uint8_t t[4] = { (uint8_t)(c >> 24), (uint8_t)(c >> 16), (uint8_t)(c >> 8), (uint8_t)c }; fwrite(t, 1, 4, f);
+}
+static void shot_write(void) {   /* after the frame's fence */
+    if (vk_wait_fences(dev, 1, &fence) != VK_SUCCESS) return;
+    const char *dir = getenv("PWR_TEST_SHOT_DIR"); char path[1024];
+    snprintf(path, sizeof path, "%s/shot_%02d.png", dir && *dir ? dir : ".", shot_n);
+    const size_t rowb = (size_t)shot_w * 3 + 1, raw = rowb * shot_h;
+    uint8_t *img = malloc(raw);
+    FILE *f = img ? fopen(path, "wb") : NULL;
+    if (!f) { free(img); fprintf(stderr, "test: shot %d: cannot write %s\n", shot_n, path); shot_n++; return; }
+    for (uint32_t y = 0; y < shot_h; y++) {
+        uint8_t *o = img + y * rowb; const uint8_t *s = shot_ptr + (size_t)y * shot_w * 4; *o++ = 0;
+        for (uint32_t x = 0; x < shot_w; x++, s += 4) { *o++ = s[shot_bgra ? 2 : 0]; *o++ = s[1]; *o++ = s[shot_bgra ? 0 : 2]; }
+    }
+    /* zlib stream: stored blocks */
+    const size_t nb = (raw + 65534) / 65535, zn = 2 + raw + nb * 5 + 4;
+    uint8_t *z = malloc(zn); size_t zp = 0; z[zp++] = 0x78; z[zp++] = 0x01;
+    uint32_t a = 1, b = 0;
+    for (size_t off = 0; off < raw; off += 65535) {
+        const size_t n = raw - off < 65535 ? raw - off : 65535;
+        z[zp++] = off + n >= raw; z[zp++] = (uint8_t)n; z[zp++] = (uint8_t)(n >> 8); z[zp++] = (uint8_t)~n; z[zp++] = (uint8_t)(~n >> 8);
+        memcpy(z + zp, img + off, n); zp += n;
+        for (size_t i = 0; i < n; i++) { a = (a + img[off + i]) % 65521; b = (b + a) % 65521; }
+    }
+    z[zp++] = (uint8_t)(b >> 8); z[zp++] = (uint8_t)b; z[zp++] = (uint8_t)(a >> 8); z[zp++] = (uint8_t)a;
+    static const uint8_t sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+    uint8_t ihdr[13] = { (uint8_t)(shot_w >> 24), (uint8_t)(shot_w >> 16), (uint8_t)(shot_w >> 8), (uint8_t)shot_w, (uint8_t)(shot_h >> 24), (uint8_t)(shot_h >> 16), (uint8_t)(shot_h >> 8), (uint8_t)shot_h, 8, 2, 0, 0, 0 };
+    fwrite(sig, 1, 8, f); shot_chunk(f, "IHDR", ihdr, 13); shot_chunk(f, "IDAT", z, (uint32_t)zp); shot_chunk(f, "IEND", NULL, 0);
+    fclose(f); free(z); free(img);
+    fprintf(stderr, "test: shot %d saved: %s (%ux%u, %.1f s)\n", shot_n, path, shot_w, shot_h, now_s() - shot_t0);
+    shot_n++;
+}
+
 static float dump_paper, dump_peak = -1, dump_knee, dump_desat;   /* dump_peak >= 0: copies recorded this frame, written after it */
 static int dump_wanted(void) {   /* 1 when a dump time has come (each once) */
     static const char *list; static int checked, done; static double t0;
@@ -2529,6 +2773,11 @@ int video_frame(void) {
         }
     }
     if (!g_input_none) steam_controller_front(SDL_GetKeyboardFocus() != NULL);
+    if (test_hidden()) {   /* PWR_TEST_EXIT_AT=<s>: a clean end of the run */
+        static double t0 = -1, at = -2;
+        if (t0 < 0) { t0 = now_s(); const char *x = getenv("PWR_TEST_EXIT_AT"); at = x ? atof(x) : -1; fprintf(stderr, "test: PWR_TEST_HIDDEN on: hidden window, no sound, no input devices%s%s\n", test_shots_on() ? ", shots to " : "", test_shots_on() ? (getenv("PWR_TEST_SHOT_DIR") ? getenv("PWR_TEST_SHOT_DIR") : ".") : ""); }
+        if (at >= 0 && now_s() - t0 >= at) { fprintf(stderr, "test: PWR_TEST_EXIT_AT reached (%.1f s): exiting\n", at); return 0; }
+    }
     while (stage_set(STAGE_MAIN, "reading the window's messages (SDL_PollEvent)"), SDL_PollEvent(&e)) {
         stage_set(STAGE_MAIN, "handling a window or controller event");
         if (e.type == SDL_QUIT) return 0;
@@ -2616,6 +2865,8 @@ int video_frame(void) {
                 int c = input_pad_control_now(e.cbutton.button);
                 (void)c;   /* (Samus Returns' ZL and ZR were taps on its HUD; here input.c makes them L and R) */
             }
+            if (e.cbutton.button == SDL_CONTROLLER_BUTTON_RIGHTSTICK && albw_capture_enabled() && input_pad_control_now(e.cbutton.button) < 0) {   /* H53 PWR_ALBW_CAPTURE=1: the right stick's click is "capture this frame" (the game does not use it; the fast-forward is off meanwhile) */
+                if (e.type == SDL_CONTROLLERBUTTONDOWN) albw_capture_request(); break; }
             if (e.cbutton.button == SDL_CONTROLLER_BUTTON_RIGHTSTICK && input_pad_control_now(e.cbutton.button) < 0) {
                 ff_pad = e.type == SDL_CONTROLLERBUTTONDOWN; break; }   /* fast-forward (video_fast_forward) */
             input_pad_sdl(e.cbutton.button, e.type == SDL_CONTROLLERBUTTONDOWN); break;
@@ -2915,6 +3166,7 @@ int video_frame(void) {
     }
     static uint32_t frame_mark; frame_mark++;
     vk_mark(cmdbuf, VKM_FRAME, frame_mark);   /* (vk_diag.h: where the GPU was, if it is lost) */
+    int xr_eye_cap = 0;   /* PWR_TEST_SHOTS in FAKEPOSE: the eyes' copies recorded, handed to the writer after the fence */
     int xr_pic = 0;   /* PWR_ALBW_VR: swapchain images acquired for this frame, their copies recorded */
     if (gpu_ok && vk_hw) pica_vk_scan_lock(1);   /* until submitted: a 3D resolution change must not free a scan-out image in use */
     if (gpu_ok) {
@@ -2938,6 +3190,11 @@ int video_frame(void) {
         if (stereo_mode && top.right) { ScreenSource r = top; r.addr = top.right; sr = hi_screen(2, &r, TOP_W); }
         if (vr_xr_pic_enabled()) xr_pic = xr_pic_frame(&top, st, stereo_mode && top.right ? sr : NULL);   /* before the stand-ins below: only real per-eye images */
         else if (vr_xr_live() && vr_xr_fake() && stereo_mode && top.right) vr_xr_label_pair(top.addr, top.right);   /* PWR_ALBW_VR_FAKEPOSE: no swapchains; the pair's labels are checked and counted all the same */
+        if (test_shots_on() && vr_xr_fake() && !xr_pic && stereo_mode && top.right && st && sr && st->w == sr->w && st->h == sr->h) xr_eye_cap = eye_shot_frame(st, sr);   /* PWR_TEST_SHOTS in FAKEPOSE: both eyes at render size */
+        if (!xr_eye_cap && albw_capture_pending() && stereo_mode && top.right && st && sr && st->w == sr->w && st->h == sr->h && !xr_cap.cur) {   /* H53 PWR_ALBW_CAPTURE: the next 3 pictures after the button, both eyes at render size (once the capture is on, one cheap flag per frame) */
+            unsigned cn, ck; char cd[1024];
+            if (albw_capture_eye_take(&cn, &ck, cd, sizeof cd)) xr_eye_cap = eye_shot_rec(st, sr, cn, ck, 3, cd);
+        }
         if (!st) st = &tex_top; if (!sb) sb = &tex_bot;
         if (!sr) sr = st;
         const Img *sbeams = single && need_bottom ? beam_slots(sb) : sb;   /* R held: the beam slots before it (outside the passes) */
@@ -3048,7 +3305,8 @@ int video_frame(void) {
         VkBufferImageCopy cp = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { sc_extent.width, sc_extent.height, 1 } };
         vkCmdCopyBufferToImage(cmdbuf, stage, sc_images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
     }
-    barrier_img(sc_images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
+    const int shot = test_shots_on() && shot_record(idx);   /* PWR_TEST_SHOTS: the image copied to a buffer, written after the frame */
+    barrier_img(sc_images[idx], shot ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, shot ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT, 0);
     vk_mark(cmdbuf, VKM_FRAME_END, frame_mark);
     if (vid_qp) { vkCmdWriteTimestamp(cmdbuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vid_qp, 1); vid_qp_written = 1; }
     vkEndCommandBuffer(cmdbuf);
@@ -3101,12 +3359,14 @@ int video_frame(void) {
     }
     g_vid_wait_present += wait_clock() - w2;
     queue_release();   /* (with what the GX thread submitted meanwhile) */
-    if (xr_pic) {   /* the session is on another queue: nothing orders its use of the images behind our copy, so wait for the submit's fence first */
+    if (xr_pic || xr_eye_cap) {   /* the session is on another queue: nothing orders its use of the images behind our copy, so wait for the submit's fence first */
         double tf = now_s(); VkResult wr = vkWaitForFences(dev, 1, &fence, VK_TRUE, 100000000ull);
-        vr_xr_note_fence_wait((now_s() - tf) * 1000.0, wr != VK_SUCCESS);
-        vr_xr_pic_release();
+        if (xr_pic) vr_xr_note_fence_wait((now_s() - tf) * 1000.0, wr != VK_SUCCESS);
+        xr_cap_write(wr == VK_SUCCESS);   /* (PWR_ALBW_VR_CAPTURE, or the eye shots: nothing pending unless a capture is on) */
+        if (xr_pic) vr_xr_pic_release();
     }
     if (dump_peak >= 0) { dump_write(dump_paper, dump_peak, dump_knee, dump_desat); dump_peak = -1; }   /* PWR_HDR_DUMP */
+    if (shot) shot_write();
     stage_set(STAGE_MAIN, stage_was);
 #ifdef __ANDROID__
     if (r == VK_SUBOPTIMAL_KHR) r = VK_SUCCESS;   /* not pre-rotated (create_swapchain: the compositor turns it), every frame */

@@ -1963,9 +1963,26 @@ typedef struct {
     uint8_t dt, dw, gpu, ste, sref, scmask, swmask; VkCompareOp sfn; VkStencilOp sop[3];   /* sop: fail, depth fail, pass */
     uint8_t clear; float clear_rgba[4], clear_z;   /* the target cleared first, and its depth (2) (pica_vk_draw_: shown) */
     VkDescriptorBufferInfo b[5]; VkDescriptorImageInfo ii[3]; VkDeviceSize voff, ioff; uint32_t nidx;
+    VkBuffer ib;   /* its indices' buffer: the NB cache's (H46), or NULL for the ring's */
 } DrawRec;
 static DrawRec *recs; static uint32_t nrec, caprec, seg = 1;
 static int world_wide_seen;   /* the last world draw's camera saw more than the 3DS's (zoomed out, or a wider view) */
+/* PWR_ALBW_VR_SKY_CLEAR (VR stage 2/3; =0 off; =r,g,b 0-255 the colour, default 130,210,250 sampled from the game's sky at the horizon):
+   the VR eyes' field is wider than the sky mesh, and the top target then still holds the touch screen's last picture (the map) at its top.
+   Returns 1 (colour in c) when the target is to be cleared to the sky colour and the shown-clear is to run whatever the zoom. */
+static int vr_sky_clear(float c[3]) {
+    extern int vr_xr_stage(void);
+    static int on = -1; static float col[3] = { 130.f / 255, 210.f / 255, 250.f / 255 };
+    if (on < 0) {
+        const char *e = getenv("PWR_ALBW_VR_SKY_CLEAR"); on = vr_xr_stage() >= 2;
+        if (e && e[0] == '0' && !e[1]) on = 0;
+        else if (e && on) { int r, g, b; if (sscanf(e, "%d,%d,%d", &r, &g, &b) == 3) { col[0] = r / 255.f; col[1] = g / 255.f; col[2] = b / 255.f; } }
+        if (on) fprintf(stderr, "pica_vk: VR sky clear on: the top target cleared to %d,%d,%d before its first draw after each display transfer (PWR_ALBW_VR_SKY_CLEAR=0 off)\n", (int)(col[0] * 255 + .5f), (int)(col[1] * 255 + .5f), (int)(col[2] * 255 + .5f));
+    }
+    if (on) { c[0] = col[0]; c[1] = col[1]; c[2] = col[2]; }
+    return on;
+}
+
 
 static void replay(const DrawRec *r, VkPipeline *bound) {
     static unsigned dn; const int dbg = vk_dbg;   /* (GPU-cost tests: vk_dbg, above) */
@@ -2012,7 +2029,7 @@ static void replay(const DrawRec *r, VkPipeline *bound) {
     }
     vk_push(&sets[cur_set].push, cb_draw, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 0, r->gpu ? 8 : 5, w);
     if (!r->gpu) vkCmdBindVertexBuffers(cb_draw, 0, 1, &vbuf.buf, &r->voff);
-    vkCmdBindIndexBuffer(cb_draw, ibuf.buf, r->ioff, VK_INDEX_TYPE_UINT32);
+    vkCmdBindIndexBuffer(cb_draw, r->ib ? r->ib : ibuf.buf, r->ioff, VK_INDEX_TYPE_UINT32);
     if (dbg != DBG_NODRAW) vkCmdDrawIndexed(cb_draw, r->nidx, 1, 0, 0, 0);
 }
 
@@ -2335,6 +2352,13 @@ int pica_vk_display_transfer(uint32_t in, uint32_t out, uint32_t in_dim, uint32_
        before) invalidated the one on screen, which then showed at guest resolution for a frame (a visible pop at 2x/3x) */
     pica_vk_scanout_invalidate(out, out + ow * oh * obpp[(flags >> 12) & 7]);
     if (state != 1) return 0;
+    {   /* VR sky clear (2026-12-20): the touch screen's transfer (80 lines of 320, 240 wide) reads from inside the top scene's 240x400
+           surface, which the eye draws were into; it never matched a Surf by address, so `shown` stayed 0 after the left eye
+           and the next eye's first draw did not clear. Mark that surface shown. */
+        float sk[3];
+        if (oh == 320 && vr_sky_clear(sk))
+            for (int i = 0; i < nsurf; i++) { Surf *c = &surfs[i]; if (!c->depth && c->w == 240 && c->h == 400 && c->addr < in && in < c->addr + surf_size(c)) c->shown = 1; }
+    }
     /* the per-frame scan-out copies only: tiled RGBA8 -> linear RGB8, no flip/scale (see gsp.c display_transfer), the whole
        target or its first oh memory lines (the bottom screen's: 320 of 400) */
     /* RGB8 (Samus Returns), or RGB565 for a whole target (Super Mario 3D Land's top screen: until 2026-12-05 it came
@@ -2648,6 +2672,218 @@ int pica_vk_vs_ready(void) {
     PKey t; draw_pkey(&t, g, 1);
     return sync_pipes || pipe_usable(&t);
 }
+/* (H48) consecutive neighbour draws from the cache: how often each part of the state differs from the previous one's, and the lengths of the runs of draws whose
+   state is all the same but for the geometry (their vertex bytes, indices) */
+static struct { unsigned long long f_kw, f_slot, f_loader, f_index, f_full, f_alloc, r_small, r_nopipe, r_young, r_nostamp, r_nokept, r_miss, v_cf, v_attr, v_w, v_n, f_regs, f_n, pairs, d_pipe, d_fsu, d_vsu, d_tex, d_ds, d_vp, d_other, same, runs, runlen[8]; unsigned cur; } nbs;
+static int nbs_on = -1;   /* PWR_VK_NB_STATS=1: the comparison of consecutive draws (H48), a test: it costs a few memcmps a draw */
+static void nbs_note(int nb) {
+    if (nbs_on < 0) nbs_on = getenv("PWR_VK_NB_STATS") != NULL;
+    if (!nbs_on) return;
+    if (!nb) { if (nbs.cur) { int b = 0; for (unsigned v = nbs.cur; v > 1 && b < 7; v >>= 1) b++; nbs.runlen[b]++; nbs.runs++; nbs.cur = 0; } return; }
+    if (nrec < 2 || !nbs.cur) { nbs.cur = 1; return; }   /* (the first of a run: nothing before it to compare) */
+    const DrawRec *a = &recs[nrec - 2], *r = &recs[nrec - 1];
+    nbs.pairs++;
+    int d = 0;
+    if (a->p != r->p) { nbs.d_pipe++; d = 1; }
+    if (a->b[0].offset != r->b[0].offset) { nbs.d_fsu++; d = 1; }
+    if (a->b[2].offset != r->b[2].offset) { nbs.d_vsu++; d = 1; }
+    if (memcmp(a->ii, r->ii, sizeof a->ii)) { nbs.d_tex++; d = 1; }
+    if (a->cull != r->cull || a->dop != r->dop || a->dt != r->dt || a->dw != r->dw || a->ste != r->ste || memcmp(a->sop, r->sop, sizeof a->sop)) { nbs.d_ds++; d = 1; }
+    if (memcmp(&a->vp, &r->vp, sizeof a->vp) || memcmp(&a->sc, &r->sc, sizeof a->sc) || memcmp(a->bc, r->bc, sizeof a->bc)) { nbs.d_vp++; d = 1; }
+    if (a->c != r->c || a->d != r->d || a->clear || r->clear || 0) { nbs.d_other++; d = 1; }
+    if (!d) { nbs.same++; nbs.cur++; }
+    else { nbs_note(0); nbs.cur = 1; }
+}
+/* ---------------- PWR_VK_NB_CACHE=0|1|check (H46) ----------------
+   The ~1075 draws of the neighbours' terrain a frame (albw/neighbours.cpp: their vertices and indices in the block, unchanged while the slot is loaded)
+   cost the GX thread ~9 us each: the walk of the indices (pica_sw.c), the copy of the vertex bytes into a ring, the indices converted into another. Their result
+   is the same every frame: the first sight of a draw (its buffer registers and its slot's stamp, which a load or a free of the slot changes) keeps it in buffers
+   of its own, and each later one binds those (no walk, no copy, no conversion). Not for draws in the game's own memory, the interpreter's, strips and fans (the
+   old way for them). check: the old way draws, and what it made is compared with what was kept (a mismatch is reported). 0: as before.
+   Default: on when the VR stage runs (PWR_VK_NB_CACHE=0 turns it off); PWR_VK_NB_CACHE_MB (192) bounds the memory; all of it is dropped (the GPU idle first) when full. */
+extern int albw_neighbour_slot_stamp(uint32_t va, uint32_t *stamp, uint32_t *lo, uint32_t *hi, unsigned *age);
+extern const uint32_t *fi_draw_buffers(void);
+extern int vr_xr_stage(void);
+#define NBC_TAB 32768
+#define NBC_KW 46
+#define NBC_CHUNK (32u << 20)
+typedef struct { uint32_t src, len, roff, used; } NbLd;
+typedef struct {
+    uint32_t kw[NBC_KW];
+    uint32_t nidx, nvlist, imin, imax, asize, chunk;
+    uint32_t lsrc[12], llen[12], lroff[12];
+    VkDeviceSize voff, ioff; uint8_t used;
+} NbEnt;
+typedef struct { VkBuffer buf; VkDeviceMemory mem; uint8_t *ptr; VkDeviceSize size, used; int dlocal; } NbChunk;
+static NbEnt nbc_tab[NBC_TAB]; static unsigned nbc_count;
+static NbChunk nbc_chunk[32]; static unsigned nbc_nchunk, nbc_cur, nbc_cap_chunks = 6;
+static int nbc_mode = -1, nbc_reset_pending;
+static uint32_t nbc_minv = 64;   /* a draw of no more vertices than this is not kept (PWR_VK_NB_BATCH=0: 64, as H46; else 0) */
+static NbEnt *nbc_hit; static VkShaderModule nbc_vsm;   /* (the translated shader find made sure of: not asked for again) */
+static struct { int valid; uint32_t kw[NBC_KW], lo, hi; NbEnt *ent, *slot; } nbc_pend;
+unsigned long long g_prof_nbva;   /* (H48) draws in a neighbour slot that reached the cache */
+static unsigned long long nbc_hits, nbc_miss, nbc_made, nbc_resets, nbc_cmp, nbc_bad, nbc_bytes;
+static int nbc_get_mode(void) {
+    if (nbc_mode >= 0) return nbc_mode;
+    const char *e = getenv("PWR_VK_NB_CACHE");
+    int m = e && !strcmp(e, "0") ? 0 : e && !strcmp(e, "check") ? 2 : e && *e ? 1 : vr_xr_stage() >= 2;
+    static const char *const off_by[] = { "PWR_VK_CPU_FETCH", "PWR_FRAMESIG", "PWR_SQPROBE", "PWR_DRAWSTAT", "PWR_DRAWDBG", "PWR_ALBW_NEIGHBOUR_CHECK" };
+    for (unsigned i = 0; i < sizeof off_by / sizeof off_by[0]; i++) if (m && getenv(off_by[i])) { fprintf(stderr, "pica_vk: NB cache off (%s is set: the draws would not be as they are tested)\n", off_by[i]); m = 0; }
+    { const char *f = getenv("PWR_VK_FAST_INDEX"); if (m && f && !strcmp(f, "0")) { fprintf(stderr, "pica_vk: NB cache off (PWR_VK_FAST_INDEX=0)\n"); m = 0; } }
+    { const char *mb = getenv("PWR_VK_NB_CACHE_MB"); unsigned v = mb ? (unsigned)atoi(mb) : 192; if (v < 32) v = 32; if (v > 1024) v = 1024; nbc_cap_chunks = (v + 31) / 32; }
+    {   /* PWR_VK_NB_BATCH=0|1|check (H48; default 1 where the cache is on): the draws of 64 vertices or fewer (a third of the neighbours' draws, every frame walked and copied
+           the old way before) are kept too. check: as 1, and the cache is in its check mode (what the cache made is compared with what the old way makes). 0: as H46. */
+        const char *b = getenv("PWR_VK_NB_BATCH"); int bm = b && !strcmp(b, "0") ? 0 : b && !strcmp(b, "check") ? 2 : 1;
+        if (m && bm == 2) m = 2;
+        nbc_minv = m && bm ? 0 : 64;
+        if (m) fprintf(stderr, "pica_vk: PWR_VK_NB_BATCH=%s (%s): draws of %s vertices are kept in the NB cache\n", bm == 2 ? "check" : bm ? "1" : "0", b ? "set" : "default", nbc_minv ? "64 or fewer not" : "any number of");
+    }
+    nbc_mode = m;
+    fprintf(stderr, "pica_vk: PWR_VK_NB_CACHE=%s (%s; up to %u MB)\n", m == 2 ? "check" : m ? "1" : "0", e ? "set" : "default for this stage", nbc_cap_chunks * 32);
+    return m;
+}
+static int nbc_chunk_new(void) {
+    if (nbc_nchunk >= nbc_cap_chunks || nbc_nchunk >= 32) return -1;
+    NbChunk *c = &nbc_chunk[nbc_nchunk];
+    memset(c, 0, sizeof *c);
+    VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = NBC_CHUNK, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT };
+    if (vkCreateBuffer(dev, &bi, NULL, &c->buf)) return -1;
+    VkMemoryRequirements mr; vkGetBufferMemoryRequirements(dev, c->buf, &mr);
+    const VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, hc = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, dl = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size };
+    VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    uint32_t t = mem_type(mr.memoryTypeBits, dl | hv | hc);   /* the GPU's own memory the CPU can write (resizable BAR), else host memory as the rings */
+    if (t != UINT32_MAX) { ai.memoryTypeIndex = t; r = vkAllocateMemory(dev, &ai, NULL, &c->mem); c->dlocal = r == VK_SUCCESS; }
+    if (r != VK_SUCCESS) { t = mem_type(mr.memoryTypeBits, hv | hc); if (t != UINT32_MAX) { ai.memoryTypeIndex = t; r = vkAllocateMemory(dev, &ai, NULL, &c->mem); c->dlocal = 0; } }
+    if (r != VK_SUCCESS || vkBindBufferMemory(dev, c->buf, c->mem, 0) || vkMapMemory(dev, c->mem, 0, NBC_CHUNK, 0, (void **)&c->ptr)) {
+        if (r == VK_SUCCESS) vkFreeMemory(dev, c->mem, NULL);
+        vkDestroyBuffer(dev, c->buf, NULL); memset(c, 0, sizeof *c); return -1;
+    }
+    c->size = NBC_CHUNK;
+    nbc_nchunk++;
+    fprintf(stderr, "pica_vk: NB cache: chunk %u of %u, 32 MB in %s memory\n", nbc_nchunk, nbc_cap_chunks, c->dlocal ? "device-local, host-visible" : "host");
+    return 0;
+}
+/* room for a draw's vertex bytes (256-aligned: a storage buffer's offset) and its indices; 0, -1 no room (all of it is dropped when next asked), -2 never */
+static int nbc_alloc(VkDeviceSize vb, VkDeviceSize ib, uint32_t *chunk, VkDeviceSize *vo, VkDeviceSize *io) {
+    if (vb + ib + 512 > NBC_CHUNK) return -2;
+    for (int guard = 0; guard < 40; guard++) {
+        if (nbc_nchunk) {
+            NbChunk *c = &nbc_chunk[nbc_cur];
+            const VkDeviceSize v = (c->used + 255) & ~(VkDeviceSize)255, i = (v + vb + 3) & ~(VkDeviceSize)3;
+            if (i + ib <= c->size) { c->used = i + ib; *chunk = nbc_cur; *vo = v; *io = i; return 0; }
+            if (nbc_cur + 1 < nbc_nchunk) { nbc_cur++; continue; }
+        }
+        if (nbc_chunk_new()) return -1;
+        nbc_cur = nbc_nchunk - 1;
+    }
+    return -1;
+}
+static void nbc_reset(const char *why) {   /* the batch being recorded sent and the GPU idle: nothing is reading the buffers */
+    pica_vk_flush(); sets_idle();
+    fprintf(stderr, "pica_vk: NB cache: dropped (%s): %u entries, %.1f MB kept (%llu made, %llu hits since the start)\n", why, nbc_count, (double)nbc_bytes / 1048576.0, nbc_made, nbc_hits);
+    memset(nbc_tab, 0, sizeof nbc_tab); nbc_count = 0; nbc_bytes = 0; nbc_cur = 0;
+    for (unsigned i = 0; i < nbc_nchunk; i++) nbc_chunk[i].used = 0;
+    nbc_resets++;
+}
+/* H53 (PWR_ALBW_CAPTURE, albw/capture.cpp): the NB cache's state for the capture's file; read from another thread (a snapshot, not locked) */
+void pica_vk_nbc_state(unsigned *mode, unsigned *entries, double *mb, unsigned *chunks, unsigned *cap_chunks, unsigned long long *drops, unsigned long long *hits, unsigned long long *made) {
+    *mode = (unsigned)(nbc_mode < 0 ? 0 : nbc_mode); *entries = nbc_count; *mb = (double)nbc_bytes / 1048576.0; *chunks = nbc_nchunk; *cap_chunks = nbc_cap_chunks; *drops = nbc_resets; *hits = nbc_hits; *made = nbc_made;
+}
+static void nbc_key(uint32_t *kw, uint32_t stamp) {
+    for (int i = 0; i < 43; i++) kw[i] = R(0x200 + i);   /* the buffers, the attribute and loader formats, the index buffer, the count, the first vertex */
+    kw[43] = R(0x25E); kw[44] = stamp; kw[45] = 0;
+}
+static NbEnt *nbc_lookup(const uint32_t *kw, NbEnt **fe) {
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < NBC_KW; i++) { h = (h ^ kw[i]) * 1099511628211ull; h ^= h >> 32; }
+    const unsigned k = (unsigned)h & (NBC_TAB - 1);
+    *fe = NULL;
+    for (unsigned p = 0; p < 64; p++) {
+        NbEnt *e = &nbc_tab[(k + p) & (NBC_TAB - 1)];
+        if (!e->used) { *fe = e; return NULL; }
+        if (!memcmp(e->kw, kw, sizeof e->kw)) return e;
+    }
+    return NULL;
+}
+/* pica_sw.c, before the walk of a draw's indices (va: its buffer in the block, or 0): 1 when the cache holds it (the draw is then made by pica_vk_draw with
+   no vertex or index lists: only n, topo and the count of vertices), else 0 and, if it is to be kept (or checked), what pica_vk_draw_ needs for that */
+int pica_vk_nbc_find(uint32_t va, uint32_t *nvout) {
+    nbc_hit = NULL; nbc_pend.valid = 0;
+    if (!va || state != 1 || nbc_get_mode() == 0) return 0;
+    g_prof_nbva++;
+#ifdef ALBW_OPENGL
+    if (pica_gl_on()) return 0;
+#endif
+    if (fi_draw_buffers()) return 0;   /* (frame interpolation's draws read copies of the buffers) */
+    if (nbc_reset_pending) { nbc_reset_pending = 0; nbc_reset("full"); }
+    uint32_t stamp, lo, hi; unsigned age;
+    if (!albw_neighbour_slot_stamp(va, &stamp, &lo, &hi, &age)) { nbs.r_nostamp++; return 0; }
+    uint32_t kw[NBC_KW]; nbc_key(kw, stamp);
+    NbEnt *fe = NULL, *e = nbc_lookup(kw, &fe);
+    {   /* (a line every 5 s while it works) */
+        static double last; static unsigned long long seen;
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); const double now = (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+        if (now - last > 5.0 && nbc_hits + nbc_miss + nbc_cmp != seen) {
+            last = now; seen = nbc_hits + nbc_miss + nbc_cmp;
+            fprintf(stderr, "pica_vk: NB cache: %llu draws from it, %llu made, %u entries, %.1f MB in %u chunks, %llu drops%s\n", nbc_hits, nbc_made, nbc_count,
+                    (double)nbc_bytes / 1048576.0, nbc_nchunk, nbc_resets, nbc_mode == 2 ? "" : "");
+            if (nbs_on > 0) fprintf(stderr, "pica_vk: NB state (H48): %llu consecutive pairs, %llu with all state the same but the geometry; differing: pipeline %llu, fragment uniforms %llu, vertex uniforms %llu, textures %llu, depth/cull %llu, viewport/scissor/blend %llu, target/range %llu; runs of identical state (draws) by length 1, 2-3, 4-7, 8-15, 16-31, 32-63, 64-127, 128+: %llu %llu %llu %llu %llu %llu %llu %llu (+ open %u); not kept for: slot %llu, kw %llu, loader %llu, index %llu, table full %llu, alloc %llu; not from the cache: no stamp %llu, entry too small (<=64 vertices) %llu, shader/pipeline not ready %llu, slot or table (young/full) %llu, first sights (miss) %llu, of them not kept %llu; vertex uniforms differ from the previous draw (of %llu): constants %llu, attribute layout %llu, words %llu; fragment uniforms %llu\n", nbs.pairs, nbs.same, nbs.d_pipe, nbs.d_fsu, nbs.d_vsu, nbs.d_tex, nbs.d_ds, nbs.d_vp, nbs.d_other, nbs.runlen[0], nbs.runlen[1], nbs.runlen[2], nbs.runlen[3], nbs.runlen[4], nbs.runlen[5], nbs.runlen[6], nbs.runlen[7], nbs.cur, nbs.f_slot, nbs.f_kw, nbs.f_loader, nbs.f_index, nbs.f_full, nbs.f_alloc, nbs.r_nostamp, nbs.r_small, nbs.r_nopipe, nbs.r_young, nbs.r_miss, nbs.r_nokept, nbs.v_n, nbs.v_cf, nbs.v_attr, nbs.v_w, nbs.f_regs);
+            if (nbc_mode == 2) fprintf(stderr, "pica_vk: NB cache check: %llu draws compared, %llu mismatches\n", nbc_cmp, nbc_bad);
+        }
+    }
+    if (e) {
+        if (nbc_mode == 2) { nbc_pend.valid = 1; nbc_pend.ent = e; nbc_pend.slot = NULL; memcpy(nbc_pend.kw, kw, sizeof kw); return 0; }
+        if (e->nvlist <= nbc_minv) { nbs.r_small++; return 0; }
+        VkShaderModule g = pica_vsgen_module(dev);   /* (the translated shader and its pipeline ready, as pica_vk_draw_ finds them) */
+        if (!g) { nbs.r_nopipe++; return 0; }
+        static int sync_pipes = -1; if (sync_pipes < 0) sync_pipes = getenv("PWR_VK_SYNC_PIPES") != NULL;
+        PKey t; draw_pkey(&t, g, 1);
+        if (!sync_pipes && !pipe_usable(&t)) { nbs.r_nopipe++; return 0; }
+        nbc_hit = e; nbc_vsm = g; nbc_hits++; *nvout = e->nvlist;
+        return 1;
+    }
+    if (!fe || age < 2) { nbs.r_young++; return 0; }   /* (a slot whose first draw was just now: its data may still be settling) */
+    nbc_miss++; nbs.r_miss++;
+    nbc_pend.valid = 1; nbc_pend.ent = NULL; nbc_pend.slot = fe; nbc_pend.lo = lo; nbc_pend.hi = hi; memcpy(nbc_pend.kw, kw, sizeof kw);
+    return 0;
+}
+/* pica_vk_draw_, once the old way has made a draw's data: keep it, or (check) compare it with what is kept */
+static void nbc_finish(uint32_t n, uint32_t nvlist, uint32_t nidx, uint32_t imin, uint32_t imax, const NbLd *ld, uint32_t asize, const uint32_t *fastmap, const uint32_t *slots) {
+    { uint32_t kw[NBC_KW]; nbc_key(kw, 0); if (memcmp(kw, nbc_pend.kw, 44 * 4)) { nbs.f_kw++; return; } }   /* (not the draw find saw) */
+    NbEnt *e = nbc_pend.ent;
+    if (e) {
+        nbc_cmp++;
+        const char *why = NULL;
+        if (e->nidx != nidx || e->nvlist != nvlist || e->imin != imin || e->imax != imax || e->asize != asize) why = "counts";
+        for (int l = 0; l < 12 && !why; l++) if ((ld[l].used ? ld[l].src : 0) != e->lsrc[l] || (ld[l].used ? ld[l].len : 0) != e->llen[l] || (ld[l].used ? ld[l].roff : 0) != e->lroff[l]) why = "loader ranges";
+        const NbChunk *c = &nbc_chunk[e->chunk];
+        for (int l = 0; l < 12 && !why; l++) if (ld[l].used && memcmp(c->ptr + e->voff + ld[l].roff, g_mem + ld[l].src, ld[l].len)) why = "vertex bytes";
+        if (!why) { const uint32_t *ci = (const uint32_t *)(c->ptr + e->ioff); for (uint32_t i = 0; i < nidx; i++) if (ci[i] != fastmap[slots[i]]) { why = "indices"; break; } }
+        if (why) { nbc_bad++; if (nbc_bad <= 8) fprintf(stderr, "pica_vk: NB cache check: MISMATCH (%s) in a draw of %u indices, %u vertices, buffers %08x %08x index %08x\n", why, n, nvlist, R(0x200), R(0x203), R(0x227)); }
+        return;
+    }
+    NbEnt *s = nbc_pend.slot;
+    if (!s || s->used || nvlist <= nbc_minv || !nidx) { nbs.r_nokept++; if (!s || s->used) nbs.f_slot++; return; }
+    const uint32_t lo = nbc_pend.lo, hi = nbc_pend.hi;
+    for (int l = 0; l < 12; l++) if (ld[l].used && (ld[l].src < lo || (uint64_t)ld[l].src + ld[l].len > hi)) { nbs.f_loader++; return; }   /* (a loader outside the slot: its stamp does not hold it) */
+    {   const uint32_t ia = pa_to_va(((R(0x200) & 0x1fffffffu) << 3) + (R(0x227) & 0x0fffffffu)), isz = R(0x227) >> 31 ? 2u : 1u;
+        if (ia < lo || (uint64_t)ia + (uint64_t)R(0x228) * isz > hi) { nbs.f_index++; return; } }
+    if (nbc_count >= NBC_TAB * 3 / 4) { nbs.f_full++; nbc_reset_pending = 1; return; }
+    uint32_t chunk = 0; VkDeviceSize vo = 0, io = 0;
+    const int rc = nbc_alloc(asize, (VkDeviceSize)nidx * 4, &chunk, &vo, &io);
+    if (rc) { nbs.f_alloc++; if (rc == -1) nbc_reset_pending = 1; return; }
+    NbChunk *c = &nbc_chunk[chunk];
+    for (int l = 0; l < 12; l++) if (ld[l].used) memcpy(c->ptr + vo + ld[l].roff, g_mem + ld[l].src, ld[l].len);
+    uint32_t *ci = (uint32_t *)(c->ptr + io);
+    for (uint32_t i = 0; i < nidx; i++) ci[i] = fastmap[slots[i]];
+    memcpy(s->kw, nbc_pend.kw, sizeof s->kw);
+    s->nidx = nidx; s->nvlist = nvlist; s->imin = imin; s->imax = imax; s->asize = asize; s->chunk = chunk; s->voff = vo; s->ioff = io;
+    for (int l = 0; l < 12; l++) { s->lsrc[l] = ld[l].used ? ld[l].src : 0; s->llen[l] = ld[l].used ? ld[l].len : 0; s->lroff[l] = ld[l].used ? ld[l].roff : 0; }
+    s->used = 1; nbc_count++; nbc_made++; nbc_bytes += asize + (uint64_t)nidx * 4;
+    nbc_pend.slot = NULL;
+}
+
 static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const uint32_t *vlist_slot, uint32_t nvlist,
                   const uint32_t *slots, uint32_t n, int topo);
 void pica_vk_draw(const Vtx *vcache, const uint32_t *vlist_index, const uint32_t *vlist_slot, uint32_t nvlist,
@@ -2662,8 +2898,14 @@ void pica_vk_draw(const Vtx *vcache, const uint32_t *vlist_index, const uint32_t
 #endif
     uint64_t t0 = prof_ns(); pica_vk_draw_(vcache, vlist_index, vlist_slot, nvlist, slots, n, topo); g_prof_draw_ns += prof_ns() - t0;
 }
+unsigned long long g_prof_ph[6], g_prof_phn[6], g_prof_nbn;   /* (H48: phn, nbn: the same, for the draws the NB cache made, and their count) */
+/* (H45) pica_vk_draw_'s phases: 0 index lists + uniforms/attribute set-up, 1 ring allocations, 2 vertex copy, 3 index conversion, 4 the rest */
 static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const uint32_t *vlist_slot, uint32_t nvlist,
                   const uint32_t *slots, uint32_t n, int topo) {
+    uint64_t ph_t = prof_ns(), ph_0 = ph_t;
+    NbEnt *const nbhit = nbc_hit; nbc_hit = NULL;   /* (H46: the draw is the cache's, or one to keep or check) */
+    const int nbpend = nbc_pend.valid; nbc_pend.valid = 0;
+#define PH(k) do { const uint64_t t_ = prof_ns(); g_prof_ph[k] += t_ - ph_t; if (nbhit) g_prof_phn[k] += t_ - ph_t; ph_t = t_; } while (0)
     /* Samus Returns' single screen (albw/compositor.cpp, as the emulator-based build's vk_rasterizer.cpp): the title
        menus' backdrop quads on the bottom screen are left out, and the top screen's world draws (its 240x400
        viewport, depth-tested, not shadows) are squeezed to 16:9 and zoomed in clip space (x runs down the screen) */
@@ -2818,18 +3060,27 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
       if (pica_overlay_skip(vcache, vlist_slot, nvlist)) return; }   /* the touch screen's backdrop (pica.c) */
     { extern int g_overlay_mirror; extern float g_overlay_mirror_mox;   /* a bar mirrored below its middle (pica.c) */
       if (g_overlay_mirror) { msx = -1.f; msy = 1.f; mox = g_overlay_mirror_mox; moy = 0.f; } }
+    if (!nbhit) { extern void pica_neighbour_check(const uint32_t *index, uint32_t count); pica_neighbour_check(vlist_index, nvlist); }   /* (PWR_ALBW_NEIGHBOUR_CHECK, a test) */
+    PH(4);
     for (int attempt = 0; attempt < 2; attempt++) {
         if (ensure_pass()) return;
         /* indices: lists, strips (alternate winding like pica_sw.c) and fans -> triangle list over the distinct vertices */
-        static uint32_t remap[65536], tri_idx[3 * 65536];
+        static uint32_t remap[65536], tri_idx[3 * 65536], fastmap[65536];
         uint32_t nidx = 0;
+        /* PWR_VK_FAST_INDEX=0|1|check (H45; default 1): a triangle list (the neighbours' ~1.7 million indices a frame, the game's too) needs no triangle-index copy and one
+           lookup an index instead of three: the same indices out. check: both ways, a mismatch is reported (and the old result used) */
+        static int fast_idx = -1; if (fast_idx < 0) { const char *e = getenv("PWR_VK_FAST_INDEX"); fast_idx = e && !strcmp(e, "0") ? 0 : e && !strcmp(e, "check") ? 2 : 1; }
+        const int flist = topo != 1 && topo != 2 && fast_idx;   /* (as the old else: any other topology is a triangle list) */
         #define PUT(a, b, c) (tri_idx[nidx++] = (a), tri_idx[nidx++] = (b), tri_idx[nidx++] = (c))
-        if (topo == 1) { for (uint32_t i = 2; i < n; i++) { if (i & 1) PUT(i - 1, i - 2, i); else PUT(i - 2, i - 1, i); } }
+        if (nbhit) nidx = nbhit->nidx;
+        else if (flist && fast_idx == 1) nidx = n / 3 * 3;
+        else if (topo == 1) { for (uint32_t i = 2; i < n; i++) { if (i & 1) PUT(i - 1, i - 2, i); else PUT(i - 2, i - 1, i); } }
         else if (topo == 2) { for (uint32_t i = 2; i < n; i++) PUT(0, i - 1, i); }
         else { for (uint32_t i = 0; i + 2 < n; i += 3) PUT(i, i + 1, i + 2); }
         #undef PUT
         if (!nidx) return;
-        for (uint32_t i = 0; i < nvlist; i++) remap[vlist_slot[i]] = i;
+        if (!nbhit && (!flist || fast_idx == 2)) for (uint32_t i = 0; i < nvlist; i++) remap[vlist_slot[i]] = i;
+        PH(0);
         int full = 0, gpu = vcache == NULL;
         uint32_t nattr = (uint32_t)pica_num_attrs();
         VkDeviceSize voff = 0, aoff = 0, vsoff = 0;
@@ -2840,25 +3091,27 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
         VkShaderModule vsm = vs_mod;
         if (gpu) {   /* the translated shader once it and its pipeline are ready (both are built in the background), the
                         interpreter until then: a new effect never waits for its shaders */
-            double t0 = now_ms(); VkShaderModule g = pica_vsgen_module(dev); double dt = now_ms() - t0;
+            double t0 = now_ms(); VkShaderModule g = nbhit ? nbc_vsm : pica_vsgen_module(dev); double dt = now_ms() - t0;
             if (dt > 0.5) { bs.vs_ms += dt; bs.vss++; }
             static int sync_pipes = -1; if (sync_pipes < 0) sync_pipes = getenv("PWR_VK_SYNC_PIPES") != NULL;
             vsm = vsi_mod;
-            if (g) { PKey t; draw_pkey(&t, g, 1); if (sync_pipes || pipe_usable(&t)) vsm = g; }
+            if (nbhit) vsm = g;
+            else if (g) { PKey t; draw_pkey(&t, g, 1); if (sync_pipes || pipe_usable(&t)) vsm = g; }
         }
         /* Attributes for the GPU vertex shader. Translated shaders read the game's vertex bytes themselves (fetch() in
            pica_vsgen.c): each loader's used range of vertices is copied as is, about 5x less work than converting every
            vertex to vec4 on the CPU. The CPU conversion stays for immediate mode, the interpreter shader, unaligned data
            and sparse index ranges; its vec4 layout is described to fetch() the same way (f32 x4, stride nattr * 16). */
         uint32_t *fa = (uint32_t *)(vsu + 101 * 16); float *fdef = (float *)(vsu + 113 * 16);
-        struct { uint32_t src, len, roff, used; } ld[12];
-        int raw = 0; uint32_t imin = 0; VkDeviceSize asize = (VkDeviceSize)nvlist * nattr * 16;
+        NbLd ld[12];
+        int raw = 0; uint32_t imin = 0, imax = 0; VkDeviceSize asize = (VkDeviceSize)nvlist * nattr * 16;
         static int noraw = -1; if (noraw < 0) noraw = getenv("PWR_VK_CPU_FETCH") != NULL;   /* A/B switch */
         if (gpu && vsm != vsi_mod && !noraw) {
             FetchOp op[48]; V4 def[16];
             int nop = pica_fetch_ops(op, def), ok = nop >= 0 && nattr <= 12;
-            uint32_t seen = 0, imax = 0; imin = UINT32_MAX;
-            for (uint32_t i = 0; ok && i < nvlist; i++) { if (vlist_index[i] < imin) imin = vlist_index[i]; if (vlist_index[i] > imax) imax = vlist_index[i]; }
+            uint32_t seen = 0; imin = UINT32_MAX;
+            if (nbhit) { imin = nbhit->imin; imax = nbhit->imax; }
+            else for (uint32_t i = 0; ok && i < nvlist; i++) { if (vlist_index[i] < imin) imin = vlist_index[i]; if (vlist_index[i] > imax) imax = vlist_index[i]; }
             if (ok && nvlist && imax - imin + 1 > 4 * nvlist + 64) ok = 0;   /* sparse: most of the range unused */
             memset(ld, 0, sizeof ld);
             for (int o = 0; ok && o < nop; o++) {
@@ -2884,6 +3137,7 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
                 raw = 1;
             }
         }
+        if (nbhit && !raw) { static int told; if (!told) { told = 1; fprintf(stderr, "pica_vk: NB cache: a kept draw cannot be made as kept (the shader is not the translated one): dropped\n"); } return; }
         if (gpu && !raw) {
             for (uint32_t a = 0; a < 12; a++) { fa[4 * a] = a * 16; fa[4 * a + 1] = nattr * 16; fa[4 * a + 2] = 3 | 4 << 4 | 0x100u; fa[4 * a + 3] = 0; memset(fdef + 4 * a, 0, 16); }
             asize = (VkDeviceSize)nvlist * nattr * 16;
@@ -2912,12 +3166,22 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
             lf[96] = f24(R(0x04D)); lf[97] = f24(R(0x04E)); lf[98] = lf[99] = 0;
         }
         bloom_scale(fsu);
+        { extern void pica_neighbour_tint(float t[4]); pica_neighbour_tint((float *)(fsu + 104 * 16) + 100); }   /* (PWR_ALBW_NEIGHBOUR_TINT, a test: w 0 = none) */
         int same_batch = recording && last_ubatch == batch_no;
         int vs_new = gpu && !(same_batch && last_vsoff != UINT64_MAX && !memcmp(vsu, last_vsu, sizeof vsu));
         int fs_new = !(same_batch && last_uoff != UINT64_MAX && !memcmp(fsu, last_fsu, sizeof fsu));
-        if (gpu) { aoff = ring_alloc(&abuf, asize ? asize : 16, 256); vsoff = vs_new ? ring_alloc(&ubuf, VS_UBO_SIZE, 256) : last_vsoff; if (aoff == UINT64_MAX || vsoff == UINT64_MAX) full = 1; }
+        if (nbs_on > 0 && nbhit && same_batch && last_vsoff != UINT64_MAX) {   /* (H48: which part of the vertex uniforms differs from the previous draw's) */
+            nbs.v_n++; nbs.f_n++;
+            if (memcmp(vsu, last_vsu, 96 * 16)) nbs.v_cf++;
+            if (memcmp(vsu + 101 * 16, last_vsu + 101 * 16, 24 * 16)) nbs.v_attr++;
+            if (memcmp(vsu + 96 * 16, last_vsu + 96 * 16, 5 * 16) || memcmp(vsu + 125 * 16, last_vsu + 125 * 16, 16)) nbs.v_w++;
+            if (memcmp(fsu, last_fsu, sizeof fsu)) nbs.f_regs++;
+        }
+        VkBuffer abuffer = abuf.buf;
+        if (gpu && nbhit) { aoff = nbhit->voff; abuffer = nbc_chunk[nbhit->chunk].buf; vsoff = vs_new ? ring_alloc(&ubuf, VS_UBO_SIZE, 256) : last_vsoff; if (vsoff == UINT64_MAX) full = 1; }
+        else if (gpu) { aoff = ring_alloc(&abuf, asize ? asize : 16, 256); vsoff = vs_new ? ring_alloc(&ubuf, VS_UBO_SIZE, 256) : last_vsoff; if (aoff == UINT64_MAX || vsoff == UINT64_MAX) full = 1; }
         else { voff = ring_alloc(&vbuf, (VkDeviceSize)nvlist * sizeof(Vtx), 16); if (voff == UINT64_MAX) full = 1; }
-        VkDeviceSize ioff = ring_alloc(&ibuf, (VkDeviceSize)nidx * 4, 4);
+        VkDeviceSize ioff = nbhit ? nbhit->ioff : ring_alloc(&ibuf, (VkDeviceSize)nidx * 4, 4);
         VkDeviceSize uoff = fs_new ? ring_alloc(&ubuf, UBO_SIZE, 256) : last_uoff;
         if (ioff == UINT64_MAX || uoff == UINT64_MAX) full = 1;
         VkDescriptorImageInfo ii[3];
@@ -2941,9 +3205,11 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
             if (attempt) { fprintf(stderr, "pica_vk: draw does not fit an empty batch, dropped\n"); return; }
             pica_vk_flush(); last_ubatch = 0; continue;
         }
+        PH(1);
         /* vertices (CPU-shaded) or attributes + vertex shader state (GPU), and indices */
         if (gpu) {
-            if (raw) { for (int l = 0; l < 12; l++) if (ld[l].used) memcpy(abuf.ptr + aoff + ld[l].roff, g_mem + ld[l].src, ld[l].len); }
+            if (nbhit) { /* (its bytes are in the cache's buffer) */ }
+            else if (raw) { for (int l = 0; l < 12; l++) if (ld[l].used) memcpy(abuf.ptr + aoff + ld[l].roff, g_mem + ld[l].src, ld[l].len); }
             else {   /* built in cached memory, then one copy into the (write-combined) ring */
                 static V4 *stage; static size_t cap_stage;
                 if (cap_stage < (size_t)nvlist * nattr) { cap_stage = (size_t)nvlist * nattr; stage = realloc(stage, cap_stage * sizeof(V4)); }
@@ -2957,9 +3223,26 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
             pica_top_ui_extend(vd, nvlist, &ui_ext);   /* (a panel's pattern, pica_sw.c) */
             if (msx != 1 || msy != 1 || mox != 0 || moy != 0) for (uint32_t i = 0; i < nvlist; i++) { vd[i].pos.x = vd[i].pos.x * msx + vd[i].pos.w * mox; vd[i].pos.y = vd[i].pos.y * msy + vd[i].pos.w * moy; }
         }
-        uint32_t *id = (uint32_t *)(ibuf.ptr + ioff);
-        if (raw) for (uint32_t i = 0; i < nidx; i++) id[i] = vlist_index[remap[slots[tri_idx[i]]]] - imin;   /* raw: the vertex's own index */
-        else for (uint32_t i = 0; i < nidx; i++) id[i] = remap[slots[tri_idx[i]]];
+        PH(2);
+        uint32_t *id = nbhit ? NULL : (uint32_t *)(ibuf.ptr + ioff);
+        static uint32_t chk2[3 * 65536];
+        if (!nbhit && flist) {
+            if (raw) for (uint32_t i = 0; i < nvlist; i++) fastmap[vlist_slot[i]] = vlist_index[i] - imin;
+            else for (uint32_t i = 0; i < nvlist; i++) fastmap[vlist_slot[i]] = i;
+            uint32_t *fo = fast_idx == 2 ? chk2 : id;   /* (the ring is write-combined: not read back) */
+            for (uint32_t i = 0; i < nidx; i++) fo[i] = fastmap[slots[i]];
+            if (fast_idx == 2) memcpy(id, chk2, (size_t)nidx * 4);
+        }
+        if (!nbhit && (!flist || fast_idx == 2)) {
+            uint32_t *o = id;   /* (check: the old way goes to a scratch copy, compared below) */
+            static uint32_t chk[3 * 65536];
+            if (fast_idx == 2) o = chk;
+            if (raw) for (uint32_t i = 0; i < nidx; i++) o[i] = vlist_index[remap[slots[tri_idx[i]]]] - imin;   /* raw: the vertex's own index */
+            else for (uint32_t i = 0; i < nidx; i++) o[i] = remap[slots[tri_idx[i]]];
+            if (fast_idx == 2 && flist) { static unsigned bad, seen; seen++; if (memcmp(chk, chk2, (size_t)nidx * 4)) { if (bad++ < 5) fprintf(stderr, "pica_vk: PWR_VK_FAST_INDEX=check: MISMATCH in draw %u (n %u, nidx %u, raw %d) fast %u %u %u %u %u %u old %u %u %u %u %u %u imin %u nvlist %u slots %u %u %u %u %u %u vli %u %u %u %u vls %u %u %u %u\n", seen, n, nidx, raw, chk2[0], chk2[1], chk2[2], chk2[3], chk2[4], chk2[5], chk[0], chk[1], chk[2], chk[3], chk[4], chk[5], imin, nvlist, slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], vlist_index[0], vlist_index[1], vlist_index[2], vlist_index[3], vlist_slot[0], vlist_slot[1], vlist_slot[2], vlist_slot[3]); memcpy(id, chk, (size_t)nidx * 4); } else if (seen == 1 || seen % 20000 == 0) fprintf(stderr, "pica_vk: PWR_VK_FAST_INDEX=check: %u draws compared, %u mismatches\n", seen, bad); }
+        }
+        PH(3);
+        if (nbpend && !nbhit && gpu && raw && flist) nbc_finish(n, nvlist, nidx, imin, imax, ld, (uint32_t)asize, fastmap, slots);   /* (H46: kept, or checked against what is kept) */
         if (fs_new) { memcpy(ubuf.ptr + uoff, fsu, sizeof fsu); memcpy(last_fsu, fsu, sizeof fsu); last_uoff = uoff; }
         last_ubatch = batch_no;
 
@@ -2976,7 +3259,7 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
         }
         if (nrec == caprec) { caprec = caprec ? caprec * 2 : 4096; recs = realloc(recs, (size_t)caprec * sizeof *recs); }
         DrawRec *rc = &recs[nrec++];
-        rc->c = cur_c; rc->d = cur_d; rc->p = p; rc->gpu = (uint8_t)gpu; rc->voff = voff; rc->ioff = ioff; rc->nidx = nidx;
+        rc->c = cur_c; rc->d = cur_d; rc->p = p; rc->gpu = (uint8_t)gpu; rc->voff = voff; rc->ioff = ioff; rc->nidx = nidx; rc->ib = nbhit ? nbc_chunk[nbhit->chunk].buf : VK_NULL_HANDLE;
         /* The top screen's first draw since it was shown, with no fill between: the game draws over what its target held.
            A Link Between Worlds' final battle (DungeonBoss1) fills it never, the room covering the 3DS's whole view; there
            it held the touch screen's last picture (its target is the top's last 320 of 400 lines) and whatever lay before
@@ -2992,9 +3275,10 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
         if (cur_c->shown) {
             cur_c->shown = 0;
             static int off = -1; if (off < 0) off = getenv("PWR_VK_NO_SHOWN_CLEAR") != NULL;
-            if (world_wide_seen && !off) {
+            float vrsky[3]; const int vr_sky = cur_c->w == 240 && cur_c->h == 400 && vr_sky_clear(vrsky);   /* (VR draws the world outside albw_single's block above: world_wide_seen stays 0) */
+            if ((world_wide_seen || vr_sky) && !off) {
                 rc->clear = cur_d && cur_d->w == cur_c->w && cur_d->h == cur_c->h ? 2 : 1;
-                for (int k = 0; k < 3; k++) rc->clear_rgba[k] = cur_c->clear_px[k] / 255.f;
+                if (vr_sky) for (int k = 0; k < 3; k++) rc->clear_rgba[k] = vrsky[k]; else for (int k = 0; k < 3; k++) rc->clear_rgba[k] = cur_c->clear_px[k] / 255.f;
                 rc->clear_rgba[3] = 1.f;
                 rc->clear_z = 1.f;   /* (the far plane, as the game fills it elsewhere: 0xFFFFFF) */
                 if (rc->clear > 1 && cur_d->filled) { float z; memcpy(&z, cur_d->clear_px, 4); if (z >= 0.f && z <= 1.f) rc->clear_z = z; }
@@ -3040,11 +3324,14 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
         rc->b[1] = (VkDescriptorBufferInfo){ lbuf.buf, lut_off, sizeof light_lut + sizeof fog_lut };
         rc->b[2] = (VkDescriptorBufferInfo){ ubuf.buf, vsoff, VS_UBO_SIZE };
         rc->b[3] = (VkDescriptorBufferInfo){ pbuf.buf, prog_off, sizeof pica_vs_prog };
-        rc->b[4] = (VkDescriptorBufferInfo){ abuf.buf, aoff, gpu && asize ? asize : 16 };
+        rc->b[4] = (VkDescriptorBufferInfo){ abuffer, aoff, gpu && asize ? asize : 16 };
         memcpy(rc->ii, ii, sizeof ii);
         cur_c->dirty_batch = batch_no;
         g_vk_draws++; g_vk_verts += nvlist; g_vk_idx += nidx;
         kick();
+        PH(5);
+        if (nbhit) g_prof_nbn++;
+        nbs_note(nbhit != NULL);
         return;
     }
 }

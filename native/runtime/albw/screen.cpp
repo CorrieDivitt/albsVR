@@ -1537,21 +1537,125 @@ bool TurnedProjection(uint32_t a) {   // a world camera's projection at the 3DS'
 std::atomic<uint32_t> culling_widened{0};
 // Stage 2a of the OpenXR host (vr_camera.cpp): the headset's fields of view per eye (tangents left, right, up, down), the eye of the draw in hand
 extern "C" int albw_vr2_on(void);
+extern "C" unsigned albw_neighbour_frame(void);
 extern "C" int albw_vr2_eye(void);
 extern "C" int albw_vr2_tangents(int eye, float t[4], int culling);
 extern "C" void albw_vr2_note_frustum(int eye, const float game[4], const float wrote[4], float near_plane);
 extern "C" void albw_vr2_note_frustum_skip(void);
 extern "C" void albw_vr2_note_cull(const float left[4], const float right[4]);
 extern "C" float albw_vr2_world_cot(void);
+extern "C" int albw_vr2_cull_trace(float written[12], float base[12], int* active);
 // The culling's two projections (r1 the left eye's, r2 the right's) as 5:3 world projections made from the headset's fields (copies below the
 // stack, as WidenCulling's; the depth rows kept): row 0 (0, 2 / (u - d), (u + d) / (u - d), 0), row 1 (-2 / (r - l), 0, -(r + l) / (r - l), 0), the 3DS's
 // turned form (the near plane cancels). The field is the rendered one widened about its middle (PWR_ALBW_VR_CULL_MARGIN). true: done.
-bool VrCulling(CPU* c) {
-    if (!albw_vr2_on() || !TurnedProjection(c->r[1]) || !TurnedProjection(c->r[2])) return false;
+// PWR_ALBW_CULL_TRACE: one line per culling call: the caller, r3's forward against P1's turned view and the game's own, the tangents, the four plane normals
+void CullTrace(CPU* c, const float t[2][4]) {
+    float w[12], b[12]; int act;
+    if (!albw_vr2_cull_trace(w, b, &act)) return;
+    {   // the planes the game left in the object from its last call (r0 + 0x18, six of four floats) against Link's place
+        float lk[3] = {0, 0, 0}; bool have = false;
+        if (k_region_state(0x70FB60)) {
+            const uint32_t pd = rd32(0x70FB60);
+            if (pd >= 0x00100000u && k_region_state(pd + 0x14)) {
+                const uint32_t l = rd32(pd + 0x10);
+                if (l >= 0x00100000u && k_region_state(l + 0x3D0 + 12)) { for (int i = 0; i < 3; i++) lk[i] = Fs(rd32(l + 0x3D0 + 4 * i)); have = true; }
+            }
+        }
+        std::fprintf(stderr, "cull-trace: object %08x its last planes (n.p+d at Link %.1f %.1f %.1f)%s:", c->r[0], lk[0], lk[1], lk[2], have ? "" : " (no Link)");
+        if (c->r[0] >= 0x00100000u && k_region_state(c->r[0]) && k_region_state(c->r[0] + 0x18 + 96))
+            for (int i = 0; i < 6; i++) {
+                float q[4]; for (int j = 0; j < 4; j++) q[j] = Fs(rd32(c->r[0] + 0x18 + 16 * i + 4 * j));
+                std::fprintf(stderr, " [%.2f %.2f %.2f %.2f -> %.2f]", q[0], q[1], q[2], q[3], q[0] * lk[0] + q[1] * lk[1] + q[2] * lk[2] + q[3]);
+            }
+        std::fprintf(stderr, "\n");
+    }
+    float m[12] = {0};
+    const bool ok = c->r[3] >= 0x00100000u && k_region_state(c->r[3]) && k_region_state(c->r[3] + 47);
+    if (ok) for (int i = 0; i < 12; i++) m[i] = Fs(rd32(c->r[3] + 4 * i));
+    // r3 is camera-to-world (3 x 4, rows: x of the axes' world components and the place in column 3; WidenCulling's world_cam reads the same way); P1's view is world-to-camera
+    const float fm[3] = {-m[2], -m[6], -m[10]}, fw_[3] = {-w[8], -w[9], -w[10]}, fb[3] = {-b[8], -b[9], -b[10]};
+    const float pe[3] = {-(w[0] * w[3] + w[4] * w[7] + w[8] * w[11]), -(w[1] * w[3] + w[5] * w[7] + w[9] * w[11]), -(w[2] * w[3] + w[6] * w[7] + w[10] * w[11])};
+    auto dot = [](const float* a, const float* q) { return a[0] * q[0] + a[1] * q[1] + a[2] * q[2]; };
+    std::fprintf(stderr, "cull-trace: lr %08x r3 %08x turn %s fwd r3 (%.2f %.2f %.2f) P1 (%.2f %.2f %.2f) game (%.2f %.2f %.2f) dot r3.P1 %.3f r3.game %.3f; r3 place %.2f,%.2f,%.2f P1 eye %.2f,%.2f,%.2f",
+                 c->r[14], c->r[3], act ? "in place" : "restored", fm[0], fm[1], fm[2], fw_[0], fw_[1], fw_[2], fb[0], fb[1], fb[2], dot(fm, fw_), dot(fm, fb), m[3], m[7], m[11], pe[0], pe[1], pe[2]);
+    for (int e = 0; e < 2; e++) {   // the planes the tangents make about r3's axes (X = column 0, Y = column 1, Z = column 2, in the world)
+        const float l = t[e][0], r = t[e][1], u = t[e][2], d = t[e][3];
+        const float X[3] = {m[0], m[4], m[8]}, Y[3] = {m[1], m[5], m[9]}, Z[3] = {m[2], m[6], m[10]};
+        float n[4][3];
+        for (int i = 0; i < 3; i++) { n[0][i] = X[i] + l * Z[i]; n[1][i] = -X[i] - r * Z[i]; n[2][i] = -Y[i] - u * Z[i]; n[3][i] = Y[i] + d * Z[i]; }
+        std::fprintf(stderr, " | eye %d tan l %.2f r %.2f u %.2f d %.2f planes L(%.2f %.2f %.2f) R(%.2f %.2f %.2f) U(%.2f %.2f %.2f) D(%.2f %.2f %.2f)", e, l, r, u, d,
+                     n[0][0], n[0][1], n[0][2], n[1][0], n[1][1], n[1][2], n[2][0], n[2][1], n[2][2], n[3][0], n[3][1], n[3][2]);
+    }
+    std::fprintf(stderr, "\n");
+}
+// H47: why VrCulling does or does not take over (counted always; PWR_ALBW_CULL_DIAG=1 prints them every 600 calls and a line per call)
+enum CullWhy { CullOk, CullNotVr, CullNotTurned, CullCot, CullNoTan, CullWhyN };
+const char* const kCullWhy[CullWhyN] = {"ok", "VR not ready", "r1/r2 not the turned 5:3 projection", "cot mismatch vs the last frustum call", "no tangents"};
+unsigned cull_why_n[CullWhyN];
+unsigned clamp_hits;   // H50: sides cut by PWR_ALBW_CULL_CLAMP
+bool CullDiag() { static int on = -1; if (on < 0) { const char* e = std::getenv("PWR_ALBW_CULL_DIAG"); on = e && *e && std::strcmp(e, "0") != 0; } return on; }
+// PWR_ALBW_CULL_NOFALLBACK=1 (a test, off by default): a call with the turned 5:3 projections is built from the headset's field whatever the cot check says. The sweep (H47) never
+// fell back at the world camera's calls (0x13181c, 0x1318f8); the cot mismatches were another caller's cameras (0x131494, 0x13156c; early in the run), left as the game made them
+bool CullNoFallback() { static int on = -1; if (on < 0) { const char* e = std::getenv("PWR_ALBW_CULL_NOFALLBACK"); on = e && *e == '1'; } return on; }
+// H50 (PWR_ALBW_CULL_PLANES=1): per world-camera culling call: the tangents used (l r t b), the projections' z row (near/far), the camera's place and the 6 planes
+// (4 sides from the tangents; near/far as the z row gives them are logged raw) in the world, Link's place and the frame number
+extern "C" std::FILE* albw_capture_file(void);   // capture.cpp: this frame's capture file, or null
+bool CullPlanes() { static int on = -1; if (on < 0) { const char* e = std::getenv("PWR_ALBW_CULL_PLANES"); on = e && *e && std::strcmp(e, "0") != 0; } return on; }
+void CullPlanesLog(CPU* c, const float t[2][4], std::FILE* out) {
+    float m[12] = {0}; float lk[3] = {0, 0, 0};
+    if (c->r[3] >= 0x00100000u && k_region_state(c->r[3]) && k_region_state(c->r[3] + 47)) for (int i = 0; i < 12; i++) m[i] = Fs(rd32(c->r[3] + 4 * i));
+    if (k_region_state(0x70FB60)) {
+        const uint32_t pd = rd32(0x70FB60);
+        if (pd >= 0x00100000u && k_region_state(pd + 0x14)) {
+            const uint32_t l = rd32(pd + 0x10);
+            if (l >= 0x00100000u && k_region_state(l + 0x3D0 + 12)) for (int i = 0; i < 3; i++) lk[i] = Fs(rd32(l + 0x3D0 + 4 * i));
+        }
+    }
+    const float X[3] = {m[0], m[4], m[8]}, Y[3] = {m[1], m[5], m[9]}, Z[3] = {m[2], m[6], m[10]}, P[3] = {m[3], m[7], m[11]};
+    std::fprintf(out, "cull-planes: clamp-hits %u frame %u lr %08x cam %.1f %.1f %.1f fwd %.3f %.3f %.3f link %.1f %.1f %.1f", clamp_hits, albw_neighbour_frame(), c->r[14], P[0], P[1], P[2], -Z[0], -Z[1], -Z[2], lk[0], lk[1], lk[2]);
+    for (int e = 0; e < 2; e++) {
+        const uint32_t pr = c->r[1 + e];
+        float z[8] = {0}; if (k_region_state(pr) && k_region_state(pr + 0x2F)) for (int i = 0; i < 8; i++) z[i] = Fs(rd32(pr + 0x20 + 4 * i));
+        std::fprintf(out, " | eye %d tan l %.3f r %.3f t %.3f b %.3f zrow %.4f %.4f %.4f %.4f / %.4f %.4f %.4f %.4f", e, t[e][0], t[e][1], t[e][2], t[e][3], z[0], z[1], z[2], z[3], z[4], z[5], z[6], z[7]);
+        const float l = t[e][0], r = t[e][1], u = t[e][2], d = t[e][3];
+        float n[4][3];
+        for (int i = 0; i < 3; i++) { n[0][i] = X[i] + l * Z[i]; n[1][i] = -X[i] - r * Z[i]; n[2][i] = -Y[i] - u * Z[i]; n[3][i] = Y[i] + d * Z[i]; }
+        const char* nm = "LRTB";
+        for (int k = 0; k < 4; k++) {   // plane n.x + w = 0, inside >= 0; Link's signed value
+            const float w = -(n[k][0] * P[0] + n[k][1] * P[1] + n[k][2] * P[2]);
+            std::fprintf(out, " %c(%.3f %.3f %.3f %.2f; link %.1f)", nm[k], n[k][0], n[k][1], n[k][2], w, n[k][0] * lk[0] + n[k][1] * lk[1] + n[k][2] * lk[2] + w);
+        }
+    }
+    std::fprintf(stderr, "\n");
+}
+CullWhy VrCullingWhy(CPU* c) {
+    if (!albw_vr2_on()) return CullNotVr;
+    if (!TurnedProjection(c->r[1]) || !TurnedProjection(c->r[2])) return CullNotTurned;
     const float cot = albw_vr2_world_cot();   // the world camera's own: another camera's (layer 1: a narrower field) is left as the game made it
-    if (!(cot > 0.f) || std::fabs(Fs(rd32(c->r[1] + 4)) - cot) > .02f * cot || std::fabs(Fs(rd32(c->r[2] + 4)) - cot) > .02f * cot) return false;
+    const bool cot_ok = cot > 0.f && std::fabs(Fs(rd32(c->r[1] + 4)) - cot) <= .02f * cot && std::fabs(Fs(rd32(c->r[2] + 4)) - cot) <= .02f * cot;
+    if (!cot_ok && !CullNoFallback()) return CullCot;
     float t[2][4];
-    if (!albw_vr2_tangents(0, t[0], 1) || !albw_vr2_tangents(1, t[1], 1)) return false;
+    if (!albw_vr2_tangents(0, t[0], 1) || !albw_vr2_tangents(1, t[1], 1)) return CullNoTan;
+    {   // PWR_ALBW_CULL_TEST_TAN=<x> (a test): every side's tangent is x (a near-omnidirectional volume), to tell a volume too small from the game's own reasons for a hole
+        static float x = -1.f; if (x < 0.f) { const char* e = std::getenv("PWR_ALBW_CULL_TEST_TAN"); x = e ? std::strtof(e, nullptr) : 0.f; }
+        static float xv = -1.f; if (xv < 0.f) { const char* ev = std::getenv("PWR_ALBW_CULL_TEST_TANV"); xv = ev ? std::strtof(ev, nullptr) : 0.f; }   // (H50: the vertical sides alone)
+        if (x > 0.f) for (int e = 0; e < 2; e++) { const float y = xv > 0.f ? xv : x; t[e][0] = -x; t[e][1] = x; t[e][2] = y; t[e][3] = -y; }
+    }
+    {   // H50 PWR_ALBW_CULL_CLAMP (default on in VR; 0 = off; a number = the largest tangent of a side, default 2.0): the game's visible-set pass drops its own area when the volume is
+        // wider than ~2.3 (tangent per side; flat runs, research\evidence\H50). The headset's union x margin is ~1.9, so this only binds for a wider field or a bigger margin.
+        // A side is cut about the volume's middle, never past it (a side of the volume keeps its sign).
+        static float lim = -1.f;
+        if (lim < 0.f) {
+            const char* e = std::getenv("PWR_ALBW_CULL_CLAMP"); lim = 2.0f;
+            if (e && *e) { const float v = std::strtof(e, nullptr); lim = (*e == '0' && !(v > 0.f)) ? 0.f : (v > 1.f ? v : 2.0f); }
+            if (lim > 0.f) std::fprintf(stderr, "albw: VR: the culling volume's sides are limited to tangent %.2f (PWR_ALBW_CULL_CLAMP=0: off; =<x>: the limit)\n", lim);
+            else std::fprintf(stderr, "albw: VR: the culling volume's sides are not limited (PWR_ALBW_CULL_CLAMP=0)\n");
+        }
+        if (lim > 0.f) for (int e = 0; e < 2; e++) for (int i = 0; i < 4; i++) {
+            const float v = t[e][i];
+            if (v > lim) { t[e][i] = lim; clamp_hits++; } else if (v < -lim) { t[e][i] = -lim; clamp_hits++; }
+        }
+    }
     uint32_t copy = (c->r[13] - 0x400u) & ~15u;
     for (int m = 1; m <= 2; m++, copy += 64) {
         const float* f = t[m - 1];   // r1 = left (0x12FC20's target 0), r2 = right
@@ -1562,7 +1666,324 @@ bool VrCulling(CPU* c) {
         c->r[m] = copy;
     }
     albw_vr2_note_cull(t[0], t[1]);
+    if (CullPlanes()) CullPlanesLog(c, t, stderr);
+    if (std::FILE* cf = albw_capture_file()) {   // H53 (PWR_ALBW_CAPTURE): this frame's culling call into the capture's file, with the planes the game keeps from its last call (r0 + 0x18, 6 x 4 floats)
+        CullPlanesLog(c, t, cf);
+        if (c->r[0] >= 0x00100000u && k_region_state(c->r[0]) && k_region_state(c->r[0] + 0x18 + 96)) {
+            std::fprintf(cf, "game-planes-before this call (object %08x):", c->r[0]);
+            for (int i = 0; i < 6; i++) std::fprintf(cf, " (%.3f %.3f %.3f %.2f)", Fs(rd32(c->r[0] + 0x18 + 16 * i)), Fs(rd32(c->r[0] + 0x18 + 16 * i + 4)), Fs(rd32(c->r[0] + 0x18 + 16 * i + 8)), Fs(rd32(c->r[0] + 0x18 + 16 * i + 12)));
+            std::fprintf(cf, "\n");
+        }
+    }
+    CullTrace(c, t);
+    return CullOk;
+}
+bool VrCulling(CPU* c) {
+    const CullWhy why = VrCullingWhy(c);
+    cull_why_n[why]++;
+    if (CullDiag()) {
+        static unsigned calls;
+        calls++;
+        // r3 (the camera the culling is built about) against what P1 rendered the view with
+        float p1[3], yaw, pitch; int act; unsigned id;
+        const int fk = albw_vr2_cull_pose(p1, &yaw, &pitch, &act, &id);
+        float m[12] = {0}; const bool ok = c->r[3] >= 0x00100000u && k_region_state(c->r[3]) && k_region_state(c->r[3] + 47);
+        if (ok) for (int i = 0; i < 12; i++) m[i] = Fs(rd32(c->r[3] + 4 * i));
+        const float fm[3] = {-m[2], -m[6], -m[10]};
+        float d = fm[0] * p1[0] + fm[1] * p1[1] + fm[2] * p1[2]; d = d > 1.f ? 1.f : d < -1.f ? -1.f : d;
+        // the planes the game left in the object from its LAST call (r0 + 0x18, six of four floats) at Link's place: negative = outside that plane
+        char pl[200]; pl[0] = 0;
+        {
+            float lk[3] = {0, 0, 0}; bool have = false;
+            if (k_region_state(0x70FB60)) {
+                const uint32_t pd = rd32(0x70FB60);
+                if (pd >= 0x00100000u && k_region_state(pd + 0x14)) {
+                    const uint32_t l = rd32(pd + 0x10);
+                    if (l >= 0x00100000u && k_region_state(l + 0x3D0 + 12)) { for (int i = 0; i < 3; i++) lk[i] = Fs(rd32(l + 0x3D0 + 4 * i)); have = true; }
+                }
+            }
+            size_t o = 0;
+            if (have && c->r[0] >= 0x00100000u && k_region_state(c->r[0]) && k_region_state(c->r[0] + 0x18 + 96))
+                for (int i = 0; i < 6; i++) {
+                    float q[4]; for (int j = 0; j < 4; j++) q[j] = Fs(rd32(c->r[0] + 0x18 + 16 * i + 4 * j));
+                    o += std::snprintf(pl + o, sizeof pl - o, " %.1f", q[0] * lk[0] + q[1] * lk[1] + q[2] * lk[2] + q[3]);
+                }
+            if (!o) std::snprintf(pl, sizeof pl, " none");
+        }
+        std::fprintf(stderr, "cull-diag: frame %u planes@Link(last call)%s\n", albw_neighbour_frame(), pl);
+        std::fprintf(stderr, "cull-diag: call %u obj %08x lr %08x P1 id %u%s head yaw %.1f pitch %.1f; culling r3 forward (%.3f %.3f %.3f) P1 turned forward (%.3f %.3f %.3f) angle %.2f deg; turn %s; result %s\n",
+                     calls, c->r[0], c->r[14], id, fk ? "" : " (not fake)", yaw, pitch, fm[0], fm[1], fm[2], p1[0], p1[1], p1[2], std::acos(d) * 57.29578f, act ? "in place" : "RESTORED", kCullWhy[why]);
+        if (calls % 600 == 0) {
+            std::fprintf(stderr, "cull-diag: after %u calls:", calls);
+            for (int i = 0; i < CullWhyN; i++) std::fprintf(stderr, " [%s: %u]", kCullWhy[i], cull_why_n[i]);
+            std::fprintf(stderr, "\n");
+        }
+    }
+    return why == CullOk;
+}
+// H47 (PWR_ALBW_CULL_DIAG): the game's visible-set pass (0x232F40: per frame, the half of its double buffer the planes were built into) as it runs
+const GameAddr kVisiblePass{0x232F40}, kVisD94{0x233094}, kVisD98{0x233098}, kVisD9C{0x23309C};
+uint32_t Rd8(uint32_t a) { return k_region_state(a) ? (rd32(a & ~3u) >> (8 * (a & 3))) & 0xFF : 0xEEu; }
+void VisiblePassDiag(CPU* c) {
+    const uint32_t p = c->r[0], d94 = rd32(kVisD94), d98 = rd32(kVisD98), d9c = rd32(kVisD9C);
+    if (p < 0x00100000u || !k_region_state(p) || !k_region_state(p + d94)) return;
+    const uint32_t b1 = Rd8(p + d94);
+    const uint32_t half = p + 0x10 + static_cast<uint32_t>(static_cast<int>(static_cast<int16_t>(1 - static_cast<uint16_t>(b1))) * static_cast<int16_t>(d98) * 4);
+    std::fprintf(stderr, "cull-diag: PASS frame %u obj %08x buffer byte %u -> half %08x flag7d %u flag9c %u (runs: %s)\n", albw_neighbour_frame(), p, b1, half, Rd8(half + 0x7d), Rd8(half + d9c),
+                 Rd8(half + 0x7d) && Rd8(half + d9c) ? "yes" : "NO: skipped");
+}
+// H47: the game's own double buffer for the visible set. 0x1312BC (the frame's draw preparation; r0 = its owner) builds the culling planes (0x3FB1D0, twice) and gives
+// them to 0x232D34(manager, planes, async). async (r2) is set when the world camera's look point moved less than 0.5 since the last frame: the planes then go to a
+// worker's double buffer (0x232F40 runs on the half the planes were put in, once the worker is free: every ~3rd frame in the sweep) and the frame is drawn from the
+// visible set of planes up to a few frames old. For the 3DS's fixed camera that is harmless; with the head turning (the game's camera standing still) the visible set
+// is for an old head direction: pieces of the game's own ground missing (H45, H47). PWR_ALBW_CULL_SYNC=0: leave it (the old behaviour). Else in VR the stored look point
+// (owner + 0x29E8..0x29F0, which the game compares the new one with) is made far at the entry, so the game takes its moving-camera path: the planes are applied at once.
+const GameAddr kFrameOwner{0x1312BC}, kPlanesGive{0x232D34};
+std::atomic<unsigned> sync_forced{0}, async_seen{0}, sync_seen{0};
+bool CullSync() { static int on = -1; if (on < 0) { const char* e = std::getenv("PWR_ALBW_CULL_SYNC"); on = !(e && *e == '0'); } return on; }
+void FrameOwnerHook(CPU* c) {
+    if (!CullSync() || !albw_vr2_on()) return;
+    const uint32_t o = c->r[0];
+    if (o < 0x00100000u || !k_region_state(o + 0x29E8) || !k_region_state(o + 0x29F0 + 4)) return;
+    wr32(o + 0x29E8, Ws(1.0e6f)); wr32(o + 0x29EC, Ws(1.0e6f)); wr32(o + 0x29F0, Ws(1.0e6f));
+    if (!sync_forced.fetch_add(1)) std::fprintf(stderr, "albw: VR: the game's visible set is made at once, never from the worker's older planes (0x1312BC; PWR_ALBW_CULL_SYNC=0: off)\n");
+}
+void PlanesGiveHook(CPU* c) {
+    (c->r[2] ? async_seen : sync_seen)++;
+    if (CullDiag()) {
+        static unsigned n;
+        if (++n % 600 == 0) std::fprintf(stderr, "cull-diag: visible-set planes given %u times: %u async (worker's older buffer), %u at once\n", n, async_seen.load(), sync_seen.load());
+        std::fprintf(stderr, "cull-diag: GIVE frame %u async %u\n", albw_neighbour_frame(), c->r[2]);
+    }
+}
+// H55 (PWR_ALBW_VIS_TRACE=1): the visible-set pass's tree walk (0x5688C0 -> 0x567198) replayed on the host with the same data at the call's entry, and what the game wrote
+// compared with it at the next call; per 0x1B7E40 pass a summary of the registry entries (which ran, which were skipped and why). Only anomalies (a tree whose root is not
+// outside but whose output is empty or differs from the replay) are printed in full, plus the first few trees of each run. Off = no hooks.
+bool VisTrace() { static int on = -1; if (on < 0) { const char* e = std::getenv("PWR_ALBW_VIS_TRACE"); on = e && *e && std::strcmp(e, "0") != 0; } return on; }
+struct VisRange { uint32_t start, count; };
+struct VisReplay { std::vector<VisRange> r; int root = -1; /* 0 outside by AABB, 1 outside by a plane, 2 fully inside, 3 crossing */ uint32_t nodes = 0; float rb[6]; int bad_plane = -1; };
+float VBox(uint32_t boxes, uint32_t i, int k) { return Fs(rd32(boxes + i * 0x18 + 4 * k)); }
+// classify node i against the planes: 0 = outside, 1 = fully inside, 2 = crossing (as 0x567198's per-plane loops do it)
+int VClass(uint32_t boxes, uint32_t pl, uint32_t i, int* bad) {   // (boxes: the array's address)
+    const float b[6] = {VBox(boxes, i, 0), VBox(boxes, i, 1), VBox(boxes, i, 2), VBox(boxes, i, 3), VBox(boxes, i, 4), VBox(boxes, i, 5)};
+    if (rd8(pl + 0x78)) {
+        const float a[6] = {Fs(rd32(pl)), Fs(rd32(pl + 4)), Fs(rd32(pl + 8)), Fs(rd32(pl + 12)), Fs(rd32(pl + 16)), Fs(rd32(pl + 20))};
+        if (!(a[0] <= b[3] && b[0] <= a[3] && a[1] <= b[4] && b[1] <= a[4] && a[2] <= b[5] && b[2] <= a[5])) { if (bad) *bad = -2; return 0; }
+    }
+    bool inside = true;
+    const uint32_t np = rd8(pl + 0x79);
+    for (uint32_t k = 0; k < np; k++) {
+        const float nx = Fs(rd32(pl + 0x18 + 16 * k)), ny = Fs(rd32(pl + 0x1C + 16 * k)), nz = Fs(rd32(pl + 0x20 + 16 * k)), d = Fs(rd32(pl + 0x24 + 16 * k));
+        const float lx = nx < 0 ? b[3] : b[0], hx = nx < 0 ? b[0] : b[3], ly = ny < 0 ? b[4] : b[1], hy = ny < 0 ? b[1] : b[4], lz = nz < 0 ? b[5] : b[2], hz = nz < 0 ? b[2] : b[5];
+        if (0.f < ny * ly + nz * lz + d + nx * lx) { if (bad) *bad = (int)k; return 0; }
+        if (inside && 0.f <= ny * hy + nz * hz + d + nx * hx) inside = false;
+    }
+    return inside ? 1 : 2;
+}
+// the walk of 0x567198 over a whole tree, as the game calls it in a loop (the ranges it gives, each as start/count bytes)
+void VReplay(uint32_t tree, uint32_t boxes, uint32_t pl, VisReplay& out) {
+    const uint32_t nodes = rd32(tree), n = rd32(tree + 4);
+    out.nodes = n;
+    for (int k = 0; k < 6; k++) out.rb[k] = n ? VBox(boxes, 0, k) : 0.f;
+    if (!n) return;
+    int bad = -1;
+    const int c0 = VClass(boxes, pl, 0, &bad);
+    out.root = c0 == 0 ? (bad == -2 ? 0 : 1) : (c0 == 1 ? 2 : 3);
+    out.bad_plane = bad;
+    uint32_t idx = 0;
+    for (int guard = 0; guard < 600; guard++) {
+        if (idx >= n) return;
+        uint32_t start = 0, count = 0, u6 = idx, u11 = 0; bool got = false;
+        do {
+            u11 = u6;
+            const uint32_t nd = nodes + u11 * 8;
+            const int c = VClass(boxes, pl, u11, nullptr);
+            if (c != 0) {
+                if (c == 2 && rd8(nd) != u11) { u6 = rd8(nd); continue; }
+                u6 = rd8(nd + 2); got = true; start = rd8(nd + 3); count = rd8(nd + 4); break;
+            }
+            u6 = rd8(nd + 2);
+        } while (u6 != u11);
+        if (!got) return;
+        if (u6 != u11) {
+            bool more = true;
+            while (more) {
+                const uint32_t nd = nodes + u6 * 8;
+                const int c = VClass(boxes, pl, u6, nullptr);
+                if (c == 0) { idx = rd8(nd + 2); out.r.push_back({start, count}); goto next; }
+                uint32_t nx;
+                if (c == 1 || rd8(nd) == u6) { nx = rd8(nd + 2); count = (rd8(nd + 4) + rd8(nd + 3) - start) & 0xFF; } else nx = rd8(nd);
+                more = nx != u6; u6 = nx;
+            }
+        }
+        out.r.push_back({start, count});
+        return;
+    next:;
+    }
+}
+struct VisPending { bool on = false; uint32_t out = 0, tree = 0, list = 0, boxes = 0, planes = 0; unsigned frame = 0; VisReplay rp; };
+VisPending vis_pending;
+std::mutex vis_lock;
+std::atomic<unsigned> vis_trees{0}, vis_roots_in{0}, vis_anoms{0}, vis_mismatch{0}, vis_root_n[4];
+void VisFlush() {
+    if (!vis_pending.on) return;
+    vis_pending.on = false;
+    const VisPending& p = vis_pending;
+    const uint32_t cnt = rd8(p.out + 8), arr = rd32(p.out);
+    const int shift = rd32(rd32(p.tree + 0x10)) >> 31;
+    bool same = cnt == p.rp.r.size();
+    std::string got;
+    for (uint32_t i = 0; i < cnt && i < 6; i++) {
+        char t[64]; std::snprintf(t, sizeof t, " (%08x,%08x)", rd32(arr + i * 8), rd32(arr + i * 8 + 4)); got += t;
+    }
+    std::string exp;
+    for (size_t i = 0; i < p.rp.r.size() && i < 6; i++) {
+        const uint32_t list = rd32(p.tree + 0x10), s = p.rp.r[i].start, c = p.rp.r[i].count;
+        const uint32_t a = rd32(list + s * 8), l0 = rd32(list + (s + c - 1) * 8), l1 = rd32(list + (s + c - 1) * 8 + 4);
+        const uint32_t b = l1 + ((l0 - a) >> shift);
+        char t[96]; std::snprintf(t, sizeof t, " (%08x,%08x)[s%u n%u]", a, b, s, c); exp += t;
+        if (same && i < cnt && (rd32(arr + i * 8) != a || rd32(arr + i * 8 + 4) != b)) same = false;
+    }
+    const bool root_in = p.rp.root >= 2;
+    vis_trees++; vis_root_n[p.rp.root < 0 ? 0 : p.rp.root]++;
+    if (root_in) vis_roots_in++;
+    const bool anom = (root_in && cnt == 0) || !same;
+    if (anom) { if (cnt == 0 && root_in) vis_anoms++; else vis_mismatch++; }
+    static unsigned shown;
+    if (anom ? vis_anoms + vis_mismatch <= 400 : shown < 12) {
+        if (!anom) shown++;
+        std::fprintf(stderr, "vis-trace: %s frame %u tree %08x nodes %u root %s box %.2f %.2f %.2f %.2f %.2f %.2f badplane %d | game: %u ranges%s | replay: %zu ranges%s\n", anom ? "ANOMALY" : "tree", p.frame, p.tree, p.rp.nodes,
+                     p.rp.root == 0 ? "outside(AABB)" : p.rp.root == 1 ? "outside(plane)" : p.rp.root == 2 ? "INSIDE" : p.rp.root == 3 ? "crossing" : "-", p.rp.rb[0], p.rp.rb[1], p.rp.rb[2], p.rp.rb[3], p.rp.rb[4], p.rp.rb[5], p.rp.bad_plane,
+                     cnt, got.c_str(), p.rp.r.size(), exp.c_str());
+    }
+    { static int lvl = -1; if (lvl < 0) { const char* e = std::getenv("PWR_ALBW_VIS_TRACE"); lvl = e ? std::atoi(e) : 0; }
+      if (lvl >= 2 && p.rp.nodes >= 30) std::fprintf(stderr, "vt %u %08x n%u r%d g%u box %.1f %.1f %.1f %.1f %.1f %.1f\n", p.frame, p.tree, p.rp.nodes, p.rp.root, cnt, p.rp.rb[0], p.rp.rb[1], p.rp.rb[2], p.rp.rb[3], p.rp.rb[4], p.rp.rb[5]); }
+    static unsigned dumped;
+    if (anom && dumped < 4 && p.rp.nodes <= 40) {   // the nodes of the first few anomalous trees: bytes 0..4, class against the planes (0 outside, 1 inside, 2 crossing), box
+        dumped++;
+        const uint32_t nodes = rd32(p.tree), boxes = rd32(p.boxes), pl = p.planes;
+        std::fprintf(stderr, "vis-trace: nodes of tree %08x (planes %08x: aabb %u n %u):\n", p.tree, pl, rd8(pl + 0x78), rd8(pl + 0x79));
+        for (uint32_t i = 0; i < p.rp.nodes; i++) {
+            const uint32_t nd = nodes + i * 8; int bad = -1;
+            std::fprintf(stderr, "  node %2u: b0 %3u b1 %3u skip %3u start %3u cnt %3u class %d (bad %d) box %.1f %.1f %.1f %.1f %.1f %.1f\n", i, rd8(nd), rd8(nd + 1), rd8(nd + 2), rd8(nd + 3), rd8(nd + 4), VClass(boxes, pl, i, &bad), bad,
+                         VBox(boxes, i, 0), VBox(boxes, i, 1), VBox(boxes, i, 2), VBox(boxes, i, 3), VBox(boxes, i, 4), VBox(boxes, i, 5));
+        }
+    }
+    static unsigned lines;
+    if (++lines % 3000 == 0) std::fprintf(stderr, "vis-trace: after %u trees: root outside(AABB) %u outside(plane) %u inside %u crossing %u; ANOMALY (root in, game gave nothing) %u; replay differs %u\n", lines, vis_root_n[0].load(), vis_root_n[1].load(),
+                     vis_root_n[2].load(), vis_root_n[3].load(), vis_anoms.load(), vis_mismatch.load());
+}
+// H55 PWR_ALBW_VIS_FIX (default on in VR; 0 = off): a tree (a model's sub-mesh partition in the visible-set pass, 0x5688C0) whose walk gives no range at all although the whole tree's box is
+// not outside the planes (inside or crossing them), or holds Link, is given its whole range (the root's: every sub-mesh of it, one range), as the game itself does for a tree fully inside. The
+// GPU clips what is not in view; it costs only the draws of trees that were crossing but empty (about 1% of the trees). Everything else is the game's own walk, which is not touched.
+// Trees whose first node is not the only root (several subtrees) are left to the game.
+bool VisFixOn() { static int on = -1; if (on < 0) { const char* e = std::getenv("PWR_ALBW_VIS_FIX"); on = e && *e == '0' ? 0 : 1; } return on && albw_vr2_on(); }
+bool VisFixSet() { static int on = -1; if (on < 0) { const char* e = std::getenv("PWR_ALBW_VIS_FIX"); on = e && *e == '0' ? 0 : 1; } return on; }
+bool LinkPos(float lk[3]) {
+    if (!k_region_state(0x70FB60)) return false;
+    const uint32_t pd = rd32(0x70FB60);
+    if (pd < 0x00100000u || !k_region_state(pd + 0x14)) return false;
+    const uint32_t l = rd32(pd + 0x10);
+    if (l < 0x00100000u || !k_region_state(l + 0x3D0 + 12)) return false;
+    for (int i = 0; i < 3; i++) lk[i] = Fs(rd32(l + 0x3D0 + 4 * i));
     return true;
+}
+// every plane's value at a box's near and far corners and at Link (outside is > 0), as the walk takes them
+std::string VPlanes(uint32_t pl, const float b[6], const float* lk) {
+    std::string r; char t[200];
+    std::snprintf(t, sizeof t, "aabb %u n %u |", rd8(pl + 0x78), rd8(pl + 0x79)); r += t;
+    for (uint32_t k = 0; k < rd8(pl + 0x79) && k < 6; k++) {
+        const float nx = Fs(rd32(pl + 0x18 + 16 * k)), ny = Fs(rd32(pl + 0x1C + 16 * k)), nz = Fs(rd32(pl + 0x20 + 16 * k)), d = Fs(rd32(pl + 0x24 + 16 * k));
+        const float lo = ny * (ny < 0 ? b[4] : b[1]) + nz * (nz < 0 ? b[5] : b[2]) + d + nx * (nx < 0 ? b[3] : b[0]), hi = ny * (ny < 0 ? b[1] : b[4]) + nz * (nz < 0 ? b[2] : b[5]) + d + nx * (nx < 0 ? b[0] : b[3]);
+        std::snprintf(t, sizeof t, " P%u(%.2f %.2f %.2f %.2f box %.1f..%.1f link %.1f)", k, nx, ny, nz, d, lo, hi, lk ? nx * lk[0] + ny * lk[1] + nz * lk[2] + d : 0.f); r += t;
+    }
+    return r;
+}
+std::atomic<unsigned> vis_fixed{0}, vis_fix_forest{0}, vis_fix_link{0};
+void VisTreeHook(CPU* c) {   // 0x5688C0: r0 = the tree's user (0x38 stride), r1 = the output (ranges pointer, count byte at +8), r2 = boxes' holder, r3 = the planes
+    const bool trace = VisTrace(), fix = VisFixOn();
+    std::lock_guard<std::mutex> g(vis_lock);
+    if (trace) VisFlush();
+    const uint32_t p1 = c->r[0], out = c->r[1], b = c->r[2], pl = c->r[3];
+    if (p1 < 0x00100000u || !k_region_state(p1 + 0x2c) || !k_region_state(pl + 0x80) || !k_region_state(b)) return;
+    const uint32_t reg = rd32(p1 + 0x2c);
+    if (!k_region_state(reg + 0x68) || !k_region_state(reg + 0x40)) return;
+    const uint32_t idx = (p1 - rd32(reg + 0x40)) / 0x38, tree = rd32(reg + 0x68) + idx * 0x1c;
+    if (!k_region_state(tree + 0x14) || !k_region_state(rd32(tree)) || !k_region_state(rd32(b)) || !k_region_state(out + 8) || !k_region_state(rd32(tree + 0x10))) return;
+    VisReplay rp;
+    VReplay(tree, rd32(b), pl, rp);
+    { static std::atomic<unsigned> seen{0}; const unsigned n = ++seen; if (fix && n % 200000 == 0) std::fprintf(stderr, "vis-fix: after %u trees: %u given their whole range (%u of them by Link alone), %u left to the game (several roots)\n", n, vis_fixed.load(), vis_fix_link.load(), vis_fix_forest.load()); }
+    if (fix && rp.r.empty() && rp.nodes > 0) {
+        float lk[3]; const bool have = LinkPos(lk);
+        const bool by_link = have && lk[0] >= rp.rb[0] - .5f && lk[0] <= rp.rb[3] + .5f && lk[2] >= rp.rb[2] - .5f && lk[2] <= rp.rb[5] + .5f && lk[1] >= rp.rb[1] - 4.f && lk[1] <= rp.rb[4] + 8.f;
+        if (rp.root >= 2 || by_link) {
+            const uint32_t nodes = rd32(tree), list = rd32(tree + 0x10), start = rd8(nodes + 3), count = rd8(nodes + 4);
+            if (rd8(nodes + 2) != 0) vis_fix_forest++;
+            else if (count) {
+                const uint32_t arr = rd32(out), a = rd32(list + start * 8), l0 = rd32(list + (start + count - 1) * 8), l1 = rd32(list + (start + count - 1) * 8 + 4), shift = rd32(list) >> 31;
+                wr32(arr, a); wr32(arr + 4, l1 + ((l0 - a) >> shift)); wr8(out + 8, 1);
+                const unsigned n = ++vis_fixed; if (by_link && rp.root < 2) vis_fix_link++;
+                if (n <= 12 || n % 1000 == 0)
+                    std::fprintf(stderr, "vis-fix: frame %u tree %08x nodes %u root %s%s: the walk gave no range; the whole tree given (%u sub-meshes' ranges; %u fixes so far, %u by Link alone, %u skipped: several roots) box %.1f %.1f %.1f %.1f %.1f %.1f %s\n", albw_neighbour_frame(), tree,
+                                 rp.nodes, rp.root == 2 ? "INSIDE" : rp.root == 3 ? "crossing" : "OUTSIDE (but holds Link)", by_link ? " [holds Link]" : "", count, n, vis_fix_link.load(), vis_fix_forest.load(), rp.rb[0], rp.rb[1], rp.rb[2], rp.rb[3], rp.rb[4], rp.rb[5],
+                                 VPlanes(pl, rp.rb, have ? lk : nullptr).c_str());
+                c->r[15] = c->r[14];   // (the game's own walk is not run for this tree)
+                return;
+            }
+        }
+    }
+    if (!trace) return;
+    vis_pending.on = true; vis_pending.out = out; vis_pending.tree = tree; vis_pending.boxes = b; vis_pending.planes = pl; vis_pending.frame = albw_neighbour_frame(); vis_pending.rp = rp;
+}
+// the game's sub-mesh draw (0x170558, as capture.cpp WhoCall reads it): per frame how many list-drawn sub-meshes it drew, and which had no visible range (PWR_ALBW_VIS_TRACE=2)
+struct VisDrawFrame { unsigned frame = ~0u, calls = 0, nr0 = 0, fell = 0, sel_not_ready = 0; std::string zero; };
+VisDrawFrame vis_draw;
+void VisDrawHook(CPU* c) {
+    const uint32_t item = c->r[0], model = rd32(item + 0x8c);
+    if (item < 0x00100000u || model < 0x00100000u || !k_region_state(model + 0x164) || !(rd32(model + 0x164) & 0x2000000)) return;
+    const unsigned fr = albw_neighbour_frame();
+    if (fr != vis_draw.frame) {
+        if (vis_draw.frame != ~0u) std::fprintf(stderr, "vd %u calls %u zero-range %u fell %u half-not-ready %u%s\n", vis_draw.frame, vis_draw.calls, vis_draw.nr0, vis_draw.fell, vis_draw.sel_not_ready, vis_draw.zero.c_str());
+        vis_draw = VisDrawFrame(); vis_draw.frame = fr;
+    }
+    const uint32_t G = rd32(rd32(GameAddr{0x170890})), stride = static_cast<uint32_t>(static_cast<int>(static_cast<int16_t>(rd32(GameAddr{0x170894}))));
+    const uint32_t sel = rd8(rd32(GameAddr{0x170898}) + G);
+    uint32_t t = G + static_cast<uint32_t>(static_cast<int>(static_cast<int16_t>(sel))) * stride * 4;
+    if (rd8(t + 0x8c) == 0) { t = G + (1 - sel) * stride * 4; vis_draw.sel_not_ready++; }
+    const uint32_t id = rd32(model + 0x13c), cap = rd32(t + 0x90), base = rd32(t + 0x98);
+    vis_draw.calls++;
+    if (!(id < cap)) { vis_draw.fell++; return; }
+    const uint32_t ent = base + id * 0x70, rec = rd32(ent) + rd32(item + 0xa0) * 0xc, nr = rd8(rec + 8);
+    if (nr == 0) {
+        vis_draw.nr0++;
+        if (vis_draw.nr0 <= 4) { char b[80]; std::snprintf(b, sizeof b, " [%08x/%u id%u half %08x valid %u]", model, rd32(item + 0xa0), id, t, rd8(ent + 0x6c)); vis_draw.zero += b; }
+    }
+}
+unsigned vis_pass_n;
+void VisPassHook(CPU* c) {   // 0x1B7E40: r0 = the planes' half, r1 = lock; one line per pass about the registry entries (0x70 each)
+    { std::lock_guard<std::mutex> g(vis_lock); VisFlush(); }
+    const uint32_t h = rd32(c->r[13]);   // (0x4CFA28's 5th argument, on the stack: the planes' half)
+    static unsigned entered; static uint32_t last_h; static unsigned last_f = ~0u;
+    if (h == last_h && albw_neighbour_frame() == last_f) return;
+    last_h = h; last_f = albw_neighbour_frame();
+    if (++entered <= 3) std::fprintf(stderr, "vis-trace: PASS hook entered, r0 %08x\n", h);
+    if (h < 0x00100000u || !k_region_state(h + 0x90)) return;
+    const uint32_t n = rd32(h + 0x80), data = rd32(h + 0x88);
+    if (n > 200 || !k_region_state(data)) { if (entered <= 3) std::fprintf(stderr, "vis-trace: PASS hook: n %u data %08x unusable\n", n, data); return; }
+    unsigned run = 0, skip6c = 0, skip6d = 0, noobj = 0, gated = 0;
+    std::string gl;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t e = data + i * 0x70, obj = rd32(e + 0x4c);
+        if (!rd8(e + 0x6c)) { skip6c++; continue; }
+        if (!obj) { noobj++; continue; }
+        if (rd8(e + 0x6d)) { skip6d++; continue; }
+        if (!k_region_state(obj + 0x16c)) continue;
+        if (static_cast<int32_t>(rd32(obj + 0x13c)) < 0) { gated++; char t[48]; std::snprintf(t, sizeof t, " %u:%08x", i, obj); gl += t; }
+        run++;
+    }
+    vis_pass_n++;
+    if (vis_pass_n <= 6 || gated || vis_pass_n % 300 == 0)
+        std::fprintf(stderr, "vis-trace: PASS %u frame %u half %08x (aabb %u planes %u, +7c %u +7d %u) entries %u: run %u (gated by obj+0x13c<0: %u%s) skipped: not-active %u, no-object %u, +0x6d %u\n", vis_pass_n, albw_neighbour_frame(), h, rd8(h + 0x78), rd8(h + 0x79), rd8(h + 0x7c), rd8(h + 0x7d), n, run, gated, gl.c_str(), skip6c, noobj, skip6d);
 }
 // the world camera as the game last culled with it: its place and the way back from what it looks at (r3: its turned
 // axes and its place, 3 x 4), and how many times it was seen (neighbours.cpp; on the game's thread, as that)
@@ -1660,6 +2081,7 @@ extern "C" int albw_camera_view(float m[12], float* cot) {
 extern "C" float albw_zoom_factor(void) { return ZoomFactor(); }
 extern "C" void albw_sm3dl_fixes_install(void) {
     { extern void albw_rumble_install(void); albw_rumble_install(); }   // (rumble_glue.cpp: the sound-effect cues)
+    { extern void albw_capture_install(void); albw_capture_install(); }   // (capture.cpp: PWR_ALBW_CAPTURE=1, the owner's "capture this frame")
     { extern void albw_neighbours_install(void); albw_neighbours_install(); }   // (neighbours.cpp: the terrain past the area)
     { extern void albw_coop_install(void); albw_coop_install(); }   // (coop.cpp: the other players' Links)
     { extern void albw_messages_install(void); albw_messages_install(); }   // (font_glyphs.cpp: the delete prompt's buttons)
@@ -1670,6 +2092,21 @@ extern "C" void albw_sm3dl_fixes_install(void) {
         std::fprintf(stderr, "albw: the game's culling is not built where this game builds it: it culls for the 3DS's view\n");
     else {
         rt_add_call_hook(kBuildCulling, WidenCulling);
+        if (CullDiag()) rt_add_call_hook(kVisiblePass, VisiblePassDiag);
+        if (VisTrace() || VisFixSet()) {   // H55: the tree walk and the pass's entries (0x5688C0, 0x4CFA28)
+            rt_add_call_hook(GameAddr{0x5688C0}, VisTreeHook);
+            if (VisTrace()) {
+                rt_add_call_hook(GameAddr{0x4CFA28}, VisPassHook);
+                { const char* e2 = std::getenv("PWR_ALBW_VIS_TRACE"); if (e2 && std::atoi(e2) >= 2) rt_add_call_hook(GameAddr{0x170558}, VisDrawHook); }
+                std::fprintf(stderr, "albw: VIS_TRACE: the visible set's tree walk is replayed and compared (PWR_ALBW_VIS_TRACE=1)\n");
+            }
+            std::fprintf(stderr, "albw: VIS_FIX: %s (PWR_ALBW_VIS_FIX=0: off; a tree whose walk gives nothing although it is not outside the planes, or holds Link, gets its whole range)\n", VisFixSet() ? "on in VR" : "off");
+        }
+        // (the North American game's prologues: push {r4-fp, lr}; cmp r1, #0 and push {r4-r8, lr}; mov r5, r0)
+        if (rd32(kFrameOwner) == 0xE92D4FF0u && rd32(kFrameOwner + 4) == 0xE3510000u && rd32(kPlanesGive) == 0xE92D41F0u && rd32(kPlanesGive + 4) == 0xE1A05000u) {
+            rt_add_call_hook(kFrameOwner, FrameOwnerHook);
+            rt_add_call_hook(kPlanesGive, PlanesGiveHook);
+        } else std::fprintf(stderr, "albw: the visible set's functions (0x1312BC, 0x232D34) are not as expected: the worker's older planes are not avoided\n");
         std::fprintf(stderr, "albw: the game's culling set up for the view as it is (0x%06X)\n", static_cast<uint32_t>(kBuildCulling));
     }
     // (both functions' first instructions as this game has them: add r2, r0, #0x9c (the frustum's place); vldr s0, [r0, #0xa8])

@@ -158,6 +158,8 @@ void albw_vr2_note_frustum(int eye, const float game[4], const float wrote[4], f
 void albw_vr2_note_frustum_skip(void);
 float albw_vr2_world_cot(void);   /* 2 near / (t - b) of the world camera's last frustum (0: none yet) */
 void albw_vr2_note_cull(const float left[4], const float right[4]);
+int albw_vr2_cull_trace(float written[12], float base[12], int* active);
+int albw_vr2_cull_pose(float fwd[3], float* yaw, float* pitch, int* active, unsigned* id);   /* H47: P1's turned forward, the fake head's angles (0 if not fake), the turn in place, the pose id */
 int albw_vr2_slider_owned(void);   /* gsp.c: stage 2a sets the 3D slider word itself */
 int albw_vr3_window(void);   /* stage 2b: P1 has written the table view and the restore has not put the game's back (vr_xr.c's order counters) */
 float albw_fov_gain(float px);   /* the renderer: how much wider than the game's that field of view is, for a draw with the camera's projection (x scale px) */

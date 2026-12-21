@@ -163,8 +163,26 @@ static const uint32_t byte_mask[16] = {   /* a header's byte enables as bits */
 static __attribute__((noinline)) void write_reg_proctex(uint32_t id, uint32_t value) {
     static int seen; if (!seen) { seen = 1; fprintf(stderr, "pica: first procedural texture register write %03x = %08x, list %u\n", id, value, n_lists); }
 }
+static int nb_guard(void);
+static int nb_lod(void);
+static int vl_red, vl_on(void);   /* PWR_ALBW_NEIGHBOUR_VRAMLOG (H31): a draw to be shown red, whether it is on */
+static void vl_draw(uint32_t id);
+static int dd_on(void);   /* PWR_ALBW_DRAWDIAG (H32) */
+void pica_drawdump(int indexed, int skipped, int top);   /* PWR_ALBW_DRAWDUMP (H33, pica_sw.c) */
+extern volatile int g_dd_cap_active;   /* H53 PWR_ALBW_CAPTURE: the frames of a capture are being dumped (pica_sw.c) */
+static int dump_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("PWR_ALBW_DRAWDUMP"); v = e && *e; } return v || g_dd_cap_active; }
+/* PWR_ALBW_DRAWDUMP_WHO=1 (H34, with PWR_ALBW_DRAWDUMP; diagnostic, nothing here changes what is drawn): for each register the word address and command segment of the
+   write that last set it, the list's start, the jump that led to the current segment and its size (pica_sw.c pica_drawdump prints them) */
+uint32_t g_dd_wp[0x300], g_dd_ws[0x300], g_dd_p, g_dd_top, g_dd_jfrom, g_dd_pseg, g_dd_jidx, g_dd_segn, g_dd_listn, g_dd_pn, g_dd_topn;
+static int who_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("PWR_ALBW_DRAWDUMP_WHO"); v = e && *e == '1' && dump_on(); } return v; }
+static void dd_draw(int skipped);
+static void dd_seg(uint32_t va, uint32_t n);
+static void dd_list(void);
 /* a draw (0x22E, 0x22F): out of line, so the writes around it save no registers for it */
+extern uint64_t prof_ns(void);
+unsigned long long g_prof_pre_ns, g_prof_sw_ns;   /* (H45) the hooks before a draw; the whole of pica_sw_draw (its renderer part is g_prof_draw_ns) */
 static __attribute__((noinline)) void write_reg_draw(uint32_t id) {
+    const uint64_t tpre0 = prof_ns();
     {   /* first real use of fog / gas / stencil (none seen in the title, menus, trial flight or the first mission): say where */
         static int seen[3]; int fm = regs[0x0E0] & 7, k = fm == 5 ? 0 : fm == 7 ? 1 : (regs[0x105] & 1) && (regs[0x116] & 3) == 3 ? 2 : -1;
         if (k >= 0 && !seen[k]) { seen[k] = 1; static const char *nm[3] = { "fog", "gas (not implemented)", "stencil" };
@@ -188,7 +206,13 @@ static __attribute__((noinline)) void write_reg_draw(uint32_t id) {
     if (f24(regs[0x043]) == 200.f && !g_fi_replaying && !pica_overlay_replaying()) eye_count[0]++;
     if (!overlay_replaying && !ov_under_done[g_fi_replaying ? 1 : 0]) overlay_under_dim(id == 0x22F);
     fi_draw_pre(id == 0x22F);   /* frame interpolation: the draw's uniforms kept, or moved toward the frame before's */
-    n_draws++; pica_sw_draw(id == 0x22F);
+    if (id == 0x22F && !overlay_replaying && nb_guard()) { if (RARE(dd_on())) dd_draw(1); if (RARE(dump_on()) && !g_fi_replaying) pica_drawdump(1, 1, f24(regs[0x041]) == 120.f && f24(regs[0x043]) == 200.f); fi_draw_post(); goto skipped; }
+    if (id == 0x22F && !overlay_replaying && !g_fi_replaying && nb_lod()) { fi_draw_post(); goto skipped; }   /* (PWR_ALBW_NEIGHBOUR_LOD) */
+    if (RARE(vl_on()) && !overlay_replaying && !g_fi_replaying) vl_draw(id);
+    if (RARE(dd_on()) && !overlay_replaying && !g_fi_replaying) dd_draw(0);
+    if (RARE(dump_on()) && !overlay_replaying && !g_fi_replaying) pica_drawdump(id == 0x22F, 0, f24(regs[0x041]) == 120.f && f24(regs[0x043]) == 200.f);
+    n_draws++; { const uint64_t t1 = prof_ns(); g_prof_pre_ns += t1 - tpre0; pica_sw_draw(id == 0x22F); g_prof_sw_ns += prof_ns() - t1; }
+    vl_red = 0;
     fi_draw_post();
 skipped:;
     if (tfog || tst) { regs[0x0E0] = s0e0; regs[0x0E1] = s0e1; regs[0x105] = s105; regs[0x106] = s106; }
@@ -199,6 +223,7 @@ static void write_reg(uint32_t id, uint32_t value, uint32_t mask) {
     if (RARE((id & ~1u) == 0x11C || (id & ~1u) == 0x22E)) write_reg_marks(id, value);
     if (rec_on && !overlay_replaying && !g_fi_replaying) pica_overlay_rec(id, value, mask);
     if (RARE(dump_f || reglog_n)) write_reg_tests(id, value, mask);
+    if (RARE(who_on()) && id < 0x300) { g_dd_wp[id] = g_dd_p; g_dd_ws[id] = g_pica_list_va; }
     if (id >= PICA_REG_COUNT) return;
     if (RARE(id - 0x0A8u < 0x10 && value)) write_reg_proctex(id, value);   /* procedural texture registers: say so the first time */
     /* immediate-mode vertices are drawn with the state they were sent under */
@@ -221,7 +246,8 @@ static void write_reg(uint32_t id, uint32_t value, uint32_t mask) {
    list has them (fi_draw_buffers). A piece with the game's own textures was not known by its copies, and lay over the
    game's ground in every picture between, a pale square on the path by the weathervane below Link's house above 60 FPS;
    OpenGL had none of this, and the square always (2026-12-12). */
-void pica_neighbour_depth(float range[2]) {
+/* The draw's buffer in the block (a vertex buffer, else a texture), or 0 */
+static uint32_t nb_find(void) {
     extern int albw_neighbour_draw(uint32_t va);
     extern const uint32_t *fi_draw_buffers(void);
     const uint32_t *const fb = fi_draw_buffers(), b200 = fb ? fb[0] : regs[0x200];
@@ -232,6 +258,201 @@ void pica_neighbour_depth(float range[2]) {
         const uint32_t a = pa_to_va(((b200 & 0x1fffffffu) << 3) + off);
         if (a && albw_neighbour_draw(a)) va = a;
     }
+    return va;
+}
+
+/* PWR_ALBW_NEIGHBOUR_GUARD=0 turns it off (H24). An indexed draw of a model in the neighbour block whose vertex or index buffer is not in the block (the index
+   buffer of a copy made while the game still held its own copy of the area was in the game's VRAM, which the game then reused: garbage slabs): not drawn, and
+   the slot is reported (albw_neighbour_bad: the frame hook frees it and retries later). Returns 1 when the draw is to be skipped. */
+static int nb_guard(void) {
+    extern int albw_neighbour_draw(uint32_t va);
+    extern void albw_neighbour_bad(uint32_t va, const char *what, uint32_t addr);
+    extern const uint32_t *fi_draw_buffers(void);
+    static int on = -1; if (on < 0) { const char *e = getenv("PWR_ALBW_NEIGHBOUR_GUARD"); on = !(e && *e == '0'); }
+    if (!on || fi_draw_buffers()) return 0;   /* (frame interpolation's draws read copies of the buffers) */
+    const uint32_t va = nb_find();
+    if (!va) return 0;
+    const uint32_t b200 = (regs[0x200] & 0x1fffffffu) << 3;
+    for (int l = 0; l < 12; l++) {
+        const uint32_t off = regs[0x203 + 3 * l];
+        if (!(regs[0x205 + 3 * l] >> 16 & 0xff) && !off) continue;
+        const uint32_t a = pa_to_va(b200 + off);
+        if (a < 0x18800000u || a >= 0x1C000000u) { char w[24]; snprintf(w, sizeof w, "vertex buffer %d", l); albw_neighbour_bad(va, w, a); return 1; }
+    }
+    const uint32_t ia = pa_to_va(b200 + (regs[0x227] & 0x0fffffffu));
+    if (ia < 0x18800000u || ia >= 0x1C000000u) { albw_neighbour_bad(va, "index buffer", ia); return 1; }
+    return 0;
+}
+
+/* PWR_ALBW_NEIGHBOUR_LOD (H45, albw/neighbours.cpp): 1 when this neighbour draw is too small on the screen to be worth its indices: not drawn */
+static int nb_lod(void) {
+    extern int albw_neighbour_lod(uint32_t va, uint32_t ia, uint32_t n);
+    const uint32_t va = nb_find();
+    if (!va) return 0;
+    const uint32_t ia = pa_to_va(((regs[0x200] & 0x1fffffffu) << 3) + (regs[0x227] & 0x0fffffffu));
+    return albw_neighbour_lod(va, ia, regs[0x228]);
+}
+
+/* (H46, PWR_VK_NB_CACHE, pica_sw.c) the draw's buffer in the neighbour block, or 0 */
+uint32_t pica_nb_va(void) { return nb_find(); }
+
+/* PWR_ALBW_NEIGHBOUR_VRAMLOG=1 (diagnostic H31, off unless set; the game is drawn as without it, the tint aside). The game's VRAM (guest 0x1F000000-0x1F5FFFFF) holds the
+   textures and buffers our copies' BCH set-up (0x0023387C) uploaded. Each draw attributed to a slot (loaded area) has its VRAM ranges (vertex loaders, index buffer,
+   textures) recorded once (deduplicated) with a hash of their bytes; every 60 frames, and every frame for 120 frames after an area change, they are hashed again and a
+   change is logged. Draws not attributed to a slot are checked once for each range they read: one that overlaps a range of a slot drawn lately, or lies at/above
+   0x1F600000, is logged (rate-limited) and, with PWR_ALBW_NEIGHBOUR_TINT=1, drawn bright red. */
+extern unsigned albw_neighbour_area_change_frame(void);
+extern unsigned albw_neighbour_frame(void);
+extern int albw_neighbour_draw(uint32_t va);
+extern int albw_neighbour_slot_info(uint32_t va, char *name, size_t n);
+#define VL_N 32768
+struct vl_ent { uint32_t a, n, hash, first, last, maxidx, gen, va; int slot; uint8_t kind, game, used, hit; char area[36]; };
+static struct vl_ent vl_tab[VL_N]; static unsigned vl_cnt, vl_logs; static uint32_t vl_gen = 1;
+static int vl_ours[8192]; static unsigned vl_nours;   /* the table's entries for slots */
+static int vl_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("PWR_ALBW_NEIGHBOUR_VRAMLOG"); v = e && *e == '1'; } return v; }
+static uint32_t vl_hash(uint32_t a, uint32_t n) {
+    if (n > 0x40000u) n = 0x40000u;
+    if (a + n > 0x1F600000u) n = a < 0x1F600000u ? 0x1F600000u - a : 0;
+    uint32_t h = 2166136261u ^ n; const uint8_t *p = g_mem + a;
+    for (uint32_t i = 0; i + 4 <= n; i += 4) { uint32_t v; memcpy(&v, p + i, 4); h = (h ^ v) * 16777619u; }
+    return h;
+}
+static struct vl_ent *vl_get(uint32_t a, uint32_t n, uint8_t kind, uint8_t game, int *isnew) {
+    uint32_t k = (a * 2654435761u) ^ (n * 40503u) ^ (uint32_t)kind << 7 ^ game << 13;
+    for (uint32_t i = 0; i < VL_N; i++) {
+        struct vl_ent *e = &vl_tab[(k + i) % VL_N];
+        if (!e->used) { if (vl_cnt > VL_N / 8 * 7) return NULL; e->used = 1; e->a = a; e->n = n; e->kind = kind; e->game = game; vl_cnt++; *isnew = 1; return e; }
+        if (e->a == a && e->n == n && e->kind == kind && e->game == game) { *isnew = 0; return e; }
+    }
+    return NULL;
+}
+#define VL_LOG(...) do { if (vl_logs < 3000) { vl_logs++; fprintf(stderr, __VA_ARGS__); if (vl_logs == 3000) fprintf(stderr, "albw: neighbours: VRAMLOG: 3000 lines, no more\n"); } } while (0)
+static void vl_tick(void) {
+    static unsigned last = ~0u; const unsigned f = albw_neighbour_frame();
+    if (f == last) return;
+    last = f;
+    const unsigned acf = albw_neighbour_area_change_frame();
+    const int after = acf != ~0u && f >= acf && f - acf <= 120;
+    if (!(f % 60 == 0 || after)) return;
+    unsigned changed = 0, dead = 0;
+    for (unsigned i = 0; i < vl_nours; i++) {
+        struct vl_ent *e = &vl_tab[vl_ours[i]];
+        if (e->used != 1) continue;
+        char nm[40]; const int s = albw_neighbour_slot_info(e->va, nm, sizeof nm);
+        if (s != e->slot || strcmp(nm, e->area)) { e->used = 2; dead++; VL_LOG("albw: neighbours: VRAMLOG frame %u: slot %d %s no longer holds it (now slot %d %s): record %08x..%08x dropped\n", f, e->slot, e->area, s, nm, e->a, e->a + e->n); continue; }
+        const uint32_t h = vl_hash(e->a, e->n);
+        if (h != e->hash) {
+            changed++;
+            VL_LOG("albw: neighbours: VRAMLOG VRAM of slot %d %s changed at frame %u, range %08x..%08x (%c, hash %08x -> %08x, first seen frame %u, last drawn frame %u%s)\n",
+                   e->slot, e->area, f, e->a, e->a + e->n, e->kind, e->hash, h, e->first, e->last, acf != ~0u ? "" : "");
+            e->hash = h;
+        }
+    }
+    if (f % 60 == 0) VL_LOG("albw: neighbours: VRAMLOG frame %u: %u slot ranges watched, %u changed this check, %u dropped, %u table entries (last area change frame %d)\n", f, vl_nours, changed, dead, vl_cnt, acf == ~0u ? -1 : (int)acf);
+}
+static void vl_draw(uint32_t id) {
+    extern const uint32_t *fi_draw_buffers(void);
+    vl_red = 0;
+    if (fi_draw_buffers()) return;
+    vl_tick();
+    static const uint16_t treg[3] = { 0x085, 0x095, 0x09D }, dreg[3] = { 0x082, 0x092, 0x09A }, freg[3] = { 0x08E, 0x096, 0x09E }, lreg[3] = { 0x083, 0x093, 0x09B };
+    static const uint8_t bits[16] = { 32, 24, 16, 16, 16, 16, 16, 8, 8, 8, 4, 4, 4, 8, 0, 0 };
+    const unsigned f = albw_neighbour_frame();
+    uint32_t va = nb_find();
+    for (int u = 0; u < 3 && !va; u++) if (regs[0x080] >> u & 1) { const uint32_t a = pa_to_va((regs[treg[u]] & 0x0fffffffu) << 3); if (a && albw_neighbour_draw(a)) va = a; }
+    char name[40] = ""; int slot = -1;
+    if (va) { slot = albw_neighbour_slot_info(va, name, sizeof name); if (slot < 0) return; }   /* (a freed slot's: not ours to judge) */
+    const uint8_t game = slot < 0;
+    struct { uint32_t a, n; uint8_t kind; } r[16]; int nr = 0;
+    const uint32_t b200 = (regs[0x200] & 0x1fffffffu) << 3, count = regs[0x228];
+    uint32_t maxidx = 0;
+    if (id == 0x22F) {
+        const uint32_t isz = regs[0x227] >> 31 ? 2 : 1, ia = pa_to_va(b200 + (regs[0x227] & 0x0fffffffu));
+        if (!ia) return;
+        int isnew; struct vl_ent *e = vl_get(ia, count * isz, 'I', game, &isnew);
+        if (e && isnew) {
+            uint32_t m = 0, n = count < 0x40000u ? count : 0x40000u;
+            for (uint32_t i = 0; i < n; i++) { uint32_t v = isz == 2 ? (uint32_t)(g_mem[ia + 2 * i] | g_mem[ia + 2 * i + 1] << 8) : g_mem[ia + i]; if (v > m) m = v; }
+            e->maxidx = m;
+        }
+        maxidx = e ? e->maxidx : 0;
+        r[nr].a = ia; r[nr].n = count * isz; r[nr++].kind = 'I';
+    }
+    for (int l = 0; l < 12; l++) {
+        const uint32_t off = regs[0x203 + 3 * l], stride = regs[0x205 + 3 * l] >> 16 & 0xff;
+        if (!stride && !off) continue;
+        const uint32_t a = pa_to_va(b200 + off); if (!a) continue;
+        const uint32_t nv = id == 0x22F ? maxidx + 1 : regs[0x229] + count;
+        r[nr].a = a; r[nr].n = (stride ? stride : 4) * nv; r[nr++].kind = 'V';
+    }
+    for (int u = 0; u < 3; u++) if (regs[0x080] >> u & 1) {
+        const uint32_t a = pa_to_va((regs[treg[u]] & 0x0fffffffu) << 3); if (!a) continue;
+        uint32_t n = (regs[dreg[u]] >> 16 & 0x7ff) * (regs[dreg[u]] & 0x7ff) * bits[regs[freg[u]] & 15] / 8;
+        if (regs[lreg[u]] >> 16 & 15) n = n / 3 * 4;
+        r[nr].a = a; r[nr].n = n ? n : 4; r[nr++].kind = 'T';
+    }
+    for (int i = 0; i < nr; i++) {
+        const uint32_t a = r[i].a, n = r[i].n;
+        if (a < 0x1F000000u || a >= 0x20000000u) continue;   /* (only VRAM and what lies above it) */
+        int isnew; struct vl_ent *e = vl_get(a, n, r[i].kind, game, &isnew);
+        if (!e) continue;
+        if (!game) {
+            e->last = f;
+            if (isnew && a < 0x1F600000u && vl_nours < sizeof vl_ours / sizeof *vl_ours) {
+                e->slot = slot; e->va = va; e->first = f; e->hash = vl_hash(a, n); snprintf(e->area, sizeof e->area, "%s", name);
+                vl_ours[vl_nours++] = (int)(e - vl_tab); vl_gen++;
+                VL_LOG("albw: neighbours: VRAMLOG frame %u: slot %d %s uses VRAM %08x..%08x (%c, hash %08x)\n", f, slot, name, a, a + n, r[i].kind, e->hash);
+            }
+            continue;
+        }
+        if (e->gen != vl_gen) {
+            e->gen = vl_gen; e->hit = 0;
+            if (a >= 0x1F600000u) { e->hit = 1; VL_LOG("albw: neighbours: VRAMLOG frame %u: untinted game draw reads %c at %08x+%x, at/above the VRAM end 0x1F600000\n", f, r[i].kind, a, n); }
+            else for (unsigned j = 0; j < vl_nours; j++) {
+                const struct vl_ent *o = &vl_tab[vl_ours[j]];
+                if (o->used != 1 || f - o->last > 900u || a >= o->a + o->n || o->a >= a + n) continue;
+                e->hit = 1;
+                VL_LOG("albw: neighbours: VRAMLOG frame %u: game draw reads %c at %08x..%08x, overlapping slot %d %s's %c range %08x..%08x (first seen frame %u, last drawn frame %u)\n",
+                       f, r[i].kind, a, a + n, o->slot, o->area, o->kind, o->a, o->a + o->n, o->first, o->last);
+                break;
+            }
+        }
+        if (e->hit) vl_red = 1;
+    }
+}
+
+/* H39-2, PWR_ALBW_VR_SKY_FAR (default on in VR, =0 off): the game's cloud sky (a dome of 33 vertices and a quad, both drawn with one vertex shader: its program hash was
+   read from the draw dump of Hyrule Field, 2026-12-21, research\evidence\H39b\dump) is drawn at the far end of the depth range, so terrain in front of it (the neighbour
+   terrain, pushed back by PWR_ALBW_NEIGHBOUR_PUSH, too) is never covered by it. The hash is the draw dump's (FNV-1a over the program words, the swizzles and the entry). */
+extern int vr_xr_stage(void);
+static int sky_vs(void) {
+    static unsigned ver = ~0u, ent = ~0u; static int sky;
+    const unsigned e = regs[0x2BA] & 0xffff;
+    if (ver != pica_vs_version || ent != e) {
+        ver = pica_vs_version; ent = e;
+        uint64_t h = 1469598103934665603ull; const uint8_t *b = (const uint8_t *)pica_vs_prog;
+        for (size_t i = 0; i < sizeof(uint32_t) * (4096 + 128); i++) h = (h ^ b[i]) * 1099511628211ull;
+        const uint32_t e32 = e; b = (const uint8_t *)&e32; for (int i = 0; i < 4; i++) h = (h ^ b[i]) * 1099511628211ull;
+        sky = h == 0xd95be009d680718aull;
+    }
+    return sky;
+}
+static int sky_far_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("PWR_ALBW_VR_SKY_FAR"); v = vr_xr_stage() >= 2 && !(e && *e == '0'); if (v) fprintf(stderr, "albw: VR sky far: the game's sky is drawn at the far end of the depth range (PWR_ALBW_VR_SKY_FAR=0 off)\n"); }
+    return v;
+}
+
+void pica_neighbour_depth(float range[2]) {
+    if (sky_far_on() && sky_vs()) {
+        static unsigned n; static const float eps = 2e-6f;
+        const uint32_t fn = regs[0x107] >> 4 & 7, test = regs[0x107] & 1;
+        const float far_ = (fn == 6 || fn == 7) ? eps : 1.f - eps;
+        if (n++ < 6) fprintf(stderr, "albw: VR sky far: sky draw %u: 0x107=%08x depth map 04d=%08x 04e=%08x 06d=%08x: range %g\n", n, regs[0x107], regs[0x04D], regs[0x04E], regs[0x06D], far_);
+        if (test) { range[0] = range[1] = far_; return; }
+    }
+    extern int albw_neighbour_draw(uint32_t va);
+    uint32_t va = nb_find();
     const int trees = va && albw_neighbour_draw(va) == 2;   /* (a tree by the border leans over it) */
     static const uint16_t treg[3] = { 0x085, 0x095, 0x09D };
     for (int u = 0; u < 3 && !va; u++) if (regs[0x080] >> u & 1) { const uint32_t a = pa_to_va(regs[treg[u]] << 3); if (a && albw_neighbour_draw(a)) va = a; }
@@ -245,6 +466,7 @@ void pica_neighbour_depth(float range[2]) {
                                                        nb[0], nb[1], nb[2], nb[3], nb[4], nb[5], nb[6], nb[7], nb[8], other); memset(nb, 0, sizeof nb); other = 0; }
         }
     }
+    { extern void albw_neighbour_count(uint32_t va); albw_neighbour_count(va); }   /* (PWR_ALBW_NEIGHBOUR_LOG's draw counts) */
     if (!va || !(regs[0x107] & 1)) return;
     static float push = -1.f; if (push < 0.f) { const char *e = getenv("PWR_ALBW_NEIGHBOUR_PUSH"); push = e ? (float)atof(e) : .25f; }
     const float by = trees ? .004f : push;   /* trees: where they stand, but for a hair (the game's own tree may stand at the very same place: the two showed in stripes) */
@@ -253,11 +475,127 @@ void pica_neighbour_depth(float range[2]) {
     else if (fn == 4 || fn == 5) range[0] = by;    /* less: the far end is 1 */
 }
 
+/* (instrumentation) lists cut by the 4096-jump cap */
+extern unsigned albw_neighbour_frame(void);   /* albw/neighbours.cpp: the frames its hook has seen */
+struct cap_rec { uint32_t list, to, n, left, frame; };
+/* PWR_PICA_JUMP_CAP=<n> (default 4096): the jump cap's limit. PWR_PICA_JUMP_LOG=1 (a test): every cut, one line (frame, list, jump count, the list's first jump,
+   the last 8 jumps taken and the cut one: address, size, where; for the neighbour block the area and slot range), at most 20 a frame and 2000 in all */
+extern int albw_neighbour_lookup(uint32_t va, char *out, size_t n);   /* albw/neighbours.cpp */
+static uint32_t jump_cap(void) { static long v = -1; if (v < 0) { const char *e = getenv("PWR_PICA_JUMP_CAP"); v = e && atol(e) > 0 ? atol(e) : 4096; if (e) fprintf(stderr, "pica: PWR_PICA_JUMP_CAP=%ld\n", v); } return (uint32_t)v; }
+static int jump_log_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("PWR_PICA_JUMP_LOG"); v = e && *e == '1'; if (v) fprintf(stderr, "pica: PWR_PICA_JUMP_LOG=1: every jump-cap cut is logged\n"); } return v; }
+struct jump_t { uint32_t to, n; };
+static int jump_fmt(char *b, size_t room, const struct jump_t *t) {
+    char nb[160] = ""; const int in_nb = t->to >= 0x18800000u && t->to < 0x1C000000u && albw_neighbour_lookup(t->to, nb, sizeof nb);
+    return snprintf(b, room, " [%08x+%x %s%s]", t->to, t->n, in_nb ? "neighbour block: " : t->to >= 0x1F000000u && t->to < 0x1F600000u ? "VRAM" : "other", in_nb ? nb : "");
+}
+/* taken: the jumps the list took before the cut one; ring[(k-1)&7] is the k-th of them */
+static void jump_log_cut(uint32_t list, uint32_t taken, const struct jump_t *first, const struct jump_t *ring, const struct jump_t *cut) {
+    static unsigned frame = ~0u, in_frame, total, done;
+    const unsigned fr = albw_neighbour_frame();
+    if (fr != frame) { if (in_frame > 20) fprintf(stderr, "pica: jump log: %u more cuts in frame %u not logged (20 a frame)\n", in_frame - 20, frame); frame = fr; in_frame = 0; }
+    in_frame++;
+    if (in_frame > 20 || total >= 2000) { if (total >= 2000 && !done++) fprintf(stderr, "pica: jump log: 2000 cuts logged, no more\n"); return; }
+    total++;
+    char b[4096]; int o = snprintf(b, sizeof b, "pica: jump cut: frame %u list %u after %u jumps taken; first jump", fr, list, taken);
+    o += jump_fmt(b + o, sizeof b - (size_t)o, first);
+    const uint32_t cnt = taken < 8 ? taken : 8;
+    o += snprintf(b + o, sizeof b - (size_t)o, "; last %u taken, oldest first:", cnt);
+    for (uint32_t k = 0; k < cnt && o < (int)sizeof b - 400; k++) o += jump_fmt(b + o, sizeof b - (size_t)o, &ring[(taken - cnt + k) & 7]);
+    o += snprintf(b + o, sizeof b - (size_t)o, "; CUT jump:");
+    jump_fmt(b + o, sizeof b - (size_t)o, cut);
+    fprintf(stderr, "%s\n", b);
+}
+static struct cap_rec cap_ring[4]; static uint32_t cap_list[8], cap_n, cap_told, cap_bytes, cap_told_frame;
+
+/* PWR_ALBW_DRAWDIAG=1 (diagnostic H32, off unless set; nothing here changes what is drawn). Per frame (frames as the neighbour hook counts them): command lists and jump
+   segments run, their words, the address span they lie in, draws (the game's, those attributed to a slot of the block, those the guard skipped), jump-cap cuts. Per slot:
+   the vertex shader's float uniforms c0..c23 as of the slot's first draw of each frame, hashed, logged every 60 frames and every frame for 60 after an area change;
+   a difference from the slot's previous frame's is logged as "UNIFORMS CHANGED slot N <area>" with the registers (before -> after). */
+extern int albw_neighbour_slot_info(uint32_t va, char *name, size_t n);
+extern unsigned albw_neighbour_area_change_frame(void);
+#define DD_SLOTS 64
+#define DD_REGS 24
+static struct { unsigned frame, lists, segs, draws, nbdraws, skipped, maxseg, cuts0; uint64_t words; uint32_t lo, hi, maxseg_va; int init; } dd;
+static struct { unsigned frame, draws, pdraws; int has; V4 prev[DD_REGS]; uint32_t hash; char area[40]; } dd_sl[DD_SLOTS];
+static unsigned dd_logs, dd_changes;
+static int dd_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("PWR_ALBW_DRAWDIAG"); v = e && *e == '1'; if (v) fprintf(stderr, "albw: DRAWDIAG=1: per-frame command list / draw counts and per-slot uniform hashes\n"); } return v; }
+static int dd_window(unsigned f) { const unsigned acf = albw_neighbour_area_change_frame(); return f % 60 == 0 || (acf != ~0u && f >= acf && f - acf <= 60); }
+static void dd_tick(void) {
+    const unsigned f = albw_neighbour_frame();
+    if (dd.init && f == dd.frame) return;
+    if (dd.init && dd_window(dd.frame) && dd_logs < 6000) {
+        dd_logs++;
+        fprintf(stderr, "albw: DRAWDIAG frame %u: %u lists, %u segments, %llu words (%llu bytes), longest segment %u bytes at %08x, span %08x..%08x; draws %u (slot draws %u, guard-skipped %u); jump-cap cuts %u (total %u); last area change frame %d\n",
+                dd.frame, dd.lists, dd.segs, (unsigned long long)dd.words, (unsigned long long)dd.words * 4, dd.maxseg, dd.maxseg_va, dd.lo, dd.hi, dd.draws, dd.nbdraws, dd.skipped, cap_n - dd.cuts0, cap_n,
+                albw_neighbour_area_change_frame() == ~0u ? -1 : (int)albw_neighbour_area_change_frame());
+        for (int i = 0; i < DD_SLOTS; i++) if (dd_sl[i].frame == dd.frame + 1 && dd_sl[i].draws)
+            fprintf(stderr, "albw: DRAWDIAG frame %u: slot %d %s: %u draws, uniform hash %08x\n", dd.frame, i, dd_sl[i].area, dd_sl[i].draws, dd_sl[i].hash);
+    }
+    dd.init = 1; dd.frame = f; dd.lists = dd.segs = dd.draws = dd.nbdraws = dd.skipped = dd.maxseg = 0; dd.words = 0; dd.lo = ~0u; dd.hi = 0; dd.maxseg_va = 0; dd.cuts0 = cap_n;
+}
+static void dd_seg(uint32_t va, uint32_t n) {
+    if (!dd_on()) return;
+    dd_tick();
+    dd.segs++; dd.words += n / 4;
+    if (n > dd.maxseg) { dd.maxseg = n; dd.maxseg_va = va; }
+    if (va < dd.lo) dd.lo = va;
+    if (va + n > dd.hi) dd.hi = va + n;
+}
+static void dd_list(void) { if (dd_on()) { dd_tick(); dd.lists++; } }
+static void dd_draw(int skipped) {
+    dd_tick();
+    if (skipped) dd.skipped++; else dd.draws++;
+    const uint32_t va = nb_find();
+    if (!va) return;
+    char nm[40]; const int s = albw_neighbour_slot_info(va, nm, sizeof nm);
+    if (s < 0 || s >= DD_SLOTS) return;
+    dd.nbdraws++;
+    const unsigned f = dd.frame;
+    if (dd_sl[s].frame == f + 1) { dd_sl[s].draws++; return; }   /* (frame + 1: 0 = never) */
+    dd_sl[s].pdraws = dd_sl[s].draws; dd_sl[s].draws = 1; dd_sl[s].frame = f + 1;
+    uint32_t h = 2166136261u; V4 cur[DD_REGS];
+    memcpy(cur, pica_vs_cf, sizeof cur);
+    for (int i = 0; i < DD_REGS; i++) { uint32_t w[4]; memcpy(w, &cur[i], 16); for (int k = 0; k < 4; k++) h = (h ^ w[k]) * 16777619u; }
+    if (!dd_sl[s].has) {
+        fprintf(stderr, "albw: DRAWDIAG slot %d %s first seen at frame %u; first draw's c0..c%d:\n", s, nm, f, DD_REGS - 1);
+        for (int i = 0; i < DD_REGS; i++) fprintf(stderr, "albw: DRAWDIAG   c%-2d %12.5g %12.5g %12.5g %12.5g\n", i, cur[i].x, cur[i].y, cur[i].z, cur[i].w);
+    } else if (strcmp(dd_sl[s].area, nm)) {
+        fprintf(stderr, "albw: DRAWDIAG slot %d now holds %s (was %s) at frame %u\n", s, nm, dd_sl[s].area, f);
+        dd_sl[s].has = 0;
+    } else if (h != dd_sl[s].hash && dd_changes < 1500) {
+        dd_changes++;
+        const unsigned acf = albw_neighbour_area_change_frame();
+        fprintf(stderr, "albw: DRAWDIAG UNIFORMS CHANGED slot %d %s at frame %u (area change frame %d, %d frames after), registers (before -> after):", s, nm, f, acf == ~0u ? -1 : (int)acf, acf == ~0u ? -1 : (int)f - (int)acf);
+        int shown = 0;
+        for (int i = 0; i < DD_REGS && shown < 6; i++) if (memcmp(&cur[i], &dd_sl[s].prev[i], 16)) {
+            shown++;
+            fprintf(stderr, " c%d (%g %g %g %g) -> (%g %g %g %g);", i, dd_sl[s].prev[i].x, dd_sl[s].prev[i].y, dd_sl[s].prev[i].z, dd_sl[s].prev[i].w, cur[i].x, cur[i].y, cur[i].z, cur[i].w);
+        }
+        fprintf(stderr, "\n");
+    }
+    memcpy(dd_sl[s].prev, cur, sizeof cur); dd_sl[s].hash = h; dd_sl[s].has = 1; snprintf(dd_sl[s].area, sizeof dd_sl[s].area, "%s", nm);
+}
+
 /* buf holds the list's bytes: guest memory, or the copy gsp.c took when the game queued the list */
 void pica_run_buf(const uint8_t *buf, uint32_t va, uint32_t size) {
     #define LW(a) ({ uint32_t w_; memcpy(&w_, buf + ((a) - va), 4); w_; })
     pthread_mutex_lock(&P);
     n_lists++; tex_keys_n = 0;
+    dd_list(); dd_seg(va, size);
+    if (cap_n > cap_told) {   /* the cap's summary: every 300 frames while cuts happen (frames as the neighbour hook counts them) */
+        const unsigned fr = albw_neighbour_frame();
+        if (fr - cap_told_frame >= 300 || fr < cap_told_frame) {
+            fprintf(stderr, "pica: jump cap summary (frame %u): %u lists cut by the 4096-jump cap in all (%u new), %u bytes of them left unprocessed; first lists:", fr, cap_n, cap_n - cap_told, cap_bytes);
+            for (unsigned i = 0; i < cap_n && i < 8; i++) fprintf(stderr, " %u", cap_list[i]);
+            fprintf(stderr, "\n");
+            for (unsigned k = cap_n > 4 ? cap_n - 4 : 0; k < cap_n; k++) {
+                const struct cap_rec *r = &cap_ring[k % 4];
+                fprintf(stderr, "pica:   cut %u: list %u frame %u: jump to %08x (%u bytes) in %s, %u bytes of the list left\n", k + 1, r->list, r->frame, r->to, r->n,
+                        r->to >= 0x18800000u && r->to < 0x1C000000u ? "the neighbour block" : r->to >= 0x1F000000u && r->to < 0x1F600000u ? "VRAM" : "other memory", r->left);
+            }
+            cap_told = cap_n; cap_told_frame = fr;
+        }
+    }
     { static int ll = -1; if (ll < 0) ll = getenv("PWR_PICA_LISTLOG") != NULL;   /* PWR_PICA_LISTLOG=1: address/size of every list */
       if (ll) fprintf(stderr, "pica: run list %u va %08x size %x\n", n_lists, va, size); }
     if (dump_list < 0) { const char *e = getenv("PWR_PICA_DUMP"); dump_list = e ? atol(e) : 0; }   /* dump list #N's writes */
@@ -283,6 +621,9 @@ void pica_run_buf(const uint8_t *buf, uint32_t va, uint32_t size) {
         }
     }
     uint32_t p = va, end = va + size, jumps = 0; g_pica_list_va = va;
+    g_dd_top = va; g_dd_jfrom = 0; g_dd_pseg = 0; g_dd_jidx = 0; g_dd_segn = size; g_dd_listn = n_lists; g_dd_pn = 0; g_dd_topn = size;
+    struct jump_t jring[8], jfirst = { 0, 0 };   /* (the list's jumps taken: the first, and the last 8) */
+    const uint32_t jcap = jump_cap(); const int jlog = jump_log_on();
     jump_req = -1;
     while (p + 8 <= end) {
         uint32_t param = LW(p), hdr = LW(p + 4);
@@ -296,19 +637,29 @@ void pica_run_buf(const uint8_t *buf, uint32_t va, uint32_t size) {
             p += 8 + 4 * extra + (extra & 1 ? 4 : 0);
             continue;
         }
+        g_dd_p = p;
         write_reg(id, param, mask);
         p += 8;
-        for (uint32_t i = 0; i < extra && jump_req < 0; i++, p += 4) write_reg(consec ? id + 1 + i : id, LW(p), mask);
+        for (uint32_t i = 0; i < extra && jump_req < 0; i++, p += 4) { g_dd_p = p; write_reg(consec ? id + 1 + i : id, LW(p), mask); }
         if (extra & 1) p += 4;   /* keep 8-byte alignment */
         if (jump_req >= 0) {   /* the list goes on in command buffer 0 or 1 (its address and size in 8-byte units: 0x23A/0x23B,
                                   0x238/0x239); the rest of this one is left, as on the PICA. Read from guest memory as it is now
                                   (from recomp-force: Federation Force chains its lists so, and Super Mario 3D Land its 3D scenes). */
             const int b = jump_req; jump_req = -1;
             const uint32_t to = pa_to_va((regs[0x23A + b] & 0x1fffffffu) << 3), n = (regs[0x238 + b] & 0x1fffffu) << 3;
-            if (!to || !n || ++jumps > 4096) {
+            if (!to || !n || ++jumps > jcap) {
                 static int told; if (told++ < 5) fprintf(stderr, "pica: list %u: a jump to %08x (%u bytes) not taken\n", n_lists, to, n);
+                if (jumps > jcap) {   /* (instrumentation, 2026-12-20: the 4096-jump cap's cuts, summed up every 300 frames at the top) */
+                    const uint32_t left = end > p ? end - p : 0;
+                    if (cap_n < 8) cap_list[cap_n] = n_lists;
+                    cap_ring[cap_n % 4] = (struct cap_rec){ n_lists, to, n, left, albw_neighbour_frame() };
+                    cap_n++; cap_bytes += left;
+                    if (jlog) { const struct jump_t cj = { to, n }; jump_log_cut(n_lists, jumps - 1, &jfirst, jring, &cj); }
+                }
                 break;
             }
+            if (jumps == 1) jfirst = (struct jump_t){ to, n };
+            jring[(jumps - 1) & 7] = (struct jump_t){ to, n };
             { static int jl = -1; if (jl < 0) jl = getenv("PWR_PICA_LISTLOG") != NULL; if (jl) fprintf(stderr, "pica: list %u jumps to %08x size %x\n", n_lists, to, n); }   /* (a test) */
             {   /* (a test) PWR_PICA_DUMP_JUMP=<hex lo>-<hex hi>,<seconds>[,<lists>]: from then on, each jump into that range
                    and the rest of its list written to pica_dump_jump_<list>.txt (default 4 lists) */
@@ -330,6 +681,8 @@ void pica_run_buf(const uint8_t *buf, uint32_t va, uint32_t size) {
                 if (!g_fi_replaying) fi_note_jump(to, n);
                 buf = kept ? kept : g_mem + to;
             }
+            g_dd_jfrom = g_dd_p; g_dd_pseg = g_pica_list_va; g_dd_jidx = jumps; g_dd_pn = g_dd_segn; g_dd_segn = n;
+            dd_seg(to, n);
             va = to; p = to; end = to + n; g_pica_list_va = to;
         }
     }
@@ -1283,4 +1636,49 @@ static void pica_overlay_rec(uint32_t id, uint32_t value, uint32_t mask) {
     /* (write_reg and pica_run_buf ask first: rec_on, and neither replay) */
     if (RARE(id == 0x22E || id == 0x22F)) { rec_draw(id, value, mask); return; }
     if (id < 0x238 || id > 0x23D) rec_push(id, value, mask);   /* (jumps are followed: their targets' writes come in order) */
+}
+
+
+/* PWR_ALBW_NEIGHBOUR_TINT=1 (diagnostic H22): the colour the draw's area is tinted, rgb and w = 1, or w = 0 for no tint (called before the draw's uniforms are made) */
+void pica_neighbour_tint(float t[4]) {
+    extern int albw_neighbour_tint(uint32_t va, float out[4]);
+    static int on = -1; t[0] = t[1] = t[2] = t[3] = 0.f;
+    if (on < 0) { const char *e = getenv("PWR_ALBW_NEIGHBOUR_TINT"); on = e && *e == '1'; }
+    if (!on) return;
+    if (vl_red) { t[0] = 1.f; t[1] = t[2] = 0.f; t[3] = 1.f; return; }   /* (VRAMLOG: a game draw reading a slot's VRAM) */
+    uint32_t va = nb_find();
+    static const uint16_t treg[3] = { 0x085, 0x095, 0x09D };
+    for (int u = 0; u < 3 && !va; u++) if (regs[0x080] >> u & 1) { extern int albw_neighbour_draw(uint32_t); const uint32_t a = pa_to_va(regs[treg[u]] << 3); if (a && albw_neighbour_draw(a)) va = a; }
+    if (va) albw_neighbour_tint(va, t);
+}
+
+/* PWR_ALBW_NEIGHBOUR_CHECK=1 (diagnostic H22): a draw of the block, sampled (albw/neighbours.cpp decides which): the vertices through the game's vertex shader
+   (clip x y z w; the viewport's NDC x/w y/w) and attribute 0 as fetched (object space, before the shader's scale), the sources of its buffers. */
+extern int pica_check_shade(const uint32_t *index, uint32_t count, float ndc[6], float obj[6], uint32_t *bad_w, uint32_t *far_ndc);   /* pica_sw.c */
+static const char *nb_src(uint32_t a) {
+    return !a ? "none" : a >= 0x18800000u && a < 0x1C000000u ? "block" : a >= 0x1F000000u && a < 0x1F600000u ? "VRAM" : a >= 0x14000000u && a < 0x18000000u ? "game linear heap" : "other";
+}
+void pica_neighbour_check(const uint32_t *index, uint32_t count) {
+    extern int albw_neighbour_check_due(uint32_t va);
+    extern void albw_neighbour_check_report(uint32_t va, uint32_t count, const float ndc[6], const float obj[6], uint32_t bad_w, uint32_t far_ndc, const char *srcs);
+    static int on = -1; if (on < 0) { const char *e = getenv("PWR_ALBW_NEIGHBOUR_CHECK"); on = e && *e == '1'; }
+    if (!on || !count) return;
+    const uint32_t va = nb_find();
+    if (!va) return;
+    char srcs[200]; size_t k = 0; srcs[0] = 0;
+    for (int l = 0; l < 12 && k + 40 < sizeof srcs; l++) {
+        const uint32_t off = regs[0x203 + 3 * l];
+        if (!(regs[0x205 + 3 * l] >> 16 & 0xff) && !off) continue;
+        const uint32_t a = pa_to_va(((regs[0x200] & 0x1fffffffu) << 3) + off);
+        k += (size_t)snprintf(srcs + k, sizeof srcs - k, "%sv%d:%s", k ? " " : "", l, nb_src(a));
+    }
+    const uint32_t ia = pa_to_va(((regs[0x200] & 0x1fffffffu) << 3) + (regs[0x227] & 0x0fffffffu));
+    if (k + 40 < sizeof srcs) k += (size_t)snprintf(srcs + k, sizeof srcs - k, " idx:%s", nb_src(ia));
+    if (k + 60 < sizeof srcs) k += (size_t)snprintf(srcs + k, sizeof srcs - k, "[%08x base %08x off %08x]", ia, (regs[0x200] & 0x1fffffffu) << 3, regs[0x227]);
+    static const uint16_t treg[3] = { 0x085, 0x095, 0x09D };
+    for (int u = 0; u < 3 && k + 40 < sizeof srcs; u++) if (regs[0x080] >> u & 1) k += (size_t)snprintf(srcs + k, sizeof srcs - k, " tex%d:%s", u, nb_src(pa_to_va(regs[treg[u]] << 3)));
+    if (!albw_neighbour_check_due(va)) return;
+    float ndc[6], obj[6]; uint32_t bad_w = 0, far_ndc = 0;
+    if (!pica_check_shade(index, count, ndc, obj, &bad_w, &far_ndc)) return;
+    albw_neighbour_check_report(va, count, ndc, obj, bad_w, far_ndc, srcs);
 }

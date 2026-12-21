@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
 
 namespace {
 constexpr GameAddr State{0x41cfa0};   // (the North American game's addresses here; the running release's: release.h)
@@ -21,7 +22,67 @@ void Show(const char* what, CPU* c) {
 }
 }  // namespace
 
+// PWR_ALBW_DRAWDUMP_WHO=1 (H34, a diagnostic; with PWR_ALBW_DRAWDUMP's dump): the game's sub-mesh draw (0x170558, called for each sub-mesh of each model it draws) looks the model's
+// visible-index ranges up in a table of 0x70-byte entries by the model's +0x13c, and uses ENTRY 0 when that number is not below the table's count (+0x90). Per frame
+// (the neighbour hook's count): calls, calls of models drawn from the table (+0x164 bit 0x2000000), calls that fell back to entry 0, the count and base of the table;
+// and each list-drawn model once (and again when its number changes): model, number, where it lives (our slot or the game's).
+extern "C" unsigned albw_neighbour_frame(void);
+extern "C" unsigned albw_neighbour_area_change_frame(void);
+extern "C" int albw_neighbour_slot_info(uint32_t va, char* name, size_t n);
+namespace {
+struct WhoFrame { unsigned frame, calls, listed, fell, cap, room; uint32_t base, tab; };
+WhoFrame g_who;
+struct WhoModel { uint32_t model, id, cap, flags; };
+WhoModel g_whom[512];
+unsigned g_whom_n;
+void WhoFlush() {
+    if (!g_who.calls) return;
+    std::fprintf(stderr, "who: frame %u: %u sub-mesh draws, %u list-drawn, %u fell back to table entry 0; table %08x count %u of room for %u, entries at %08x; %u list-drawn models seen so far\n", g_who.frame,
+                 g_who.calls, g_who.listed, g_who.fell, g_who.tab, g_who.cap, g_who.room, g_who.base, g_whom_n);
+}
+void WhoCall(CPU* c) {
+    const unsigned f = albw_neighbour_frame();
+    if (f != g_who.frame) { WhoFlush(); g_who = WhoFrame{}; g_who.frame = f; }
+    const uint32_t item = c->r[0], model = rd32(item + 0x8c);
+    g_who.calls++;
+    if (!(rd32(model + 0x164) & 0x2000000)) return;
+    const uint32_t G = rd32(rd32(Rel(0x170890))), stride = static_cast<uint32_t>(static_cast<int>(static_cast<int16_t>(rd32(Rel(0x170894)))));
+    const uint32_t sel = rd8(rd32(Rel(0x170898)) + G);   // (the literal at 0x170898: the offset of a flag byte in G)
+    uint32_t t = G + static_cast<uint32_t>(static_cast<int>(static_cast<int16_t>(sel))) * stride * 4;
+    if (rd8(t + 0x8c) == 0) t = G + (1 - sel) * stride * 4;
+    const uint32_t id = rd32(model + 0x13c), cap = rd32(t + 0x90), base = rd32(t + 0x98);
+    g_who.listed++; g_who.tab = t; g_who.cap = cap; g_who.base = base; g_who.room = rd32(t + 0x94);
+    const bool fell = !(id < cap);
+    {   // each list-drawn call from just before an area change to 90 frames after it: the shape, its static command block, the ranges it will draw (tests/H34: who.txt in PWR_ALBW_DRAWDUMP_DIR)
+        static FILE* wf; static bool wf_tried;
+        const unsigned acf = albw_neighbour_area_change_frame();
+        if (acf != ~0u && acf > 600 && f + 3 >= acf && f <= acf + 90) {
+            if (!wf && !wf_tried) { wf_tried = true; const char* d = std::getenv("PWR_ALBW_DRAWDUMP_DIR"); if (d && *d) { char p[700]; std::snprintf(p, sizeof p, "%s/who.txt", d); wf = std::fopen(p, "w"); } }
+            if (wf) {
+                const uint32_t shape = rd32(item + 0x90), idx = rd32(item + 0xa0);
+                const uint32_t ent = id < cap ? base + id * 0x70 : base;
+                const uint32_t rec = rd32(ent) + idx * 0xc, nr = rd8(rec + 8);
+                char nm[48] = ""; const int sl = albw_neighbour_slot_info(model, nm, sizeof nm);
+                std::fprintf(wf, "C f=%u model=%08x id=%u/%u%s %s%s item=%08x shape=%08x +8=%08x/%u +0x18=%08x/%u idx=%u ent=%08x valid=%u rec=%08x nr=%u ranges:", f, model, id, cap, fell ? "(FALLBACK)" : "",
+                             sl >= 0 ? "ours:" : "game", sl >= 0 ? nm : "", item, shape, rd32(shape + 8), rd32(shape + 0xc), rd32(shape + 0x18), rd32(shape + 0x1c), idx, ent, rd8(ent + 0x6c), rec, nr);
+                for (uint32_t k = 0; k < nr && k < 6; k++) std::fprintf(wf, " %08x/%u", rd32(rd32(rec) + k * 8), rd32(rd32(rec) + k * 8 + 4));
+                std::fprintf(wf, " fl=%08x lr=%08x\n", rd32(model + 0x164), c->r[14]);
+            }
+        }
+    }
+    if (fell) g_who.fell++;
+    bool seen = false;
+    for (unsigned i = 0; i < g_whom_n; i++) if (g_whom[i].model == model) { seen = g_whom[i].id == id; break; }
+    if (!seen && g_whom_n < 512) {
+        g_whom[g_whom_n++] = WhoModel{model, id, cap, rd32(model + 0x164)};
+        char nm[48] = ""; const int sl = albw_neighbour_slot_info(model, nm, sizeof nm);
+        std::fprintf(stderr, "who: frame %u model %08x number %u of %u%s flags %08x %s%s lr %08x item %08x shape %08x\n", f, model, id, cap, fell ? " FALLS BACK TO ENTRY 0" : "", rd32(model + 0x164),
+                     sl >= 0 ? "ours: slot " : "the game's", sl >= 0 ? nm : "", c->r[14], item, rd32(item + 0x90));
+    }
+}
+}
 extern "C" void albw_gx_trace_install(void) {
+    { const char* e = std::getenv("PWR_ALBW_DRAWDUMP_WHO"); if (e && *e == '1') { rt_add_call_hook(Rel(0x170558), WhoCall); std::fprintf(stderr, "albw: DRAWDUMP_WHO: logging the sub-mesh draw's table lookups (0x170558)\n"); } }
     if (!std::getenv("PWR_ALBW_GXQ_TRACE")) return;
     rt_add_call_hook(Rel(0x28c638), [](CPU* c) { Show("issue", c); });
     rt_add_call_hook(Rel(0x1072e8), [](CPU* c) { Show("PSC0", c); });

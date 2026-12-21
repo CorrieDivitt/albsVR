@@ -28,6 +28,9 @@ layout(std140) uniform Draw {
     vec4 lspot[8];     // spot direction (decoded s1.11)
     vec4 latt[8];      // x = distance attenuation bias, y = scale (decoded f20)
     vec4 misc;         // x = depth scale, y = depth offset
+#ifdef VULKAN
+    vec4 tint;         // PWR_ALBW_NEIGHBOUR_TINT (a test): rgb, w = 1 to tint (0 otherwise)
+#endif
 } u;
 #ifdef VULKAN
 layout(set = 0, binding = 1, std430) readonly buffer Lut { uint lut[]; };   // 24 x 256 lighting LUT entries, then 128 fog LUT entries
@@ -380,6 +383,9 @@ void main() {
         float f = clamp(float((e >> 13) & 0x7ffu) / 2047.0 + float(diff) / 2047.0 * (fi - i), 0.0, 1.0);
         prev.rgb = f * prev.rgb + (1.0 - f) * rgba8(R(0x0E1u)).rgb;
     }
+#ifdef VULKAN
+    if (u.tint.w > 0.5) prev.rgb = u.tint.rgb * clamp(dot(prev.rgb, vec3(0.30, 0.59, 0.11)) * 1.5 + 0.25, 0.0, 1.0);   // (the shading kept, the colour the area's)
+#endif
     o_col = prev;
 #ifndef NO_FRAG_DEPTH
     gl_FragDepth = fd;   // NO_FRAG_DEPTH build (pica_vk.c, Z-buffer with scale -1 and offset 0): the rasterizer's depth already is fd,

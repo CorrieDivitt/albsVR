@@ -779,6 +779,19 @@ static void gx_line(unsigned frames) {
                         "waits for the GPU %.2f; VBlanks held back for the GX thread: %u of %u\n", (g_prof_list_ns - l_list) / 1e6 / fr, (g_prof_draw_ns - l_draw) / 1e6 / fr,
                         (g_prof_tex_ns - l_tex) / 1e6 / fr, (g_prof_flush_ns - l_flush) / 1e6 / fr, (g_prof_hash_ns - l_hash) / 1e6 / fr, (g_prof_wb_ns - l_wb) / 1e6 / fr,
                         (g_prof_fence_ns - l_fence) / 1e6 / fr, g_gsp_vblanks_held - l_held, g_gsp_vblanks - l_vb);
+    { extern unsigned long long g_prof_pre_ns, g_prof_sw_ns; static unsigned long long l_pre, l_sw;   /* (H45) the draws' own cost inside the command lists */
+      if (frames) fprintf(stderr, "native: GX draws per frame (H45): hooks before the draw %.2f ms, pica_sw_draw %.2f ms (of it the renderer's %.2f)\n", (g_prof_pre_ns - l_pre) / 1e6 / fr, (g_prof_sw_ns - l_sw) / 1e6 / fr, (g_prof_draw_ns - l_draw) / 1e6 / fr);
+      { extern unsigned long long g_prof_ph[6]; static unsigned long long l_ph[6];
+        if (frames) fprintf(stderr, "native: GX renderer phases per frame (H45): before the ring %.2f, ring allocations %.2f, vertex copy %.2f, index conversion %.2f, world placement (before the loop) %.2f, pipeline and record %.2f ms\n", (g_prof_ph[0] - l_ph[0]) / 1e6 / fr, (g_prof_ph[1] - l_ph[1]) / 1e6 / fr, (g_prof_ph[2] - l_ph[2]) / 1e6 / fr, (g_prof_ph[3] - l_ph[3]) / 1e6 / fr, (g_prof_ph[4] - l_ph[4]) / 1e6 / fr, (g_prof_ph[5] - l_ph[5]) / 1e6 / fr);
+        { extern unsigned long long g_prof_phn[6], g_prof_nbn; static unsigned long long l_phn[6], l_nbn;   /* (H48) the same for the NB cache's draws only: per draw, in us */
+          const double nn = (double)(g_prof_nbn - l_nbn);
+          if (frames && nn > 0) fprintf(stderr, "native: GX NB-cache draws (H48): %.0f a frame; per draw us: before the ring %.2f, ring allocations %.2f, vertex copy %.2f, index conversion %.2f, world %.2f, pipeline and record %.2f\n", nn / fr, (g_prof_phn[0] - l_phn[0]) / 1e3 / nn, (g_prof_phn[1] - l_phn[1]) / 1e3 / nn, (g_prof_phn[2] - l_phn[2]) / 1e3 / nn, (g_prof_phn[3] - l_phn[3]) / 1e3 / nn, (g_prof_phn[4] - l_phn[4]) / 1e3 / nn, (g_prof_phn[5] - l_phn[5]) / 1e3 / nn);
+          { extern unsigned long long g_vk_draws, g_prof_ph[6]; static unsigned long long l_vd, l_phx[6]; const double xn = (double)(g_vk_draws - l_vd) - nn;   /* the other draws: their count a frame, and per draw in us */
+            if (frames && xn > 0) { extern unsigned long long g_prof_nbva; static unsigned long long l_nbva; fprintf(stderr, "native: GX other draws (H48): %.0f a frame (of them %.0f in neighbour slots, not from the cache); per draw us:", xn / fr, ((double)(g_prof_nbva - l_nbva) - nn) / fr); l_nbva = g_prof_nbva; for (int i = 0; i < 6; i++) fprintf(stderr, " %.2f", ((g_prof_ph[i] - g_prof_phn[i]) - l_phx[i]) / 1e3 / xn); fprintf(stderr, "\n"); }
+            l_vd = g_vk_draws; for (int i = 0; i < 6; i++) l_phx[i] = g_prof_ph[i] - g_prof_phn[i]; }
+          for (int i = 0; i < 6; i++) l_phn[i] = g_prof_phn[i]; l_nbn = g_prof_nbn; }
+        for (int i = 0; i < 6; i++) l_ph[i] = g_prof_ph[i]; }
+      l_pre = g_prof_pre_ns; l_sw = g_prof_sw_ns; }
     l_list = g_prof_list_ns; l_draw = g_prof_draw_ns; l_tex = g_prof_tex_ns; l_flush = g_prof_flush_ns; l_fence = g_prof_fence_ns; l_wb = g_prof_wb_ns; l_hash = g_prof_hash_ns;
     l_vb = g_gsp_vblanks; l_held = g_gsp_vblanks_held;
 }
@@ -915,6 +928,13 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--play")) continue;   /* the launcher's: the game itself */
         else if (!strcmp(argv[i], "--input=none")) g_input_none = 1;
         else if (!strcmp(argv[i], "--mute")) g_mute = 1;
+        else if (!strcmp(argv[i], "--hidden")) {   /* the agents' test mode (video.c test_hidden): as PWR_TEST_HIDDEN=1 */
+#ifdef _WIN32
+            _putenv("PWR_TEST_HIDDEN=1");
+#else
+            setenv("PWR_TEST_HIDDEN", "1", 1);
+#endif
+        }
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
         else if (!strcmp(argv[i], "--module") && i + 1 < argc) module = argv[++i];
         else if (!strcmp(argv[i], "--settings") && i + 1 < argc) settings = argv[++i];
@@ -932,6 +952,7 @@ int main(int argc, char **argv) {
         }
         else { fprintf(stderr, "native: unknown option %s\n", argv[i]); return 2; }
     }
+    if (getenv("PWR_TEST_HIDDEN") && *getenv("PWR_TEST_HIDDEN") != '0') g_mute = g_input_none = 1;   /* the agents' test mode (video.c): no sound, no input devices */
     power_saving = saving < 0 ? power_saving_default() : saving;   /* applied to the frame limit by set_frame_rate below */
     k_set_power_saving(power_saving);
     if (!dump) {   /* the launcher's choice */
