@@ -1942,7 +1942,7 @@ static void next_layout(void) {
     fprintf(stderr, "pwr: layout %s\n", layout_names[opt_layout]);
 }
 
-extern int albw_capture_pending(void); extern int albw_capture_eye_take(unsigned *n, unsigned *k, char *dir, size_t dn); extern void albw_capture_request(void); extern int albw_capture_enabled(void);   /* albw/capture.cpp */
+extern int albw_capture_pending(void); extern int albw_capture_eye_take(unsigned *n, unsigned *k, char *dir, size_t dn); extern void albw_capture_request(void); extern int albw_capture_enabled(void); extern int albw_vr2_tilt_reset_request(void);   /* albw/capture.cpp */
 /* hotkeys (never passed to the game): F11 / Alt+Enter fullscreen, F9 next layout. Returns 1 when the key was a hotkey. */
 static int hotkey(const SDL_KeyboardEvent *k) {
     if (k->type != SDL_KEYDOWN || k->repeat) return k->keysym.sym == SDLK_F11 || k->keysym.sym == SDLK_F9 || k->keysym.sym == SDLK_F5 || k->keysym.sym == SDLK_F8 || (k->keysym.sym == SDLK_RETURN && (k->keysym.mod & KMOD_ALT));
@@ -2419,6 +2419,7 @@ static int eye_shot_rec(const Img *l, const Img *r, uint32_t shot, uint32_t k, i
         vkCmdCopyImageToBuffer(cmdbuf, src[e]->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->buf[e], 1, &c);
         barrier_img(src[e]->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT);
     }
+    { extern unsigned albw_neighbour_frame(void); fprintf(stderr, "test: eye shot %u frame %u recorded at game frame %u\n", shot, k, albw_neighbour_frame()); }   /* (OBJ2: which game frame a picture is) */
     s->eye = 1; s->eye_n = burst; s->idx = shot; s->serial = k; s->label = 0; s->w = w; s->h = h;
     snprintf(s->dir, sizeof s->dir, "%s", dirp && *dirp ? dirp : ".");
     xr_cap.cur = s;
@@ -2865,8 +2866,10 @@ int video_frame(void) {
                 int c = input_pad_control_now(e.cbutton.button);
                 (void)c;   /* (Samus Returns' ZL and ZR were taps on its HUD; here input.c makes them L and R) */
             }
-            if (e.cbutton.button == SDL_CONTROLLER_BUTTON_RIGHTSTICK && albw_capture_enabled() && input_pad_control_now(e.cbutton.button) < 0) {   /* H53 PWR_ALBW_CAPTURE=1: the right stick's click is "capture this frame" (the game does not use it; the fast-forward is off meanwhile) */
+            if (e.cbutton.button == SDL_CONTROLLER_BUTTON_LEFTSTICK && albw_capture_enabled()) {   /* INPUT1 PWR_ALBW_CAPTURE=1: the left stick's click (L3) is "capture this frame", before its ZR touch binding (the touch stays on the C key meanwhile); with it off L3 is as before */
                 if (e.type == SDL_CONTROLLERBUTTONDOWN) albw_capture_request(); break; }
+            if (e.cbutton.button == SDL_CONTROLLER_BUTTON_RIGHTSTICK && input_pad_control_now(e.cbutton.button) < 0 && albw_vr2_tilt_reset_request()) {   /* INPUT1: with the VR stick tilt on, R3 resets the view tilt (vr_camera.cpp StickTilt); off: fast-forward as before */
+                break; }
             if (e.cbutton.button == SDL_CONTROLLER_BUTTON_RIGHTSTICK && input_pad_control_now(e.cbutton.button) < 0) {
                 ff_pad = e.type == SDL_CONTROLLERBUTTONDOWN; break; }   /* fast-forward (video_fast_forward) */
             input_pad_sdl(e.cbutton.button, e.type == SDL_CONTROLLERBUTTONDOWN); break;

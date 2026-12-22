@@ -30,6 +30,7 @@ typedef struct {
    from the ring entry of the last released id, never from the current pose. */
 typedef struct { uint32_t id; double wall_sample, wall_p1; long long xr_time; vr_fixed_t p; } vr_pose_t;   /* wall_*: monotonic seconds when the pose was located / taken at P1; xr_time: the XrTime it was predicted for (ns, 0 in FAKEPOSE) */
 uint32_t vr_xr_pose_take(vr_pose_t *out);   /* game thread at P1: the newest sample into the ring; its id (0: no pose yet) */
+int vr_xr_pose_of_cmd(vr_pose_t *out);      /* the GX command running now: the pose of the id it was tagged with (its P1's); 0 = none / out of the ring (pica_vk.c, the HUD's world panel) */
 void vr_xr_trace(const char *what);          /* PWR_ALBW_VR_TRACE=1: one line of the order trace (the first ~600 events) */
 uint32_t vr_label_current(void);            /* the id of the last P1 (0: none) */
 uint32_t vr_label_enqueue(uint32_t type, int top_transfer, uint32_t cur);   /* gsp.c, when the game queues a GX command (cur: the id current when the hook was entered): the tag for its queue slot; counters and the PWR_ALBW_VR_TRACE trace */
@@ -37,6 +38,7 @@ void vr_label_note_transfer(uint32_t out_addr);   /* pica_vk.c, in the display t
 int vr_xr_label_pair(uint32_t addr_l, uint32_t addr_r);   /* the presenter (scan lock held): both eyes' framebuffers labelled alike? 1 = go on (copy), 0 = skip (counted) */
 int vr_xr_fixed(vr_fixed_t *out);       /* 1 and the values once they exist (any thread), else 0 */
 int vr_xr_fake_angles(double *yaw, double *pitch);   /* the made-up head's angles at the last P1 (0: not fake) */
+int vr_xr_recentre_poll(unsigned *seen, vr_fixed_t *out);   /* RECENTER1: 1 and the head's new reference pose when the runtime re-centred our space since *seen (game thread); PWR_ALBW_VR_FOLLOW_RECENTER=0 or not stage 3: never */
 void vr_xr_fake_latch(void);            /* PWR_ALBW_VR_FAKEPOSE: publish the made-up pose (once) */
 int vr_xr_init(void);      /* load the runtime, instance, system, requirements, views, blend modes; 0 = ok */
 VkResult vr_xr_create_vk_instance(const VkInstanceCreateInfo *ci, VkInstance *out);   /* xrCreateVulkanInstanceKHR; VK_SUCCESS = ok */

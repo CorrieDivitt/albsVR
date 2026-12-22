@@ -39,6 +39,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <memory>
 #include <set>
 #include <mutex>
 #include <string>
@@ -81,7 +82,8 @@ constexpr GameAddr kBchSetUp{0x0023387Cu};         // the set-up the area loader
 constexpr GameAddr kModelResource{0x00533400u};    // the model resource by name (res, SafeString*)
 constexpr GameAddr kModelCreate{0x002C2D00u};      // ModelFactory::create(arg)
 constexpr GameAddr kWorldMatrix{0x004CEAF0u};      // a model's world matrix from +0x80
-const GameAddr kCalls[] = {kMainLoop, kExpHeapCreate, kSetCurrentHeap, kNew, kNewBchResource, kBchSetUp, kModelResource, kModelCreate, kWorldMatrix};
+constexpr GameAddr kSetLightSet{0x004CE804u};      // (model, base, 0, 1): every material's light set = its file light_set + base; model+0x15c = base
+const GameAddr kCalls[] = {kMainLoop, kExpHeapCreate, kSetCurrentHeap, kNew, kNewBchResource, kBchSetUp, kModelResource, kModelCreate, kWorldMatrix, kSetLightSet};
 enum : uint32_t {
     SmCourse = 0x18, SmScene = 0x1C, SmPending = 0x48,
     MLocal = 0x80, MFlags = 0x164, MFlagMapField = 0x90000, MFlagDirty = 0x40000000,
@@ -101,6 +103,12 @@ uint32_t SlotAddr(int i) { return kBlock + 16u + static_cast<uint32_t>(i) * 20u;
 // (the first five fields are the record the base's states hold: 20 bytes; the range is in a table of its own at +0xA00. A slot
 // of such a state has no range there: it is the fixed 6.5 MB slot i the old build made)
 constexpr uint32_t kRangeTable = kBlock + 0xA00u;
+// (OBJ2) the objects of the slots: a table of 8-byte entries, below
+// (ANIM2: the last 4 KB of the objects' range, kBlock+0x6000..0x7000, are the animation table below: 2048 object entries are plenty (<= 512 models + their resources))
+constexpr uint32_t kObjTab = kBlock + 0x2000u, kObjMax = 0x4000u / 8u;
+constexpr uint32_t kAnimTab = kBlock + 0x6000u, kAnimMax = 0x1000u / 8u;
+static_assert(kObjTab + kObjMax * 8u <= kAnimTab, "the objects' table ends where the animation table begins");
+static_assert(kAnimTab + kAnimMax * 8u <= kBlock + 0x7000u, "the animation table ends where the draw array begins");
 SlotRec ReadSlot(int i) {
     SlotRec s{};
     std::memcpy(&s, g_mem + SlotAddr(i), 20);
@@ -124,7 +132,48 @@ uint32_t TreesAddr(int i) { return kBlock + 0x800u + static_cast<uint32_t>(i) * 
 void SetTrees(int i, uint32_t from, uint32_t to) { slot_gen.fetch_add(1, std::memory_order_relaxed); wr32(TreesAddr(i), from); wr32(TreesAddr(i) + 4, to); }
 
 // ---- the areas ----
-struct Area { int course, scene; float x, z, hx, hz; std::string model, archive; int wood = -1; uint32_t bytes = 0; };   // (wood: kWoods' place, scene -1)
+// PWR_ALBW_NEIGHBOUR_OBJECTS=1 (OBJ2, default off): the area's Mass objects (stage System TYP 9: grass, lawn shrubs, pots, hammer pegs, rocks, trees) as look-only models in the copies
+struct MassInst { int id; float x, y, z, rx, ry, rz; };   // (stage SRT: translation, rotation in degrees)
+struct Area { int course, scene; float x, z, hx, hz; std::string model, archive; int wood = -1; uint32_t bytes = 0;   // (wood: kWoods' place, scene -1)
+              float px = 0.f, py = 0.f, pz = 0.f;   // the course's place of the area (the stage's own coordinates start there; x, z = this + the terrain's offset)
+              std::vector<MassInst> mass; uint32_t objheap = 0;
+              std::vector<MassInst> stat; };   // (OBJS2: the stage's TileTornados and Signboards, Objs TYP 1/3 with FLG 0; its heap is in objheap)   // (OBJ2: the Mass units of the stage; the heap its objects want on top of the terrain's)
+// (MASS3: stage ID -> model BCH World/Actor/<name>.bch, in ActorCommon.szs or the area's own archive; lean = the profile's RotaionScale (+0x134). OBJ2, read off the game's own models in the scene list
+// (PWR_ALBW_OBJ_GAMELIST, FieldLight27): arg18 = the create argument's +0x18 (1 for grass: 00237A7C makes its models with their own material states, the others' 00238858/004D548C pass 0 and share the resource's);
+// layer = the byte the model carries (+0x16a): 0x24 grass and hammer pegs, 0xC4 (the create value) lawn shrubs and pots, 0 = left as created (rocks and trees: not in FieldLight27, unverified))
+struct ObjKind { int id; const char* name; bool common; float lean; uint32_t arg18; uint32_t layer; };
+constexpr ObjKind kObjKinds[] = {{51, "GrassLight", true, 0.f, 1, 0x24}, {118, "LawnLight", false, .3f, 0, 0}, {89, "PotLight", true, .6f, 0, 0}, {106, "HammerStopLight", false, .6f, 0, 0x24},
+                                 {69, "RockSLight", true, 0.f, 0, 0}, {110, "TreeLight", false, 0.f, 0, 0}, {256, "TreeApple", false, 0.f, 0, 0}};
+const ObjKind* KindOf(int id) { for (const ObjKind& k : kObjKinds) if (k.id == id) return &k; return nullptr; }
+// OBJS2 (PWR_ALBW_NEIGHBOUR_OBJECTS_STATIC=1, default off, needs PWR_ALBW_NEIGHBOUR_OBJECTS=1): the stage's own placed Objs (TYP 1/3) MojTileTornado (stage ID 303, factory 301) and MojSignboard (stage ID 120,
+// factory 277) as look-only models. Read off the USA code (game facts): TileTornado ctor 002810A0:0x2811cc-0x28124c = 0014E428(actor, a=1, b=0, c=0, store=1, e=0, f=0) -> 0014DF18, whose create argument
+// has +0x18 = a, +0x38 = 1, +0x39 = 0xC4, resource = the actor's list b, model c; then vt+0x10(0x24), flags |= 0x40000000, matrix 004D8AEC from the actor's angle and position, scale from the actor, 004CEAF0.
+// Signboard ctor 001C3D30:0x1c3f1c-0x1c3f74 (when 001E6AF8() == 0): twice 0014E428(actor, a=0, b=0, c=model index by name, ...) (Signboard_Upper, then Signboard_Lower), no layer call, flags |= 0x40000000,
+// the same matrix. So TileTornado makes +0x18 = 1 and layer 0x24, Signboard +0x18 = 0 and the layer it was created with. (Not copied: the tail of 0014DF18, which sets model flag 0x100000 from the actor's own tables.)
+// The stage ID is the entry's "ID" in the Objs list (MASS3 stageid_to_factory.txt). Lean: the profile's RotaionScale (Signboard 0.5, TileTornado 0).
+constexpr ObjKind kStatKinds[] = {{303, "TileTornado", false, 0.f, 1, 0x24}, {120, "Signboard", false, .5f, 0, 0}};
+const ObjKind* StatKindOf(int id) { for (const ObjKind& k : kStatKinds) if (k.id == id) return &k; return nullptr; }
+bool IsStatId(int id) { return StatKindOf(id) != nullptr; }
+const ObjKind* AnyKindOf(int id) { const ObjKind* k = KindOf(id); return k ? k : StatKindOf(id); }
+bool ObjMgrOn() { static const bool v = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_OBJECTS"); const bool on = e && *e == '1';
+    std::fprintf(stderr, "albw: neighbour objects: PWR_ALBW_NEIGHBOUR_OBJECTS=%d (1: the copies of the areas near Link get their Mass objects as models)\n", on ? 1 : 0); return on; }(); return v; }
+bool ObjSwapOn() { static const bool v = [] { const char* e = std::getenv("PWR_ALBW_OBJ_SWAP_TEST"); const bool on = e && *e == '1';
+    if (on) std::fprintf(stderr, "albw: neighbour objects: PWR_ALBW_OBJ_SWAP_TEST=1: the swap test's copy of the current area gets its objects too\n"); return on; }(); return v; }
+bool ObjOn() { return ObjMgrOn() || ObjSwapOn(); }
+// OBJS2: PWR_ALBW_NEIGHBOUR_OBJECTS_STATIC=1 (default off; only with PWR_ALBW_NEIGHBOUR_OBJECTS=1): the stage's TileTornados and Signboards too. Off: nothing of it runs.
+bool ObjStaticOn() { static const bool v = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_OBJECTS_STATIC"); const bool want = e && *e == '1';
+    const bool on = want && ObjMgrOn();
+    if (want) std::fprintf(stderr, "albw: neighbour objects: PWR_ALBW_NEIGHBOUR_OBJECTS_STATIC=1: %s\n", on ? "the stage's TileTornados and Signboards (FLG 0) are look-only models in the copies too" : "IGNORED, PWR_ALBW_NEIGHBOUR_OBJECTS=1 is not set");
+    return on; }(); return v; }
+// PWR_ALBW_NEIGHBOUR_OBJECTS_KINDS=51,118,... : only those stage IDs (default: all seven)
+bool KindWanted(int id) {
+    static const std::set<int> only = [] { std::set<int> r; const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_OBJECTS_KINDS"); if (e) for (const char* c = e; *c;) { r.insert(std::atoi(c)); while (*c && *c != ',') c++; if (*c) c++; }
+        if (!r.empty()) { std::fprintf(stderr, "albw: neighbour objects: only the kinds"); for (int k : r) std::fprintf(stderr, " %d", k); std::fprintf(stderr, "\n"); } return r; }();
+    return only.empty() || only.count(id) != 0;
+}
+// the areas whose Mass objects are drawn: those whose square is within this many units of Link (PWR_ALBW_NEIGHBOUR_OBJECTS_RADIUS, default 48: the ring round a 32x32 area from anywhere in it, its corner areas included)
+float ObjRadius() { static const float v = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_OBJECTS_RADIUS"); return e && *e ? static_cast<float>(std::atof(e)) : 48.f; }(); return v; }
+constexpr uint32_t kObjHeapPerModel = 3072u;   // (a guess for the heap budget; the log's "heap used" measures it)
 std::mutex areas_lock;
 std::vector<Area> areas;                 // (areas_lock)
 std::set<std::pair<int, int>> on_map;    // (areas_lock) course and scene of every area in its course's layout (its SET)
@@ -245,6 +294,32 @@ std::vector<uint8_t> RomFile(const std::string& path) {
     return v;
 }
 
+// ActorCommon.szs (the shared actors' models: grass, pots, rocks), decompressed once
+struct CommonSarc { std::vector<uint8_t> arc; std::map<uint32_t, std::pair<uint32_t, uint32_t>> files; uint32_t key = 0; bool ok = false; };
+const CommonSarc& Common() {
+    static const CommonSarc c = [] {
+        CommonSarc s;
+        const std::vector<uint8_t> szs = RomFile("Archive/ActorCommon.szs");
+        s.arc = Yaz0(szs.data(), szs.size());
+        s.ok = Sarc(s.arc, s.files, s.key);
+        std::fprintf(stderr, "albw: neighbour objects: ActorCommon.szs %s (%zu bytes unpacked, %zu files)\n", s.ok ? "read" : "NOT read", s.arc.size(), s.files.size());
+        return s;
+    }();
+    return c;
+}
+// the bytes of a kind's model BCH (World/Actor/<name>.bch): in ActorCommon or in the area's own archive; false when there is none
+bool KindBytes(const ObjKind& k, const std::vector<uint8_t>& area_arc, const std::map<uint32_t, std::pair<uint32_t, uint32_t>>& area_files, uint32_t area_key, std::vector<uint8_t>* out, uint32_t* size) {
+    const CommonSarc& c = Common();
+    const std::vector<uint8_t>& arc = k.common ? c.arc : area_arc;
+    const auto& files = k.common ? c.files : area_files;
+    const std::string path = std::string("World/Actor/") + k.name + ".bch";
+    const auto f = files.find(SarcHash(path, k.common ? c.key : area_key));
+    if (f == files.end()) return false;
+    if (size) *size = f->second.second - f->second.first;
+    if (out) out->assign(arc.begin() + f->second.first, arc.begin() + f->second.second);
+    return true;
+}
+
 // a slot's heap for terrain of n bytes: the bytes, the resource and the model made from them (measured, 2026-12-20: 1.05-1.6 times the bytes, 50 KB over at most; PWR_ALBW_NEIGHBOUR_LOG shows "heap used"),
 // in 64 KB steps, never past kSlotSize
 // H39: PWR_ALBW_NEIGHBOUR_HEAP=loose gives the old size (terrain x1.5 + 512 KB); the default (tight) is terrain x1.25 + 256 KB, or, once an area of that
@@ -254,7 +329,7 @@ bool HeapLoose() {
     static const bool v = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_HEAP"); return e && std::strcmp(e, "loose") == 0; }();
     return v;
 }
-uint32_t HeapSizeFor(uint32_t n) {
+uint32_t HeapSizeFor(uint32_t n, uint32_t extra = 0) {
     uint64_t want;
     if (HeapLoose()) want = static_cast<uint64_t>(n) * 3 / 2 + 0x80000u;
     else {
@@ -262,6 +337,7 @@ uint32_t HeapSizeFor(uint32_t n) {
         const auto it = g_heap_used.find(n);
         if (it != g_heap_used.end()) want = std::max<uint64_t>(want, static_cast<uint64_t>(it->second) + 0x10000u);
     }
+    want += extra;   // (OBJ2: the Mass objects' resources and models, 0 with the switch off)
     const uint32_t r = static_cast<uint32_t>((want + 0xFFFFu) & ~0xFFFFull);
     return r > kSlotSize ? kSlotSize : r;
 }
@@ -305,6 +381,7 @@ void ReadAreas() {
             if (own.size() != 1) { if (dbg > 0) std::fprintf(stderr, "albw: neighbours: %s: %zu terrain models, left out\n", name.c_str(), own.size()); continue; }
             // its place in the area (the stage file; 0 but for the 4th areas)
             float ox = 0.f, oz = 0.f;
+            std::vector<MassInst> mass, stat;
             {
                 const std::vector<uint8_t> sb = RomFile("World/Byaml/" + name + "_stage.byaml");
                 const Byaml stage(sb);
@@ -324,12 +401,54 @@ void ReadAreas() {
                         break;
                     }
                 if (!ok) { if (dbg > 0) std::fprintf(stderr, "albw: neighbours: %s: %s not placed plainly, left out\n", name.c_str(), own[0].c_str()); continue; }
+                int yt; uint32_t yv;   // OBJ2: the Mass units: System entries with TYP 9 and a stage ID of a kind we know (MASS3)
+                if (ObjOn() && stage.Get(stage.Root(), "System", yt, yv) && yt == 0xC0)
+                    for (const auto& [et2, ev2] : stage.Items(yv)) {
+                        int tt, it2, st2; uint32_t tv, iv2, sv2;
+                        if (et2 != 0xC1 || !stage.Get(ev2, "TYP", tt, tv) || static_cast<int32_t>(tv) != 9 || !stage.Get(ev2, "ID", it2, iv2) || !KindOf(static_cast<int32_t>(iv2)) ||
+                            !stage.Get(ev2, "SRT", st2, sv2)) continue;
+                        const auto srt = stage.Items(sv2);
+                        if (srt.size() < 9) continue;
+                        float f[9];
+                        for (int k = 0; k < 9; k++) f[k] = Byaml::Num(srt[k].first, srt[k].second);
+                        mass.push_back({static_cast<int32_t>(iv2), f[6], f[7], f[8], f[3], f[4], f[5]});
+                    }
+                if (ObjStaticOn() && stage.Get(stage.Root(), "Objs", yt, yv) && yt == 0xC0)   // OBJS2: the placed TileTornados and Signboards: TYP 1 or 3, FLG all 0 (no spawn condition), an SRT
+                    for (const auto& [et2, ev2] : stage.Items(yv)) {
+                        int tt, it2, st2, ft; uint32_t tv, iv2, sv2, fv;
+                        if (et2 != 0xC1 || !stage.Get(ev2, "ID", it2, iv2) || !StatKindOf(static_cast<int32_t>(iv2)) || !KindWanted(static_cast<int32_t>(iv2)) ||
+                            !stage.Get(ev2, "TYP", tt, tv) || (static_cast<int32_t>(tv) != 1 && static_cast<int32_t>(tv) != 3) || !stage.Get(ev2, "SRT", st2, sv2)) continue;
+                        if (!stage.Get(ev2, "FLG", ft, fv) || ft != 0xC0) continue;
+                        bool zero = true;
+                        for (const auto& fi : stage.Items(fv)) zero = zero && fi.second == 0;
+                        if (!zero) continue;
+                        const auto srt = stage.Items(sv2);
+                        if (srt.size() < 9) continue;
+                        float f[9];
+                        for (int k = 0; k < 9; k++) f[k] = Byaml::Num(srt[k].first, srt[k].second);
+                        stat.push_back({static_cast<int32_t>(iv2), f[6], f[7], f[8], f[3], f[4], f[5]});
+                    }
             }
             Area a;
             a.course = c.number;
             a.scene = number - 1;
-            a.x = Byaml::Num(pos[0].first, pos[0].second) + ox;
-            a.z = Byaml::Num(pos[2].first, pos[2].second) + oz;
+            a.px = Byaml::Num(pos[0].first, pos[0].second); a.py = Byaml::Num(pos[1].first, pos[1].second); a.pz = Byaml::Num(pos[2].first, pos[2].second);
+            a.x = a.px + ox;
+            a.z = a.pz + oz;
+            a.mass = std::move(mass);
+            a.stat = std::move(stat);
+            {   // the heap its objects want: the BCHs of its kinds (x1.5 for the resource and set-up) and each model's own
+                std::set<int> kinds;
+                for (const MassInst& m : a.mass) kinds.insert(m.id);
+                uint64_t extra = 0;
+                for (int id : kinds) { uint32_t sz = 0; if (KindBytes(*KindOf(id), arc, files, key, nullptr, &sz)) extra += static_cast<uint64_t>(sz) * 3 / 2 + 0x2000u; }
+                for (const MassInst& m : a.mass) extra += kObjHeapPerModel;
+                std::set<int> skinds;   // (OBJS2: and the statics': the kind's BCH and 3 KB for each of its models, a Signboard has two)
+                for (const MassInst& m : a.stat) skinds.insert(m.id);
+                for (int id : skinds) { uint32_t sz = 0; if (KindBytes(*StatKindOf(id), arc, files, key, nullptr, &sz)) extra += static_cast<uint64_t>(sz) * 3 / 2 + 0x2000u; }
+                for (const MassInst& m : a.stat) extra += kObjHeapPerModel * (m.id == 120 ? 2u : 1u);
+                a.objheap = static_cast<uint32_t>(std::min<uint64_t>(extra, 0x500000u));
+            }
             const auto half = [](float v) { return static_cast<long>(std::lround(v)) % 32 == 0 ? 32.f : 16.f; };
             a.hx = half(a.x); a.hz = half(a.z);
             a.model = own[0];
@@ -349,7 +468,7 @@ void ReadAreas() {
     std::fprintf(stderr, "albw: neighbours: %zu overworld areas read from the game's files\n", keep.size());
     for (int cn = 0; cn < 2; cn++) {
         uint64_t total = 0, heaps = 0, biggest = 0; int cnt = 0;
-        for (const auto& a : keep) if (a.course == cn) { total += a.bytes; heaps += HeapSizeFor(a.bytes); biggest = std::max<uint64_t>(biggest, a.bytes); cnt++; }
+        for (const auto& a : keep) if (a.course == cn) { total += a.bytes; heaps += HeapSizeFor(a.bytes, a.objheap); biggest = std::max<uint64_t>(biggest, a.bytes); cnt++; }
         std::fprintf(stderr, "albw: neighbours: course %d: %d areas, terrain %.2f MB (largest %.2f MB), heaps %.2f MB of the block's %.2f MB\n", cn, cnt, total / 1048576.0, biggest / 1048576.0,
                      heaps / 1048576.0, (kBlockSize - (kHeaps - kBlock)) / 1048576.0);
     }
@@ -358,7 +477,7 @@ void ReadAreas() {
         for (size_t k = 0; k < keep.size(); k++) {
             if (keep[k].wood >= 0 || keep[k].course != w.course || keep[k].archive != kWoodFrom[w.course]) continue;
             Area a = keep[k];
-            a.scene = -1; a.wood = i;
+            a.scene = -1; a.wood = i; a.mass.clear(); a.stat.clear(); a.objheap = 0;
             a.x = (w.x0 + w.x1) / 2; a.z = (w.z0 + w.z1) / 2; a.hx = (w.x1 - w.x0) / 2; a.hz = (w.z1 - w.z0) / 2;
             keep.push_back(a);
             break;
@@ -413,6 +532,8 @@ bool Ready() {
     if (rd32(kBlock) != kMagic) {   // the block new (or not this file's): its slots free
         wr32(kBlock, kMagic);
         for (int i = 0; i < kSlots; i++) { WriteSlot(i, SlotRec{-1, 0, 0, 0, 0, 0, 0}); SetTrees(i, 0, 0); }
+        std::memset(g_mem + kObjTab, 0, kObjMax * 8u);
+        std::memset(g_mem + kAnimTab, 0, kAnimMax * 8u);
     }
     return true;
 }
@@ -452,6 +573,83 @@ bool InScene(uint32_t model) {
     }
     return false;
 }
+// ---- OBJ2: the objects' table: what each slot's objects are, in the block (so a save state brings it with the slots) ----
+// kBlock+0x2000..0x7000 (20 KB, no other user: slot records +0..0x500, trees/ranges +0x800..0xC00, strings +0x1000..~0x1400, draw array +0x7000): 8-byte entries, the object's address,
+// the slot + 1 (0 = free), what it is (a stage ID: a model; 0x8000 + a stage ID: the kind's BCH resource)
+uint32_t ObjPtr(uint32_t k) { return rd32(kObjTab + k * 8u); }
+uint32_t ObjSlot(uint32_t k) { return static_cast<uint32_t>(g_mem[kObjTab + k * 8u + 4] | g_mem[kObjTab + k * 8u + 5] << 8); }
+uint32_t ObjType(uint32_t k) { return static_cast<uint32_t>(g_mem[kObjTab + k * 8u + 6] | g_mem[kObjTab + k * 8u + 7] << 8); }
+bool ObjAdd(uint32_t ptr, int slot, uint32_t type) {
+    for (uint32_t k = 0; k < kObjMax; k++) {
+        if (ObjSlot(k)) continue;
+        wr32(kObjTab + k * 8u, ptr);
+        g_mem[kObjTab + k * 8u + 4] = static_cast<uint8_t>((slot + 1) & 0xFF); g_mem[kObjTab + k * 8u + 5] = static_cast<uint8_t>((slot + 1) >> 8);
+        g_mem[kObjTab + k * 8u + 6] = static_cast<uint8_t>(type & 0xFF); g_mem[kObjTab + k * 8u + 7] = static_cast<uint8_t>(type >> 8);
+        return true;
+    }
+    return false;
+}
+void ObjClear(uint32_t k) { std::memset(g_mem + kObjTab + k * 8u, 0, 8); }
+// which: 0 all, 1 the Mass objects' entries only, 2 the statics' (OBJS2: TileTornado, Signboard) only
+int ObjCountOf(int slot, int* res = nullptr, int which = 0) {
+    int n = 0, r = 0;
+    for (uint32_t k = 0; k < kObjMax; k++) {
+        if (ObjSlot(k) != static_cast<uint32_t>(slot + 1)) continue;
+        const bool st = IsStatId(static_cast<int>(ObjType(k) & 0x7FFF));
+        if ((which == 1 && st) || (which == 2 && !st)) continue;
+        if (ObjType(k) & 0x8000) r++; else n++;
+    }
+    if (res) *res = r;
+    return n;
+}
+// ---- ANIM2 (PWR_ALBW_NEIGHBOUR_ANIM; default off): the terrain copies' material animations (water, ...) ----
+// Game facts read off the USA code (research/albw-native @ bb279d08, ghidra_fallback/ghidra_analyzed5_v4, GPL-2.0+; facts only, the code below is our own): MapField's constructor 004D1E9C
+// (:358-498) and per-frame method 004D14BC bind and advance the material animations of its terrain model. Shared ones: each material animation `a` of the global resource *(mgr+0x7728)
+// (list {count +0xD4, data +0xDC}) that 0013388C(a, model) binds gets an entry of the global manager (004AD670; table mgr+0x7738, count +0x7730, capacity +0x7734, 0x1C bytes an entry: one
+// frame state for every model); applied per frame by 006901E4(entry, model). Own ones: the area resource's list (same layout); per animation 0010BAB4(0xA8) -> 0016A2FC(o,1,x,1) ->
+// 0016A2A4(o,0,a) -> 0016A02C(o,-1,-1,model) -> 0016898C(o,&play); per frame 00169A80(o) then 00168E9C(o,model,0). Both per-frame applies only when the byte model+0x30 is not 0.
+// Slit materials (slit_on / slit_off): 004D18B4(model), only when the course byte is 0, 2 or 4.
+// The decomp's DAT_ names of the literals are 0x28 below the USA code's: the USA pool words are 0x4D28A8 (the manager's global), 0x4D28AC / B0 / B4 (the play block's 1.0f, 0.0f, -1.0f), 0x4D28B8 (the scene manager's global),
+// 0x4D1BCC / BD8 / BDC (the strings "slit_", "on", "off"); read off code.bin, checked at runtime (the log line).
+// The animators and entries are kept in a table in the block (types below), cleared when the slot is freed (before its heap goes) or forgotten.
+// PWR_ALBW_NEIGHBOUR_ANIM=log: only the load log (counts, nothing bound); =1: bound and advanced; unset / 0: nothing of it runs.
+constexpr uint32_t kAnimOwn = 1, kAnimShared = 2;
+uint32_t AnimPtr(uint32_t k) { return rd32(kAnimTab + k * 8u); }
+uint32_t AnimSlot(uint32_t k) { return static_cast<uint32_t>(g_mem[kAnimTab + k * 8u + 4] | g_mem[kAnimTab + k * 8u + 5] << 8); }
+uint32_t AnimType(uint32_t k) { return static_cast<uint32_t>(g_mem[kAnimTab + k * 8u + 6] | g_mem[kAnimTab + k * 8u + 7] << 8); }
+bool AnimAdd(uint32_t ptr, int slot, uint32_t type) {
+    for (uint32_t k = 0; k < kAnimMax; k++) {
+        if (AnimSlot(k)) continue;
+        wr32(kAnimTab + k * 8u, ptr);
+        g_mem[kAnimTab + k * 8u + 4] = static_cast<uint8_t>((slot + 1) & 0xFF); g_mem[kAnimTab + k * 8u + 5] = static_cast<uint8_t>((slot + 1) >> 8);
+        g_mem[kAnimTab + k * 8u + 6] = static_cast<uint8_t>(type & 0xFF); g_mem[kAnimTab + k * 8u + 7] = static_cast<uint8_t>(type >> 8);
+        return true;
+    }
+    return false;
+}
+int AnimMode() {   // 0 off, 1 log only, 2 on
+    static const int v = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_ANIM"); int m = 0;
+        if (e && *e && *e != '0') m = std::strcmp(e, "log") == 0 ? 1 : 2;
+        if (m) std::fprintf(stderr, "albw: neighbours: PWR_ALBW_NEIGHBOUR_ANIM=%s: the copies' terrain material animations: %s\n", e, m == 1 ? "load log only, nothing bound" : "bound and advanced");
+        return m; }();
+    return v;
+}
+void AnimForget(int slot) { for (uint32_t k = 0; k < kAnimMax; k++) if (AnimSlot(k) == static_cast<uint32_t>(slot + 1)) std::memset(g_mem + kAnimTab + k * 8u, 0, 8); }   // (never destroyed: they live in the slot's heap, which goes whole)
+void ObjForget(int slot) { AnimForget(slot); for (uint32_t k = 0; k < kObjMax; k++) if (ObjSlot(k) == static_cast<uint32_t>(slot + 1)) ObjClear(k); }   // (without destroying: their memory is not the game's any more)
+// the slot's objects' destructors (the slot's heap current): the models first, then the resources they use
+void ObjFreeEntries(const CPU& at, int slot, int* models_freed = nullptr) {
+    int fm = 0;
+    for (int pass = 0; pass < 2; pass++)
+        for (uint32_t k = 0; k < kObjMax; k++) {
+            if (ObjSlot(k) != static_cast<uint32_t>(slot + 1) || ((ObjType(k) & 0x8000) != 0) != (pass == 1)) continue;
+            const uint32_t p = ObjPtr(k);
+            if (p) VCall(at, p, pass == 0 ? 0 : 0x0C);   // (~Model; the resource's deleting destructor)
+            fm += pass == 0;
+            ObjClear(k);
+        }
+    if (models_freed) *models_freed = fm;
+}
+
 // after a state loaded: the slots whose models its scene does not hold (a state from before they were made, or from
 // another build) are forgotten, never destroyed (their memory is not the game's any more)
 void CheckAfterLoad() {
@@ -463,6 +661,7 @@ void CheckAfterLoad() {
             if (dbg > 0 && (s.heap || s.model)) std::fprintf(stderr, "albw: neighbours: slot %d forgotten after a state loaded (its model not in the scene)\n", i);
             WriteSlot(i, SlotRec{-1, 0, 0, 0, 0, 0, 0});
             SetTrees(i, 0, 0);
+            ObjForget(i);
         }
     }
 }
@@ -470,8 +669,13 @@ void CheckAfterLoad() {
 void SlotFree(const CPU& at, int i, const char* why) {
     SlotRec s = ReadSlot(i);
     if (s.area < 0) return;
+    AnimForget(i);   // (ANIM2: before the heap goes: nothing applies an animator of a model that is being destroyed)
     const uint32_t mgr = rd32(kHeapMgr);
     const uint32_t prev = s.heap ? Call(at, kSetCurrentHeap, mgr, s.heap) : 0;
+    int objs_freed = 0;
+    if (s.heap) ObjFreeEntries(at, i, &objs_freed);   // (OBJ2: the objects before the terrain)
+    else ObjForget(i);
+    if (objs_freed && dbg > 0) std::fprintf(stderr, "albw: neighbour objects: slot %d: %d object models freed with the slot (%s)\n", i, objs_freed, why);
     if (s.model) VCall(at, s.model, 0);        // ~Model: out of the scene, the render list, the list draws
     if (s.res) VCall(at, s.res, 0x0C);         // the resource's deleting destructor
     if (s.heap) Call(at, kSetCurrentHeap, mgr, prev);
@@ -906,6 +1110,50 @@ int MakeWood(std::vector<uint8_t>& raw, const Area& a) {
 
 double Ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 // an area's terrain bytes, cut (a worker thread: Prepare); empty when they cannot be read
+// OBJ2: the model BCHs an area's Mass objects use (by stage ID), read with its terrain on the worker and kept for the session (a few 100 KB an area)
+struct ObjData { struct One { std::vector<uint8_t> bch; std::string model; std::vector<std::string> models; }; std::map<int, One> kind, stat; };   // (OBJS2: stat = the TileTornado/Signboard kinds, models = the model names in the order the game makes them)
+std::mutex obj_lock;
+std::map<std::string, std::shared_ptr<ObjData>> obj_cache;   // (obj_lock) by archive name
+std::shared_ptr<ObjData> MakeObjData(const Area& a, const std::vector<uint8_t>& arc, const std::map<uint32_t, std::pair<uint32_t, uint32_t>>& files, uint32_t key) {
+    auto d = std::make_shared<ObjData>();
+    std::set<int> ids;
+    for (const MassInst& m : a.mass) if (KindWanted(m.id)) ids.insert(m.id);
+    for (int id : ids) {
+        const ObjKind& k = *KindOf(id);
+        ObjData::One one;
+        if (!KindBytes(k, arc, files, key, &one.bch, nullptr)) { std::fprintf(stderr, "albw: neighbour objects: %s: kind %d (%s): no World/Actor/%s.bch in %s: its objects left out\n", a.archive.c_str(), id, k.name, k.name, k.common ? "ActorCommon" : "the area"); continue; }
+        BchFile bf;
+        std::memset(&bf, 0, sizeof bf);
+        std::vector<uint8_t> copy = one.bch;
+        if (bch_load(&bf, copy.data(), copy.size()) == 0 && bf.model_count > 0 && bf.models[0].name) one.model = bf.models[0].name;
+        bch_free(&bf);
+        if (one.model.empty()) { std::fprintf(stderr, "albw: neighbour objects: %s: kind %d (%s): the BCH has no model: left out\n", a.archive.c_str(), id, k.name); continue; }
+        d->kind[id] = std::move(one);
+    }
+    std::set<int> sids;   // OBJS2: the statics' kinds
+    for (const MassInst& m : a.stat) sids.insert(m.id);
+    for (int id : sids) {
+        const ObjKind& k = *StatKindOf(id);
+        ObjData::One one;
+        if (!KindBytes(k, arc, files, key, &one.bch, nullptr)) { std::fprintf(stderr, "albw: neighbour objects: %s: static kind %d (%s): no World/Actor/%s.bch in the area: its objects left out\n", a.archive.c_str(), id, k.name, k.name); continue; }
+        BchFile bf;
+        std::memset(&bf, 0, sizeof bf);
+        std::vector<uint8_t> copy = one.bch;
+        if (bch_load(&bf, copy.data(), copy.size()) == 0) {
+            if (id == 120) {   // Signboard: Signboard_Upper, then Signboard_Lower (001C3D30), whichever order the BCH lists them
+                for (const char* want : {"Signboard_Upper", "Signboard_Lower"})
+                    for (int q = 0; q < bf.model_count; q++) if (bf.models[q].name && !std::strcmp(bf.models[q].name, want)) { one.models.push_back(want); break; }
+                if (one.models.size() != 2) one.models.clear();
+            } else if (bf.model_count > 0 && bf.models[0].name) one.models.push_back(bf.models[0].name);
+        }
+        bch_free(&bf);
+        if (one.models.empty()) { std::fprintf(stderr, "albw: neighbour objects: %s: static kind %d (%s): the BCH has not the model(s) wanted: left out\n", a.archive.c_str(), id, k.name); continue; }
+        d->stat[id] = std::move(one);
+    }
+    std::lock_guard<std::mutex> g(obj_lock);
+    obj_cache[a.archive] = d;
+    return d;
+}
 struct Prepared { std::vector<uint8_t> bch; int dropped = 0; double ms = 0; uint32_t trees = 0, trees_end = 0; };   // (trees: where their points are in it)
 void FindTrees(Prepared& p) {
     BchFile bf;
@@ -920,7 +1168,7 @@ void FindTrees(Prepared& p) {
         }
     bch_free(&bf);
 }
-Prepared ReadTerrain(const Area& a) {
+Prepared ReadTerrain(const Area& a, bool force_uncut = false) {
     Prepared r;
     const double t0 = Ms();
     // World/MapActor/<model>.bch from Archive/<area>.szs
@@ -936,11 +1184,32 @@ Prepared ReadTerrain(const Area& a) {
     if (a.wood >= 0) {
         r.dropped = MakeWood(r.bch, a);
         if (r.dropped < 0) r.bch.clear();
-    } else r.dropped = uncut ? 0 : CutToSquare(r.bch, a);
+    } else r.dropped = (uncut || force_uncut) ? 0 : CutToSquare(r.bch, a);
     if (!r.bch.empty()) FindTrees(r);
+    if (!r.bch.empty() && a.wood < 0 && ObjOn() && (!a.mass.empty() || !a.stat.empty())) MakeObjData(a, arc, files, key);
     r.ms = Ms() - t0;
     return r;
 }
+// the objects' BCHs of an area (read with its terrain; read again here if it was not)
+std::shared_ptr<ObjData> ObjDataFor(const Area& a) {
+    { std::lock_guard<std::mutex> g(obj_lock); const auto it = obj_cache.find(a.archive); if (it != obj_cache.end()) return it->second; }
+    const std::vector<uint8_t> szs = RomFile("Archive/" + a.archive + ".szs");
+    const std::vector<uint8_t> arc = Yaz0(szs.data(), szs.size());
+    std::map<uint32_t, std::pair<uint32_t, uint32_t>> files;
+    uint32_t key = 0;
+    if (!Sarc(arc, files, key)) return nullptr;
+    return MakeObjData(a, arc, files, key);
+}
+
+// CAP3: PWR_ALBW_MODEL_CAP=<n> (default 0 = the game's 512; at most 1536): the game's model array S+0x5C raised (hook below); its extra nodes and the moved pointer array live in the
+// block's last 16 KB (kModelTail), which the heaps then do not use
+constexpr uint32_t kModelCapMax = 1536u, kModelTailSize = 0x4000u, kModelTail = kBlock + kBlockSize - kModelTailSize;
+constexpr uint32_t kModelNodes = kModelTail, kModelPtrs = kModelTail + 0x2000u;   // 1024 nodes of 8 bytes (8 KB); 1536 pointers (6 KB)
+static_assert(kModelPtrs + kModelCapMax * 4u <= kModelTail + kModelTailSize, "the model cap's buffers fit the block's last 16 KB");
+uint32_t ModelCapWant() { static const uint32_t v = [] { const char* e = std::getenv("PWR_ALBW_MODEL_CAP"); const int n = e && *e ? std::atoi(e) : 0;
+    const uint32_t w = n <= 512 ? 0u : static_cast<uint32_t>(std::min<int>(n, static_cast<int>(kModelCapMax)));
+    if (w) std::fprintf(stderr, "albw: model cap: PWR_ALBW_MODEL_CAP=%u: the game's model array (512) raised; the block's last %u KB are kept for it\n", w, kModelTailSize >> 10); return w; }(); return v; }
+uint32_t BlockEnd() { return kBlock + kBlockSize - (ModelCapWant() ? kModelTailSize : 0u); }
 
 // a free range of `size` bytes in the block's heaps (first fit among the slots' ranges; a slot freed in the last 3 frames still holds its own); 0 when none
 uint32_t AllocRange(uint32_t size) {
@@ -955,7 +1224,245 @@ uint32_t AllocRange(uint32_t size) {
         if (u.first >= at + size) break;
         at = std::max(at, u.second);
     }
-    return at + size <= kBlock + kBlockSize ? at : 0;
+    return at + size <= BlockEnd() ? at : 0;
+}
+
+// PWR_ALBW_NEIGHBOUR_LIGHTSET=1 (default off; LIGHT2): a copy's materials take light-set base 0 (the model's +0x15c is -1 at creation), the game's own terrain has 3.
+// After the copy is made the game's 004CE804(model, base, 0, 1) is called, base = +0x15c of the game's own list-drawn terrain model (as SwapHide finds it), else 3.
+bool LightSetOn() { static const bool v = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_LIGHTSET"); const bool on = e && *e == '1';
+    std::fprintf(stderr, "albw: neighbours: PWR_ALBW_NEIGHBOUR_LIGHTSET=%d (1: the copies bind the game's terrain light-set base)\n", on ? 1 : 0); return on; }(); return v; }
+// +0x15c of the game's own terrain model (list-drawn, flag 0x2000000, not ours; a plausible base 0..15): true and *base when found
+// the first materials' light-set words (state+0x20 of the 0x154-byte states at **(model+0x20), count at +4) and the file's own (params +0x54)
+std::string LsWords(uint32_t model) {
+    char b[160]; std::string r;
+    const uint32_t st = rd32(model + 0x20);
+    if (st < 0x00100000u || !k_region_state(st + 8)) return "no state";
+    const uint32_t arr = rd32(st), cnt = rd32(st + 4);
+    if (arr < 0x00100000u || !k_region_state(arr + 0x154)) return "no array";
+    for (uint32_t i = 0; i < cnt && i < 5; i++) {
+        const uint32_t w = arr + i * 0x154 + 0x20;
+        if (!k_region_state(w + 2)) break;
+        std::snprintf(b, sizeof b, " %u", static_cast<unsigned>(g_mem[w] | g_mem[w + 1] << 8)); r += b;
+    }
+    std::snprintf(b, sizeof b, " (of %u)", cnt); r += b;
+    return r;
+}
+bool GameTerrainBase(int32_t* base, uint32_t* model_out, float wx, float wz) {
+    const uint32_t scene = rd32(Rel(0x0070B960u));
+    if (scene < 0x00100000u || !k_region_state(scene)) return false;
+    const uint32_t head = scene + 0x50;
+    uint32_t n = rd32(head + 4);
+    const bool table = areas_state.load() == 2;   // (the list is not changed once read; no lock, as SlotFree)
+    float best = 1e30f;
+    bool found = false;
+    for (int guard = 0; n && n != head && guard < 100000; guard++) {
+        if (n < 0x00100000u || !k_region_state(n)) break;
+        const uint32_t model = n - 0x10;
+        n = rd32(n + 4);
+        bool ours = false;
+        for (int i = 0; i < kSlots; i++) ours |= ReadSlot(i).model == model && ReadSlot(i).area >= 0;
+        if (ours || !k_region_state(model + 0x160)) continue;
+        if (!(rd32(model + MFlags) & 0x2000000u)) continue;
+        const int32_t b = static_cast<int32_t>(rd32(model + 0x15c));
+        if (b < 0 || b > 15) continue;
+        float t[3];
+        std::memcpy(&t[0], g_mem + model + MLocal + 12, 4); std::memcpy(&t[2], g_mem + model + MLocal + 44, 4);
+        if (table) {   // the game's terrain: its place is an area's centre (as SwapHide)
+            bool centre = false;
+            for (const Area& a : areas) centre |= a.wood < 0 && std::fabs(t[0] - a.x) <= 2.f && std::fabs(t[2] - a.z) <= 2.f;
+            if (!centre) continue;
+        }
+        const float d = std::hypot(t[0] - wx, t[2] - wz);
+        if (d < best) { best = d; *base = b; *model_out = model; found = true; }
+    }
+    return found;
+}
+
+// The one light-set binding of the copies (terrain and objects): the base of the game's own terrain nearest the area (else 3), and 004CE804(model, base, 0, 1)
+int32_t LightSetBaseFor(const Area& a, bool* found, uint32_t* game_model = nullptr) {
+    int32_t gb = 3; uint32_t gm = 0;
+    const bool f = GameTerrainBase(&gb, &gm, a.x, a.z);
+    if (found) *found = f;
+    if (game_model) *game_model = gm;
+    return gb;
+}
+void LightSetBind(const CPU& at, uint32_t model, int32_t base) { Call(at, kSetLightSet, model, static_cast<uint32_t>(base), 0, 1); }
+
+// ---- ANIM2 (see AnimMode): the game's functions (USA addresses) ----
+constexpr GameAddr kAnObjNew{0x0010BAB4u}, kAnCtor{0x0016A2FCu}, kAnSetAnim{0x0016A2A4u}, kAnBind{0x0016A02Cu}, kAnPlay{0x0016898Cu}, kAnAdvance{0x00169A80u}, kAnApply{0x00168E9Cu},
+                   kAnShared{0x006901E4u}, kAnCanBind{0x0013388Cu}, kAnEntry{0x004AD670u}, kAnSlit{0x004D18B4u}, kAnMatName{0x00584BC4u};
+bool AnimCodeOk() {
+    static const bool v = [] {
+        const GameAddr all[] = {kAnObjNew, kAnCtor, kAnSetAnim, kAnBind, kAnPlay, kAnAdvance, kAnApply, kAnShared, kAnCanBind, kAnEntry, kAnSlit, kAnMatName};
+        for (const GameAddr& g : all) { const uint32_t pc = g; if (!pc || !rt_has_code(pc)) { std::fprintf(stderr, "albw: neighbours: anim: the game's code is not where albw-native has it (%06X): no animations\n", pc); return false; } }
+        return true; }();
+    return v;
+}
+// the pointer is a plausible object of the game's memory (a word of it readable)
+bool AnimOkPtr(uint32_t p, uint32_t span = 4) { return p >= 0x00100000u && k_region_state(p) && k_region_state(p + span - 1); }
+std::atomic<unsigned> anim_frame_calls{0};
+double anim_frame_ms = 0, anim_own_ms = 0, anim_first_ms = 0, anim_second_ms = 0, anim_rest_ms = 0; unsigned anim_rest_n = 0;
+// after the slot's terrain model was made (the slot's heap current, as the game's constructor has its own): count what the area's and the game's material animations bind to the model
+// and (mode 2) bind them as MapField's constructor does; the slit materials hidden as the game does
+void AnimLoad(const CPU& at, int i, const Area& a, uint32_t res, uint32_t mres, uint32_t model) {
+    if (!AnimMode() || !AnimCodeOk() || !res || !model) return;
+    const bool on = AnimMode() == 2;
+    const uint32_t n = rd32(res + 0xD4), data = rd32(res + 0xDC);
+    uint32_t chk0 = 0, chk1 = 0;
+    if (AnimOkPtr(res + 0xD0)) { chk0 = rd32(res + 0xD0); if (AnimOkPtr(chk0)) chk1 = rd32(chk0); }
+    const bool listok = n == 0 || (n <= 512 && AnimOkPtr(data, n * 4));
+    // own: the area resource's list
+    std::vector<uint32_t> own;
+    if (listok) for (uint32_t k = 0; k < n; k++) {
+        const uint32_t an = rd32(data + k * 4);
+        if (!AnimOkPtr(an, 8)) continue;
+        const uint32_t d = rd32(an);
+        if (!AnimOkPtr(d, 8) || g_mem[d + 5] != 1) continue;
+        if (Call(at, kAnCanBind, an, model) != 0) own.push_back(an);
+    }
+    // shared: the global manager's resource
+    const uint32_t mgrp = rd32(Rel(0x004D28A8u)), mgr = AnimOkPtr(mgrp) ? rd32(mgrp) : 0;
+    const uint32_t sres = AnimOkPtr(mgr + 0x7728, 4) ? rd32(mgr + 0x7728) : 0;
+    const uint32_t sn = AnimOkPtr(sres + 0xD4) ? rd32(sres + 0xD4) : 0, sdata = AnimOkPtr(sres + 0xDC) ? rd32(sres + 0xDC) : 0;
+    std::vector<uint32_t> shared;
+    if (sres && sn <= 1024 && AnimOkPtr(sdata, sn * 4 + 4)) for (uint32_t k = 0; k < sn; k++) {
+        const uint32_t an = rd32(sdata + k * 4);
+        if (!AnimOkPtr(an, 8)) continue;
+        const uint32_t d = rd32(an);
+        if (!AnimOkPtr(d, 8) || g_mem[d + 5] != 1) continue;
+        if (Call(at, kAnCanBind, an, model) != 0) shared.push_back(an);
+    }
+    // slit materials: the model's material names
+    const uint32_t nmat = AnimOkPtr(model + 0x5C) ? rd32(model + 0x5C) : 0;
+    const uint32_t pre = rd32(Rel(0x004D1BCCu)), lon = rd32(Rel(0x004D1BD8u)), loff = rd32(Rel(0x004D1BDCu));
+    unsigned slit_on = 0, slit_off = 0;
+    if (nmat <= 512 && AnimOkPtr(pre, 5) && std::memcmp(g_mem + pre, "slit_", 5) == 0 && AnimOkPtr(lon, 2) && AnimOkPtr(loff, 3)) for (uint32_t m = 0; m < nmat; m++) {
+        const uint32_t nm = Call(at, kAnMatName, model, m);
+        if (!AnimOkPtr(nm, 8) || std::memcmp(g_mem + nm, g_mem + pre, 5) != 0) continue;
+        if (std::memcmp(g_mem + nm + 5, g_mem + lon, 2) == 0) slit_on++;
+        else if (std::memcmp(g_mem + nm + 5, g_mem + loff, 3) == 0) slit_off++;
+    }
+    const uint32_t smgrp = rd32(Rel(0x004D28B8u)), smgr = AnimOkPtr(smgrp) ? rd32(smgrp) : 0;
+    const int course = AnimOkPtr(smgr + 0x18) ? g_mem[smgr + 0x18] : -1;
+    const bool gate = course == 0 || course == 2 || course == 4;
+    const unsigned tcount = AnimOkPtr(mgr + 0x7730) ? rd32(mgr + 0x7730) : 0, tcap = AnimOkPtr(mgr + 0x7734) ? rd32(mgr + 0x7734) : 0;
+    std::fprintf(stderr, "albw: neighbours: anim %s slot %d: res+0xD4=%u own=%zu shared=%zu slit=%u (on %u, off %u); res+0xD0 -> %08x -> %08x, model resource %08x: %s; global list %u, entry table %u of %u; course byte %d (gate %s, scene manager == %08x: %s); model+0x30 = %d; mode %s\n",
+                 a.archive.c_str(), i, n, own.size(), shared.size(), slit_on + slit_off, slit_on, slit_off, AnimOkPtr(res + 0xD0) ? res + 0xD0 : 0u, chk0, mres, chk1 == mres ? "equal" : "NOT EQUAL", sn, tcount, tcap,
+                 course, gate ? "open" : "closed", smgr, smgr == rd32(kSceneMgr) ? "the same as the scene manager" : "NOT the scene manager", AnimOkPtr(model + 0x30) ? g_mem[model + 0x30] : -1, on ? "bind" : "log only");
+    if (on && (rd32(Rel(0x004D28ACu)) != 0x3F800000u || rd32(Rel(0x004D28B0u)) != 0u || rd32(Rel(0x004D28B4u)) != 0xBF800000u || !mgr)) { std::fprintf(stderr, "albw: neighbours: anim: the play block's literals are not as in the USA code (%08x %08x %08x, manager %08x): nothing bound\n", rd32(Rel(0x004D28ACu)), rd32(Rel(0x004D28B0u)), rd32(Rel(0x004D28B4u)), mgr); return; }
+    if (!on || !listok) return;
+    // the play block 0016898C reads (words: [0] count 1, [1] 3, [2] -> [3], [3] the entry: id 0, [4] 0x4D2888, [5] 0x4D2884, [6] 0x4D288C, [7] 0x4D2884, [8] byte 0xFF, [0x15] 10, [0x16] 0)
+    const uint32_t play = kScratch + 0xA00u;   // (the scratch's tail: the strings and the create argument end well below 0x400)
+    unsigned made = 0, skipped = 0;
+    for (const uint32_t an : own) {
+        std::memset(g_mem + play, 0, 0x80);
+        wr32(play + 0x00, 1); wr32(play + 0x04, 3); wr32(play + 0x08, play + 0x0C); wr32(play + 0x0C, 0);
+        wr32(play + 0x10, rd32(Rel(0x004D28B0u))); wr32(play + 0x14, rd32(Rel(0x004D28ACu))); wr32(play + 0x18, rd32(Rel(0x004D28B4u))); wr32(play + 0x1C, rd32(Rel(0x004D28ACu)));
+        wr32(play + 0x20, 0xFF); wr32(play + 0x54, 10); wr32(play + 0x58, 0);
+        uint32_t o = Call(at, kAnObjNew, 0xA8);
+        if (!o) { skipped++; continue; }
+        o = Call(at, kAnCtor, o, 1, 0, 1);
+        if (!o) { skipped++; continue; }
+        Call(at, kAnSetAnim, o, 0, an);
+        Call(at, kAnBind, o, 0xFFFFFFFFu, 0xFFFFFFFFu, model);
+        Call(at, kAnPlay, o, play);
+        if (!AnimAdd(o, i, kAnimOwn)) { std::fprintf(stderr, "albw: neighbours: anim: the animation table is full: an animator of slot %d is not advanced\n", i); skipped++; continue; }
+        made++;
+    }
+    unsigned sh = 0;
+    for (const uint32_t an : shared) {
+        uint32_t e = 0;
+        for (uint32_t k = 0; k < tcount && AnimOkPtr(mgr + 0x7738) && AnimOkPtr(rd32(mgr + 0x7738), 0x1C); k++) { const uint32_t p = rd32(mgr + 0x7738) + k * 0x1C; if (rd32(p) == an) { e = p; break; } }
+        if (!e) {
+            const unsigned cnt = rd32(mgr + 0x7730), cap = rd32(mgr + 0x7734);
+            if (cnt >= cap) { std::fprintf(stderr, "albw: neighbours: anim: the game's entry table is full (%u of %u): the shared animation %08x is not bound for slot %d\n", cnt, cap, an, i); skipped++; continue; }   // (the game would write through the null 004AD670 returns)
+            e = Call(at, kAnEntry, mgr, an);
+        }
+        if (!e) { skipped++; continue; }
+        if (!AnimAdd(e, i, kAnimShared)) { std::fprintf(stderr, "albw: neighbours: anim: the animation table is full: a shared animation of slot %d is not advanced\n", i); skipped++; continue; }
+        sh++;
+    }
+    if (gate && slit_on + slit_off) {
+        const uint32_t vis0 = rd32(model + 0x28);
+        unsigned before_bits[3] = {2, 2, 2}; int nb = 0;   // (the slit materials' bits before the call)
+        for (uint32_t m = 0; m < nmat && m < 512 && nb < 3; m++) {
+            const uint32_t nm = Call(at, kAnMatName, model, m), mat = AnimOkPtr(rd32(model + 0x64) + m * 4) ? rd32(rd32(model + 0x64) + m * 4) : 0;
+            if (!AnimOkPtr(nm, 8) || std::memcmp(g_mem + nm, "slit_", 5) != 0 || !AnimOkPtr(mat + 0x90) || !AnimOkPtr(rd32(mat + 0x90), 6)) continue;
+            const unsigned node = g_mem[rd32(mat + 0x90) + 4] | g_mem[rd32(mat + 0x90) + 5] << 8;
+            before_bits[nb++] = AnimOkPtr(vis0 + node / 8) ? (g_mem[vis0 + node / 8] >> (node & 7)) & 1 : 3;
+        }
+        Call(at, kAnSlit, model);
+        std::fprintf(stderr, "albw: neighbours: anim %s slot %d: slit materials' visibility bits before the call: %u %u %u\n", a.archive.c_str(), i, before_bits[0], before_bits[1], before_bits[2]);
+        std::fprintf(stderr, "albw: neighbours: anim %s slot %d: slit flag byte (*0x709C38) %d, model+0x28 %08x -> %08x\n", a.archive.c_str(), i, g_mem[Rel(0x00709C38u)], vis0, rd32(model + 0x28));
+        if (dbg > 0) {   // (the visibility bit of each mesh node of the slit materials, ours and the game's own terrain model's of the same area when it is found)
+            bool gf = false; uint32_t gm = 0; LightSetBaseFor(a, &gf, &gm);
+            const uint32_t gvis = gf && AnimOkPtr(gm + 0x28) ? rd32(gm + 0x28) : 0, ovis = rd32(model + 0x28);
+            auto bit = [](uint32_t v, unsigned node) { return AnimOkPtr(v + node / 8) ? (g_mem[v + node / 8] >> (node & 7)) & 1 : -1; };
+            int diffs = 0, shown = 0;
+            for (uint32_t m = 0; m < nmat && m < 512; m++) {
+                const uint32_t mat = AnimOkPtr(rd32(model + 0x64) + m * 4) ? rd32(rd32(model + 0x64) + m * 4) : 0;
+                if (!AnimOkPtr(mat + 0x90) || !AnimOkPtr(rd32(mat + 0x90), 6)) continue;
+                const unsigned node = g_mem[rd32(mat + 0x90) + 4] | g_mem[rd32(mat + 0x90) + 5] << 8;
+                const int o = bit(ovis, node), g = gvis ? bit(gvis, node) : -2;
+                if (g != -2 && o != g) diffs++;
+                const uint32_t nm = Call(at, kAnMatName, model, m);
+                if (AnimOkPtr(nm, 8) && ((std::memcmp(g_mem + nm, "slit_", 5) == 0) || (g != -2 && o != g)) && shown++ < 12) std::fprintf(stderr, "albw: neighbours: anim slit material %u '%.8s' node %u: ours %d, the game's own model %d\n", m, g_mem + nm, node, o, g);
+            }
+            std::fprintf(stderr, "albw: neighbours: anim %s slot %d: game terrain model %08x (found %d): %d materials' visibility bits differ from ours\n", a.archive.c_str(), i, gm, gf ? 1 : 0, diffs);
+        }
+    }
+    // as the constructor ends: each own animator advanced and applied once, each shared entry applied
+    const uint8_t live = g_mem[model + 0x30];
+    for (uint32_t k = 0; k < kAnimMax; k++) {
+        if (AnimSlot(k) != static_cast<uint32_t>(i + 1)) continue;
+        if (AnimType(k) == kAnimOwn) { Call(at, kAnAdvance, AnimPtr(k), 0, 0, 0); if (live) Call(at, kAnApply, AnimPtr(k), model, 0); }
+        else if (live) Call(at, kAnShared, AnimPtr(k), model);
+    }
+    std::fprintf(stderr, "albw: neighbours: anim %s slot %d: %u own animators, %u shared entries bound, %u skipped, slit %s\n", a.archive.c_str(), i, made, sh, skipped, gate && slit_on + slit_off ? "hidden/shown (004D18B4)" : "untouched");
+}
+// every frame: what the game's per-frame method does for its own terrain model: own animators advanced and applied, shared entries applied (only while model+0x30 is set)
+void AnimFrame(const CPU& at) {
+    if (AnimMode() != 2 || !AnimCodeOk()) return;
+    // PWR_ALBW_NEIGHBOUR_ANIM_EVERY=<n> (default 1: as the game): everything is applied every n-th frame only (the shared entries run on the game's global frame; each own animator is advanced n times at once, so
+    // the speed stays); measured: the first two game calls of a frame cost ~5 ms together (cause not found), the rest ~5-8 us each, so the cost goes by the frames in which anything is applied
+    static const unsigned every = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_ANIM_EVERY"); const unsigned v = e ? static_cast<unsigned>(std::max(1, std::atoi(e))) : 1u; if (v > 1) std::fprintf(stderr, "albw: neighbours: anim: the shared entries are applied every %u frames\n", v); return v; }();
+    if (frame_no % every != 0) return;
+    const bool shared_now = true;
+    // PWR_ALBW_NEIGHBOUR_ANIM_RADIUS=<units> (default 0: every copy): only the copies whose square is within that many units of Link are animated (each own animator costs ~1 ms interpreted)
+    static const float radius = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_ANIM_RADIUS"); const float v = e ? static_cast<float>(std::atof(e)) : 0.f; if (v > 0.f) std::fprintf(stderr, "albw: neighbours: anim: only the copies within %.0f units of Link are animated\n", v); return v; }();
+    float lx = 0.f, lz = 0.f; bool have_link = false;
+    if (radius > 0.f && areas_state.load() == 2) {
+        const uint32_t pd = rd32(kPlayerData), ppos = pd >= 0x00100000u && k_region_state(pd) ? rd32(pd + 0x1C) : 0;
+        if (ppos >= 0x00100000u && k_region_state(ppos + 8)) { std::memcpy(&lx, g_mem + ppos, 4); std::memcpy(&lz, g_mem + ppos + 8, 4); have_link = true; }
+    }
+    const double t0 = Ms();
+    double t_own = 0;
+    unsigned n_own = 0, n_sh = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) t_own = Ms() - t0;
+        if (pass == 1 && !shared_now) break;
+        for (uint32_t k = 0; k < kAnimMax; k++) {
+            const uint32_t sl = AnimSlot(k);
+            if (!sl || AnimType(k) != (pass == 0 ? kAnimOwn : kAnimShared)) continue;
+            const SlotRec s = ReadSlot(static_cast<int>(sl) - 1);
+            const uint32_t p = AnimPtr(k);
+            if (s.area < 0 || !s.model || !AnimOkPtr(s.model + 0x30) || !AnimOkPtr(p)) continue;
+            if (have_link && s.area < static_cast<int>(areas.size())) {   // (no areas_lock: the list stays as it is once read, as in SlotFree)
+                const Area& ar = areas[s.area];
+                const float dx = std::max(std::fabs(lx - ar.x) - ar.hx, 0.f), dz = std::max(std::fabs(lz - ar.z) - ar.hz, 0.f);
+                if (dx * dx + dz * dz > radius * radius) continue;
+            }
+            const bool live = g_mem[s.model + 0x30] != 0;
+            const double tc = Ms();
+            if (pass == 0) { for (unsigned r = 0; r < every; r++) Call(at, kAnAdvance, p, 0, 0, 0); if (live) Call(at, kAnApply, p, s.model, 0); n_own++; }
+            else if (live) { Call(at, kAnShared, p, s.model); n_sh++; }
+            { const unsigned k_n = n_own + n_sh; const double dt = Ms() - tc; if (k_n == 1) anim_first_ms += dt; else if (k_n == 2) anim_second_ms += dt; else { anim_rest_ms += dt; anim_rest_n++; } }
+        }
+    }
+    const double t1 = Ms() - t0;
+    anim_frame_ms += t1; anim_own_ms += t_own;
+    const unsigned c = ++anim_frame_calls;
+    if (c % 600 == 0) { /* the last 600 frames; the sums are reset */ std::fprintf(stderr, "albw: neighbours: anim frame %u: %u own animators, %u shared entries applied this frame (every %u), %.3f ms a frame on average over the last %u frames, of it %.3f ms the own animators, %.3f ms the first call of a frame\n", frame_no, n_own, n_sh, every, anim_frame_ms / 600, 600u, anim_own_ms / 600, anim_first_ms / 600); std::fprintf(stderr, "albw: neighbours: anim calls: second call of a frame %.3f ms, the others %.4f ms each (%u)\n", anim_second_ms / 600, anim_rest_n ? anim_rest_ms / anim_rest_n : 0.0, anim_rest_n); anim_frame_ms = anim_own_ms = anim_first_ms = anim_second_ms = anim_rest_ms = 0; anim_rest_n = 0; }
 }
 
 bool SlotLoad(const CPU& at, int i, uint32_t base, uint32_t size, int ai, const Area& a, const Prepared& p) {
@@ -966,7 +1473,8 @@ bool SlotLoad(const CPU& at, int i, uint32_t base, uint32_t size, int ai, const 
     const double t1 = Ms();
     if (n + 0x40000u > size) { std::fprintf(stderr, "albw: neighbours: %s's terrain (%u bytes) does not fit a slot\n", a.archive.c_str(), n); return false; }
     uint32_t scratch = kScratch;
-    if (dbg > 0) std::memset(g_mem + base, 0, size);   // (so the heap's use can be measured below)
+    if (dbg > 0 || ObjOn()) std::memset(g_mem + base, 0, size);   // (so the heap's use can be measured below; OBJ2: and the objects' fit checked)
+    ObjForget(i);   // (OBJ2: nothing of an earlier use of the slot's number stays in the table)
     const uint32_t heap = Call(at, kExpHeapCreate, base, size, PutString(scratch, "NeighbourTerrain"), 0);
     if (!heap) return false;
     if (dbg > 0) for (size_t k = freed_ranges.size(); k-- > 0; ) {   // (instrumentation: a freed range taken again)
@@ -982,7 +1490,7 @@ bool SlotLoad(const CPU& at, int i, uint32_t base, uint32_t size, int ai, const 
     const uint32_t prev = Call(at, kSetCurrentHeap, mgr, heap);
     const uint32_t data = Call(at, kNew, n, heap, 0x80);
     const uint32_t res = data ? Call(at, kNewBchResource, 0, heap, 4) : 0;
-    uint32_t model = 0;
+    uint32_t model = 0, mres_an = 0;
     if (res) {
         std::memcpy(g_mem + data, bch.data(), n);
         SetTrees(i, data + p.trees, data + p.trees_end);
@@ -997,6 +1505,7 @@ bool SlotLoad(const CPU& at, int i, uint32_t base, uint32_t size, int ai, const 
         Call(at, kBchSetUp, res, heap);
         if (VramLogOn()) { BankLog("after our BCH set-up"); std::fprintf(stderr, "albw: neighbours: VRAMLOG set-up of %s done at frame %u\n", a.archive.c_str(), frame_no); }
         const uint32_t mres = Call(at, kModelResource, res, PutString(scratch, a.model));
+        mres_an = mres;
         if (mres) {   // the ModelCreateArg MapField builds
             const uint32_t arg = (scratch + 15) & ~15u;
             std::memset(g_mem + arg, 0, 64);
@@ -1010,6 +1519,17 @@ bool SlotLoad(const CPU& at, int i, uint32_t base, uint32_t size, int ai, const 
             g_mem[arg + 0x38] = 1;
             g_mem[arg + 0x39] = 0xC4;
             model = Call(at, kModelCreate, arg);
+            if (model && LightSetOn()) {
+                bool found = false; uint32_t gm = 0;
+                const int32_t gb = LightSetBaseFor(a, &found, &gm);   // (the one binding, shared with the objects below)
+                const int32_t before = static_cast<int32_t>(rd32(model + 0x15c));
+                const std::string w0 = LsWords(model);
+                LightSetBind(at, model, gb);
+                std::fprintf(stderr, "albw: neighbours: lightset %s model %08x +0x15c %d -> %d (game terrain +0x15c %d%s)\n", a.archive.c_str(), model, before,
+                             static_cast<int32_t>(rd32(model + 0x15c)), found ? gb : -1, found ? "" : ": game terrain not found yet, used 3");
+                (void)gm;
+                if (dbg > 0) std::fprintf(stderr, "albw: neighbours: lightset words of %08x: before%s, after%s\n", model, w0.c_str(), LsWords(model).c_str());
+            }
         }
     }
     if (model) {
@@ -1022,6 +1542,7 @@ bool SlotLoad(const CPU& at, int i, uint32_t base, uint32_t size, int ai, const 
         Call(at, kWorldMatrix, model);
         SnapTake(i, model);
         LogPalette(ai, a);
+        if (a.wood < 0 && AnimMode()) AnimLoad(at, i, a, res, mres_an, model);   // (ANIM2: off unless PWR_ALBW_NEIGHBOUR_ANIM is set; the slot's heap is current)
     }
     Call(at, kSetCurrentHeap, mgr, prev);
     uint32_t used_bytes = 0;
@@ -1179,6 +1700,92 @@ void RegLog(const char* why) {
     if (RegAvail(a, n, r)) std::fprintf(stderr, "albw: registry: %s (frame %u): count %u of room for %u, %u available (half with the fewest)\n", why, frame_no, n, r, a);
 }
 
+// ---- the game's per-frame draw-item array (H56b/H56c) ----
+// S = *0x70B960 (the render task). Its first draw array is a pointer array {count +0x1870, capacity +0x1874, data +0x1878} whose inline storage S+0x187C holds 512 item
+// pointers (S's constructor 0x132A20 via 0x10B3EC). The add 0x12F880 does `if (count < capacity) data[count++] = item;` and drops the item silently when it is full;
+// the frame's build 0x1312BC resets the count and adds every model's mesh element, then the walk 0x1309A4 -> 0x130160 sorts the array (0x48C428, in place) and draws
+// each item (0x170558 per sub-mesh). Our neighbour copies filled the 512 (who-total 513 in 35 of 36 captured frames) and the game's own late items (the terrain's
+// sub-meshes 10 and 11, actors) were dropped. PWR_ALBW_DRAW_CAP=<n> (default 2048 with VR neighbours on while VR stage 2/3 is active, else 0 = the game's 512; at most
+// 2048): at each entry of 0x1312BC, when the array is still the inline one (capacity 0x200, data S+0x187C), its items are copied to kDrawArea and the data pointer is
+// written FIRST, then the capacity (a walk never sees a capacity larger than the storage). Re-done after every new S (area change) and every state load (the array
+// is the inline one again). Switch 0 with a raised array in a loaded state: put back inline. The counters (drops, items offered, layer 2, GX list sizes) run always.
+// The area: the block's +0x7000..+0x9000 (8 KB = 2048 items). Block layout (all users in this file): +0..0x500 slot records, +0x800..0xC00 trees and ranges, +0x1000..
+// ~0x1400 the strings of PutString (kScratch: "NeighbourTerrain", the model's name, the ModelCreateArg: < 300 bytes), +0x9000..0x10000 the registry (kRegArea), +0x10000.. heaps.
+// The block is a region of the guest's memory (k_add_region), so a save state holds the buffer with the array that points into it.
+constexpr uint32_t kDrawArea = kBlock + 0x7000u, kDrawAreaMax = 2048u;
+static_assert(kDrawArea + kDrawAreaMax * 4u <= kBlock + 0x9000u, "the draw area ends where the registry's begins");
+constexpr uint32_t kInlineCap = 0x200u;
+// the entry words of the add (0x12F880) and of the build (0x1312BC): if they differ the cap is not raised (and no drop is counted)
+constexpr uint32_t kAddWord0 = 0xE92D4070u, kAddWord1 = 0xE1A05000u;   // (push {r4-r6, lr}; mov r5, r0: read from the running game, H56c)
+bool g_draw_hooks_ok = false;
+std::atomic<uint64_t> g_draw_drops{0};
+std::atomic<uint32_t> g_cmd_total{0}, g_cmd_peak_list{0};
+uint32_t g_draw_last_offered = 0, g_draw_last_cap = 0;
+int DrawWantEnv() { static const int v = [] { const char* e = std::getenv("PWR_ALBW_DRAW_CAP"); return e && *e ? std::atoi(e) : -1; }(); return v; }
+uint32_t DrawWant() {
+    static const bool vr_switch = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOURS_VR"); const char* f = std::getenv("PWR_ALBW_NEIGHBOURS"); return !(e && *e == '0') && !(f && *f == '0'); }();
+    const int env = DrawWantEnv();
+    if (env >= 0) return static_cast<uint32_t>(std::min<int>(env, static_cast<int>(kDrawAreaMax)));
+    return vr_switch && albw_vr2_on() ? kDrawAreaMax : 0u;
+}
+void DrawAddHook(CPU* c) {   // at each add 0x12F880 (r0 = S, r1 = the item): a refused one is counted
+    const uint32_t s = c->r[0];
+    if (s < 0x00100000u || !k_region_state(s + 0x1878)) return;
+    if (static_cast<int32_t>(rd32(s + 0x1870)) >= static_cast<int32_t>(rd32(s + 0x1874))) {
+        const uint64_t n = g_draw_drops.fetch_add(1) + 1;
+        if (n == 1) std::fprintf(stderr, "albw: draw list: FIRST DROP (frame %u): count %u of capacity %u, the item %08x is not drawn\n", frame_no, rd32(s + 0x1870), rd32(s + 0x1874), c->r[1]);
+    }
+}
+void DrawBuildHook(CPU* c) {   // at each entry of 0x1312BC
+    const uint32_t S = rd32(Rel(0x0070B960u));
+    if (S < 0x00100000u || !k_region_state(S) || !k_region_state(S + 0x2090)) return;
+    static unsigned calls, raises, told_s;
+    static uint64_t drops_seen, drops_at_log;
+    static uint32_t max_items, max_l2, l2_cap, frame_total_peak, list_peak, items_seen;
+    const uint32_t arr = S + 0x1870u;
+    const uint32_t num = rd32(arr), cap = rd32(arr + 4), data = rd32(arr + 8);
+    if (c->r[0] != S && told_s++ < 3) std::fprintf(stderr, "albw: draw list: NOTE 0x1312BC's r0 %08x is not *0x70B960 %08x\n", c->r[0], S);
+    // the previous frame's array: the count it ended with plus what was refused since the last entry
+    const uint64_t dr = g_draw_drops.load();
+    const uint32_t offered = num + static_cast<uint32_t>(dr - drops_seen);
+    drops_seen = dr;
+    g_draw_last_offered = offered; g_draw_last_cap = cap;
+    if (offered > max_items) max_items = offered;
+    if (offered > 0) items_seen++;
+    { const uint32_t l2 = rd32(S + 0x207C), l2c = rd32(S + 0x2080); if (l2 <= 0x10000u && l2 > max_l2) max_l2 = l2; l2_cap = l2c; }
+    { const uint32_t t = g_cmd_total.exchange(0); if (t > frame_total_peak) frame_total_peak = t; const uint32_t p = g_cmd_peak_list.load(); if (p > list_peak) list_peak = p; }
+    if (++calls % 120 == 0) {
+        std::fprintf(stderr, "albw: draw list: max items %u (cap %u), drops %llu (%llu in the last 120 frames), layer2 max %u/%u, cmd buffer peak %u bytes in one GX list, %u bytes of lists in a frame / size not found (frame %u)\n",
+                     max_items, cap, static_cast<unsigned long long>(dr), static_cast<unsigned long long>(dr - drops_at_log), max_l2, l2_cap, list_peak, frame_total_peak, frame_no);
+        drops_at_log = dr; max_items = 0; max_l2 = 0; frame_total_peak = 0; list_peak = 0; g_cmd_peak_list.store(0);
+    }
+    const uint32_t want = DrawWant();
+    if (!g_draw_hooks_ok || num > cap || cap > 0x10000u) return;
+    if (want <= kInlineCap) {
+        // switch off with an array an earlier run left raised (a loaded state): back to the inline storage, the data pointer first, then the capacity
+        if (DrawWantEnv() == 0 && cap > kInlineCap && data == kDrawArea && num <= kInlineCap) {
+            std::memcpy(g_mem + S + 0x187Cu, g_mem + data, static_cast<size_t>(num) * 4);
+            wr32(arr + 8, S + 0x187Cu); wr32(arr + 4, kInlineCap);
+            std::fprintf(stderr, "albw: draw cap: %u -> 512 (PWR_ALBW_DRAW_CAP=0), moved %08x -> S+0x187C (%08x), %u in use (S %08x, frame %u)\n", cap, data, S + 0x187Cu, num, S, frame_no);
+        }
+        return;
+    }
+    if (cap != kInlineCap || data != S + 0x187Cu || !Ready()) return;
+    static bool proved;
+    if (!proved) {
+        proved = true;
+        bool zero = true;
+        for (uint32_t i = 0; i < kDrawAreaMax * 4u; i += 4) zero = zero && rd32(kDrawArea + i) == 0;
+        std::fprintf(stderr, "albw: draw cap: the buffer is the block's %08x..%08x (kBlock+0x7000, 8 KB: no other user of that range; registry at +0x9000, strings at +0x1000..); all zero before the first use: %s\n",
+                     kDrawArea, kDrawArea + kDrawAreaMax * 4u, zero ? "yes" : "NO");
+    }
+    std::memcpy(g_mem + kDrawArea, g_mem + data, static_cast<size_t>(num) * 4);
+    wr32(arr + 8, kDrawArea);
+    wr32(arr + 4, want);
+    raises++;
+    std::fprintf(stderr, "albw: draw cap: 512 -> %u, moved S+0x187C (%08x) -> %08x, %u in use (S %08x, raise %u, frame %u)\n", want, data, kDrawArea, num, S, raises, frame_no);
+}
+
 // ---- PWR_ALBW_NEIGHBOUR_LOD (H45): cheap level of detail for the neighbours' draws ----
 // The GX thread's cost is per index drawn (pica_sw_draw walks each draw's index buffer, the renderer gathers its vertices), ~1075 draws a frame with the
 // neighbours. A neighbour draw whose size on the screen is under PWR_ALBW_NEIGHBOUR_LOD_ANG (radians across, default 0.004: ~4 px at 1100 px/radian)
@@ -1196,6 +1803,814 @@ bool LodWanted() {
 float LodAng() { static const float v = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_LOD_ANG"); return e ? static_cast<float>(std::atof(e)) : .004f; }(); return v; }
 bool LodLogOn() { static const bool v = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_LODLOG"); return e && *e == '1'; }(); return v; }
 
+// ---- OBJ2: the Mass objects of the neighbour copies (PWR_ALBW_NEIGHBOUR_OBJECTS=1, default off; PWR_ALBW_NEIGHBOUR_OBJECTS_KINDS, _RADIUS, PWR_ALBW_OBJ_SWAP_TEST) ----
+// Look-only models made as the game makes its Mass units' (00237A7C:73-85 and its twins 00238858, 004D548C): ModelFactory::create with the 0014DF18 argument (+0x10 the model resource, +0x18 = 1,
+// +0x38 = 1 (read off the code: strb #1, [sp,#0x38]; the OBJ1 note's 0 is not there), +0x39 = 0xC4, the heaps 0 = the current one, which is the slot's), then flags |= 0x40000000, the matrix from the
+// stage's SRT, scale 1, 004CEAF0, and the model's virtual +0x10 (the layer byte +0x16a, bits 19.. of each sub-mesh's flags) = 0x24 (the terrain keeps the 0xC4 it was created with).
+// No actor, collision, cutting or drops; the GrassHole animation is not bound. The models are in the slot's heap, in the slot's records (table above), and go with the slot.
+// The lean (LEAN3): the profile's factor to model+0x134 (+0x138 = 1), 004CEAF0 called every frame for the leaning kinds; PWR_ALBW_NO_LEAN=1: no factor.
+bool NoLean();
+// the light-set base (+0x15c) the game's own Mass models carry: a scene model, not ours, flagged 0x4000000 (the 0023328C table: Mass models only), base 0..15; the last seen is kept (a copy far from
+// Link has no Mass model of the game's near it)
+int32_t GameMassBase(bool* found, uint32_t* game_model = nullptr) {
+    static int32_t last = 0;
+    bool f = false;
+    const uint32_t scene = rd32(Rel(0x0070B960u));
+    if (scene >= 0x00100000u && k_region_state(scene)) {
+        const uint32_t head = scene + 0x50;
+        uint32_t n = rd32(head + 4);
+        for (int guard = 0; n && n != head && guard < 100000 && !f; guard++) {
+            if (n < 0x00100000u || !k_region_state(n)) break;
+            const uint32_t model = n - 0x10;
+            n = rd32(n + 4);
+            if (!k_region_state(model + 0x170) || !(rd32(model + MFlags) & 0x4000000u)) continue;
+            const int32_t b = static_cast<int32_t>(rd32(model + 0x15c));
+            if (b < 0 || b > 15) continue;
+            bool ours = false;
+            for (uint32_t k = 0; k < kObjMax && !ours; k++) ours = ObjSlot(k) && ObjPtr(k) == model;
+            if (ours) continue;
+            last = b; f = true;
+            if (game_model) *game_model = model;
+        }
+    }
+    if (found) *found = f;
+    return last;
+}
+uint32_t SceneS() { const uint32_t S = rd32(Rel(0x0070B960u)); return S >= 0x00100000u && k_region_state(S) && k_region_state(S + 0x2090) ? S : 0; }
+// room in the render task's model array (S+0x5C: count, S+0x60: capacity 512, S+0x64 data, S+0x68 the free node, 001300D4): 0 when full
+uint32_t ModelRoom(uint32_t* count = nullptr, uint32_t* cap = nullptr) {
+    const uint32_t S = SceneS();
+    if (!S) return 0;
+    const uint32_t c = rd32(S + 0x5C), m = rd32(S + 0x60), head = rd32(S + 0x68);
+    if (count) *count = c;
+    if (cap) *cap = m;
+    return !head || c >= m ? 0u : m - c;
+}
+unsigned ObjMargin() { static const unsigned v = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_OBJECTS_MARGIN"); return e ? static_cast<unsigned>(std::max(0, std::atoi(e))) : 48u; }(); return v; }   // (model-array entries left for the game)
+uint32_t HeapUsedBytes(uint32_t base, uint32_t size) {   // (the heap was zeroed at its load: up to the last byte written)
+    uint32_t e = size & ~7u;
+    while (e >= 8) { uint64_t w; std::memcpy(&w, g_mem + base + e - 8, 8); if (w) break; e -= 8; }
+    return e;
+}
+std::atomic<unsigned> obj_lean_calls{0};
+double obj_lean_ms = 0;
+unsigned obj_told_models = 0;
+uint32_t obj_tried[64];   // (the slot stamp an attach was tried at: not again until the slot is made again)
+
+int ObjAttach(const CPU& at, int i, const Area& a) {
+    const SlotRec s = ReadSlot(i);
+    if (s.area < 0 || !s.heap || !s.size || a.wood >= 0 || a.mass.empty()) return -1;
+    if (ObjCountOf(i, nullptr, 1) > 0) return 0;
+    const std::shared_ptr<ObjData> d = ObjDataFor(a);
+    if (!d || d->kind.empty()) { std::fprintf(stderr, "albw: neighbour objects: %s slot %d: no model BCHs for its %zu Mass units\n", a.archive.c_str(), i, a.mass.size()); return 0; }
+    const double t0 = Ms();
+    const uint32_t mgr = rd32(kHeapMgr);
+    const uint32_t prev = Call(at, kSetCurrentHeap, mgr, s.heap);
+    bool found = false; uint32_t gm = 0;
+    const int32_t gb = LightSetOn() ? GameMassBase(&found, &gm) : 0;   // (the game's Mass models' base, not its terrain's: 0 in FieldLight27, the terrain 3/12/15)
+    const bool lean_on = !NoLean();
+    std::map<int, int> want, made;
+    for (const MassInst& m : a.mass) if (d->kind.count(m.id)) want[m.id]++;
+    int models = 0, res = 0, fails = 0, rotated = 0;
+    const char* stop = nullptr;
+    uint32_t used = HeapUsedBytes(s.base, s.size), data_first = 0;
+    const unsigned margin = ObjMargin();
+    for (const auto& [id, one] : d->kind) {
+        if (stop) break;
+        const ObjKind& kd = *KindOf(id);
+        const uint32_t n = static_cast<uint32_t>(one.bch.size());
+        if (used + n * 2 + 0x8000u > s.size) { stop = "slot heap full"; break; }
+        const uint32_t data = Call(at, kNew, n, s.heap, 0x80);
+        const uint32_t r = data ? Call(at, kNewBchResource, 0, s.heap, 4) : 0;
+        if (!r) { fails++; stop = "no resource"; break; }
+        if (!data_first) data_first = data;
+        std::memcpy(g_mem + data, one.bch.data(), n);
+        wr32(r + RData, data);
+        wr32(r + RSize, n);
+        wr32(r + RBufSize, n);
+        wr32(r + RFlags, rd32(r + RFlags) & ~1u);   // (the heap owns the bytes)
+        if (!ObjAdd(r, i, 0x8000u | static_cast<uint32_t>(id))) { VCall(at, r, 0x0C); stop = "objects' table full"; break; }
+        VCall(at, r, 0x18, data, n, s.heap);        // doCreate_
+        Call(at, kBchSetUp, r, s.heap);
+        uint32_t scratch = kScratch;
+        const uint32_t mres = Call(at, kModelResource, r, PutString(scratch, one.model));
+        if (!mres) { std::fprintf(stderr, "albw: neighbour objects: %s slot %d: kind %d (%s): the model '%s' was not found in its BCH\n", a.archive.c_str(), i, id, kd.name, one.model.c_str()); fails++; continue; }
+        res++;
+        const uint32_t arg = (scratch + 15) & ~15u;
+        uint32_t es = arg + 64;
+        const uint32_t empty = PutString(es, "");
+        for (const MassInst& m : a.mass) {
+            if (m.id != id) continue;
+            if ((made[id] & 7) == 0) { used = HeapUsedBytes(s.base, s.size); if (used + 0x14000u > s.size) { stop = "slot heap full"; break; } }
+            if (ModelRoom() <= margin) { stop = "model array S+0x5C full (margin kept for the game)"; break; }
+            std::memset(g_mem + arg, 0, 64);   // the argument 0014DF18 builds for a Mass unit
+            wr32(arg + 0x00, rd32(empty)); wr32(arg + 0x04, rd32(empty + 4));
+            wr32(arg + 0x08, rd32(empty)); wr32(arg + 0x0C, rd32(empty + 4));
+            wr32(arg + 0x10, mres);
+            wr32(arg + 0x18, kd.arg18);
+            g_mem[arg + 0x38] = 1;
+            g_mem[arg + 0x39] = 0xC4;
+            const uint32_t model = Call(at, kModelCreate, arg);
+            if (!model) { fails++; continue; }
+            if (!ObjAdd(model, i, static_cast<uint32_t>(id))) { VCall(at, model, 0); stop = "objects' table full"; break; }
+            wr32(model + MFlags, rd32(model + MFlags) | MFlagDirty);
+            const float ax = m.rx * 0.01745329252f, ay = m.ry * 0.01745329252f, az = m.rz * 0.01745329252f;
+            const float sa = std::sin(ax), ca = std::cos(ax), sb = std::sin(ay), cb = std::cos(ay), sc = std::sin(az), cc = std::cos(az);
+            const float mat[12] = {cb * cc, sa * sb * cc - ca * sc, ca * sb * cc + sa * sc, a.px + m.x,
+                                   cb * sc, sa * sb * sc + ca * cc, ca * sb * sc - sa * cc, a.py + m.y,
+                                   -sb, sa * cb, ca * cb, a.pz + m.z};
+            rotated += m.rx != 0.f || m.rz != 0.f;
+            std::memcpy(g_mem + model + MLocal, mat, sizeof mat);
+            wr32(model + MFlags, rd32(model + MFlags) | MFlagDirty);
+            const float one_f = 1.f;
+            std::memcpy(g_mem + model + 0x74, &one_f, 4); std::memcpy(g_mem + model + 0x78, &one_f, 4); std::memcpy(g_mem + model + 0x7C, &one_f, 4);
+            if (lean_on && kd.lean > 0.f) std::memcpy(g_mem + model + 0x134, &kd.lean, 4);   // (+0x138 stays 0.5, as the game's models have it)
+            if (LightSetOn()) LightSetBind(at, model, gb);
+            Call(at, kWorldMatrix, model);
+            if (kd.layer) VCall(at, model, 0x10, kd.layer);   // (the layer the game gives these models)
+            made[id]++; models++;
+            if (obj_told_models < 8) {
+                obj_told_models++;
+                const uint32_t fl = rd32(model + MFlags);
+                std::fprintf(stderr, "albw: neighbour objects: model %08x kind %d (%s) at %.2f %.2f %.2f: model-array node (+0x4C) %08x, registry index (+0x13c) %d, flags %08x (list-drawn table 0x2000000: %s, table 0023328C 0x4000000: %s), layer byte %02x, light base (+0x15c) %d, lean +0x134 %.2f\n",
+                             model, id, kd.name, mat[3], mat[7], mat[11], rd32(model + 0x4C), static_cast<int32_t>(rd32(model + 0x13c)), fl, fl & 0x2000000u ? "yes" : "no", fl & 0x4000000u ? "yes" : "no",
+                             g_mem[model + 0x16a], static_cast<int32_t>(rd32(model + 0x15c)), *reinterpret_cast<const float*>(g_mem + model + 0x134));
+            }
+        }
+    }
+    Call(at, kSetCurrentHeap, mgr, prev);
+    char kinds[256]; size_t kl = 0; kinds[0] = 0;
+    for (const auto& [id, w] : want) kl += static_cast<size_t>(std::snprintf(kinds + kl, sizeof kinds - kl, " %d:%d/%d", id, made[id], w));
+    uint32_t cnt = 0, cap = 0; ModelRoom(&cnt, &cap);
+    std::fprintf(stderr, "albw: neighbour objects: %s slot %d: %d/%zu models (%s ), %d resources, heap used %u KB of %u KB (terrain+objects), %d failed, %d rotated about x/z, %.1f ms, model array S+0x5C %u of %u%s%s\n", a.archive.c_str(), i, models, a.mass.size(),
+                 kinds + (kinds[0] == ' ' ? 1 : 0), res, (HeapUsedBytes(s.base, s.size) + 1023) >> 10, s.size >> 10, fails, rotated, Ms() - t0, cnt, cap, stop ? "; STOPPED: " : "", stop ? stop : "");
+    if (data_first && LightSetOn()) std::fprintf(stderr, "albw: neighbour objects: slot %d light base %d (%s)\n", i, gb, found ? "the game's own Mass models'" : "no game Mass model seen yet: 0");
+    return models;
+}
+// ---- OBJS2: the stage's TileTornados and Signboards (PWR_ALBW_NEIGHBOUR_OBJECTS_STATIC=1; default off) ----
+// Their light-set base is not the Mass objects' (LightType 1 against 0): it is read off the game's own model of the same kind, found by its place (the game's model at the stage's x, z of a static of
+// that kind), every 10 frames while the game has one. Until one is seen a copy's statics take the base of their slot's terrain model. The scan and the rebind are in LightSetRecheck.
+struct StatCell { float x, z; int id; };
+std::map<std::pair<int, int>, std::vector<StatCell>> stat_cells;
+bool stat_cells_built = false;
+std::map<int, int32_t> stat_base;   // kind id -> the base the game's own model of it carries (last seen)
+unsigned StatReserve() { static const unsigned v = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_OBJECTS_STATIC_RESERVE"); return e ? static_cast<unsigned>(std::max(0, std::atoi(e))) : 64u; }(); return v; }   // (model-array entries kept for the Mass objects)
+void StatBuildCells() {
+    if (stat_cells_built || areas_state.load() != 2) return;
+    stat_cells_built = true;
+    for (const Area& a : areas) for (const MassInst& m : a.stat) { const float x = a.px + m.x, z = a.pz + m.z; stat_cells[{static_cast<int>(std::floor(x / 2.f)), static_cast<int>(std::floor(z / 2.f))}].push_back({x, z, m.id}); }
+}
+int32_t StatBaseFor(int id, uint32_t terrain_model, bool* found) {
+    const auto it = stat_base.find(id);
+    if (found) *found = it != stat_base.end();
+    if (it != stat_base.end()) return it->second;
+    const int32_t t = terrain_model && k_region_state(terrain_model + 0x160) ? static_cast<int32_t>(rd32(terrain_model + 0x15c)) : 0;
+    return t >= 0 && t <= 15 ? t : 0;
+}
+// the kind (stage ID) of the static the stage puts at x, z (0 when none)
+int StatIdAt(float x, float z) {
+    const int cx = static_cast<int>(std::floor(x / 2.f)), cz = static_cast<int>(std::floor(z / 2.f));
+    for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++) {
+        const auto it = stat_cells.find({cx + dx, cz + dz});
+        if (it == stat_cells.end()) continue;
+        for (const StatCell& c : it->second) if (std::fabs(c.x - x) < 0.05f && std::fabs(c.z - z) < 0.05f) return c.id;
+    }
+    return 0;
+}
+// the game's own models in the scene list that stand where one of our statics does: their kind and base
+void StatBaseScan() {
+    StatBuildCells();
+    if (stat_cells.empty()) return;
+    const uint32_t scene = rd32(Rel(0x0070B960u));
+    if (scene < 0x00100000u || !k_region_state(scene)) return;
+    const uint32_t head = scene + 0x50;
+    uint32_t n = rd32(head + 4);
+    std::map<int, std::map<int32_t, int>> seen;
+    std::map<int, uint32_t> example;
+    for (int guard = 0; n && n != head && guard < 100000; guard++) {
+        if (n < 0x00100000u || !k_region_state(n)) break;
+        const uint32_t model = n - 0x10;
+        n = rd32(n + 4);
+        if (!k_region_state(model + 0x170)) continue;
+        float t[3];
+        std::memcpy(&t[0], g_mem + model + MLocal + 12, 4); std::memcpy(&t[1], g_mem + model + MLocal + 28, 4); std::memcpy(&t[2], g_mem + model + MLocal + 44, 4);
+        if (!(std::fabs(t[0]) < 1e5f) || !(std::fabs(t[2]) < 1e5f)) continue;
+        const int hit = StatIdAt(t[0], t[2]);
+        if (!hit) continue;
+        bool ours = false;
+        for (uint32_t k = 0; k < kObjMax && !ours; k++) ours = ObjSlot(k) && ObjPtr(k) == model;
+        for (int i = 0; i < kSlots && !ours; i++) ours = ReadSlot(i).area >= 0 && ReadSlot(i).model == model;
+        if (ours) continue;
+        const int32_t b = static_cast<int32_t>(rd32(model + 0x15c));
+        if (b < 0 || b > 15) continue;
+        seen[hit][b]++;
+        if (!example.count(hit)) example[hit] = model;
+    }
+    for (const auto& [id, hist] : seen) {
+        int32_t best = hist.begin()->first;
+        for (const auto& [b, c] : hist) if (c > hist.at(best)) best = b;
+        const auto it = stat_base.find(id);
+        if (it != stat_base.end() && it->second == best) continue;
+        std::string h;
+        for (const auto& [b, c] : hist) h += " base " + std::to_string(b) + ":" + std::to_string(c);
+        const uint32_t m = example[id];
+        std::fprintf(stderr, "albw: neighbour objects: static light base: the game's own %s models carry%s; used %d (was %d); example %08x layer %02x flags %08x frame %u\n", StatKindOf(id)->name, h.c_str(), best,
+                     it != stat_base.end() ? it->second : -1, m, g_mem[m + 0x16a], rd32(m + MFlags), frame_no);
+        stat_base[id] = best;
+    }
+}
+unsigned stat_told_models = 0;
+uint32_t stat_tried[64];   // (the slot stamp an attach was tried at)
+// the static models of the slot's area: as ObjAttach (the same create argument, matrix, flags, lean), one or two models per place (the Signboard has an upper and a lower), +0x18 / layer per kind
+int ObjAttachStatic(const CPU& at, int i, const Area& a) {
+    const SlotRec s = ReadSlot(i);
+    if (s.area < 0 || !s.heap || !s.size || a.wood >= 0 || a.stat.empty()) return -1;
+    if (ObjCountOf(i, nullptr, 2) > 0) return 0;
+    const std::shared_ptr<ObjData> d = ObjDataFor(a);
+    if (!d || d->stat.empty()) { std::fprintf(stderr, "albw: neighbour objects: static %s slot %d: no model BCHs for its %zu TileTornado/Signboard places\n", a.archive.c_str(), i, a.stat.size()); return 0; }
+    const double t0 = Ms();
+    const uint32_t mgr = rd32(kHeapMgr);
+    const uint32_t prev = Call(at, kSetCurrentHeap, mgr, s.heap);
+    const bool lean_on = !NoLean();
+    std::map<int, int> want, made;
+    int models = 0, res = 0, fails = 0, wanted = 0;
+    const char* stop = nullptr;
+    uint32_t used = HeapUsedBytes(s.base, s.size);
+    const unsigned margin = ObjMargin();
+    for (const auto& [id, one] : d->stat) {
+        if (stop) break;
+        const ObjKind& kd = *StatKindOf(id);
+        for (const MassInst& m : a.stat) if (m.id == id) want[id] += static_cast<int>(one.models.size());
+        wanted += want[id];
+        const uint32_t n = static_cast<uint32_t>(one.bch.size());
+        if (used + n * 2 + 0x8000u > s.size) { stop = "slot heap full"; break; }
+        const uint32_t data = Call(at, kNew, n, s.heap, 0x80);
+        const uint32_t r = data ? Call(at, kNewBchResource, 0, s.heap, 4) : 0;
+        if (!r) { fails++; stop = "no resource"; break; }
+        std::memcpy(g_mem + data, one.bch.data(), n);
+        wr32(r + RData, data);
+        wr32(r + RSize, n);
+        wr32(r + RBufSize, n);
+        wr32(r + RFlags, rd32(r + RFlags) & ~1u);   // (the heap owns the bytes)
+        if (!ObjAdd(r, i, 0x8000u | static_cast<uint32_t>(id))) { VCall(at, r, 0x0C); stop = "objects' table full"; break; }
+        VCall(at, r, 0x18, data, n, s.heap);        // doCreate_
+        Call(at, kBchSetUp, r, s.heap);
+        uint32_t scratch = kScratch;
+        std::vector<uint32_t> mres;
+        for (const std::string& nm : one.models) mres.push_back(Call(at, kModelResource, r, PutString(scratch, nm)));
+        bool all = true;
+        for (uint32_t mr : mres) all = all && mr;
+        if (!all) { std::fprintf(stderr, "albw: neighbour objects: static %s slot %d: kind %d (%s): a model was not found in its BCH\n", a.archive.c_str(), i, id, kd.name); fails++; continue; }
+        res++;
+        const uint32_t arg = (scratch + 15) & ~15u;
+        uint32_t es = arg + 64;
+        const uint32_t empty = PutString(es, "");
+        bool found = false;
+        const int32_t gb = LightSetOn() ? StatBaseFor(id, s.model, &found) : 0;
+        for (const MassInst& m : a.stat) {
+            if (m.id != id) continue;
+            if (stop) break;
+            for (size_t q = 0; q < mres.size(); q++) {
+                if ((made[id] & 7) == 0) { used = HeapUsedBytes(s.base, s.size); if (used + 0x14000u > s.size) { stop = "slot heap full"; break; } }
+                if (ModelRoom() <= margin) { stop = "model array S+0x5C full (margin kept for the game)"; break; }
+                std::memset(g_mem + arg, 0, 64);
+                wr32(arg + 0x00, rd32(empty)); wr32(arg + 0x04, rd32(empty + 4));
+                wr32(arg + 0x08, rd32(empty)); wr32(arg + 0x0C, rd32(empty + 4));
+                wr32(arg + 0x10, mres[q]);
+                wr32(arg + 0x18, kd.arg18);
+                g_mem[arg + 0x38] = 1;
+                g_mem[arg + 0x39] = 0xC4;
+                const uint32_t model = Call(at, kModelCreate, arg);
+                if (!model) { fails++; continue; }
+                if (!ObjAdd(model, i, static_cast<uint32_t>(id))) { VCall(at, model, 0); stop = "objects' table full"; break; }
+                const float ax = m.rx * 0.01745329252f, ay = m.ry * 0.01745329252f, az = m.rz * 0.01745329252f;
+                const float sa = std::sin(ax), ca = std::cos(ax), sb = std::sin(ay), cb = std::cos(ay), sc = std::sin(az), cc = std::cos(az);
+                const float mat[12] = {cb * cc, sa * sb * cc - ca * sc, ca * sb * cc + sa * sc, a.px + m.x,
+                                       cb * sc, sa * sb * sc + ca * cc, ca * sb * sc - sa * cc, a.py + m.y,
+                                       -sb, sa * cb, ca * cb, a.pz + m.z};
+                std::memcpy(g_mem + model + MLocal, mat, sizeof mat);
+                wr32(model + MFlags, rd32(model + MFlags) | MFlagDirty);
+                const float one_f = 1.f;
+                std::memcpy(g_mem + model + 0x74, &one_f, 4); std::memcpy(g_mem + model + 0x78, &one_f, 4); std::memcpy(g_mem + model + 0x7C, &one_f, 4);
+                if (lean_on && kd.lean > 0.f) std::memcpy(g_mem + model + 0x134, &kd.lean, 4);
+                if (LightSetOn()) LightSetBind(at, model, gb);
+                Call(at, kWorldMatrix, model);
+                if (kd.layer) VCall(at, model, 0x10, kd.layer);
+                made[id]++; models++;
+                if (stat_told_models < 6) {
+                    stat_told_models++;
+                    const uint32_t fl = rd32(model + MFlags);
+                    std::fprintf(stderr, "albw: neighbour objects: static model %08x kind %d (%s) part %zu at %.2f %.2f %.2f: model-array node (+0x4C) %08x, registry index (+0x13c) %d, flags %08x, layer byte %02x, light base (+0x15c) %d (%s), lean +0x134 %.2f\n",
+                                 model, id, kd.name, q, mat[3], mat[7], mat[11], rd32(model + 0x4C), static_cast<int32_t>(rd32(model + 0x13c)), fl, g_mem[model + 0x16a], static_cast<int32_t>(rd32(model + 0x15c)),
+                                 found ? "the game's own model's" : "no game model seen yet: the terrain's", *reinterpret_cast<const float*>(g_mem + model + 0x134));
+                }
+            }
+        }
+    }
+    Call(at, kSetCurrentHeap, mgr, prev);
+    char kinds[256]; size_t kl = 0; kinds[0] = 0;
+    for (const auto& [id, w] : want) kl += static_cast<size_t>(std::snprintf(kinds + kl, sizeof kinds - kl, " %s:%d", StatKindOf(id)->name, made[id]));
+    uint32_t cnt = 0, cap = 0; ModelRoom(&cnt, &cap);
+    std::fprintf(stderr, "albw: neighbour objects: static %s slot %d: %d/%d models (%s ), %d resources, heap used %u KB of %u KB (terrain+objects), %d failed, %.1f ms, model array S+0x5C %u of %u%s%s\n", a.archive.c_str(), i, models, wanted,
+                 kinds + (kinds[0] == ' ' ? 1 : 0), res, (HeapUsedBytes(s.base, s.size) + 1023) >> 10, s.size >> 10, fails, Ms() - t0, cnt, cap, stop ? "; STOPPED: " : "", stop ? stop : "");
+    return models;
+}
+void ObjDetach(const CPU& at, int i, const char* why) {
+    const SlotRec s = ReadSlot(i);
+    if (s.area < 0 || !s.heap || ObjCountOf(i) == 0) return;
+    const uint32_t mgr = rd32(kHeapMgr);
+    const uint32_t prev = Call(at, kSetCurrentHeap, mgr, s.heap);
+    int freed = 0;
+    ObjFreeEntries(at, i, &freed);
+    Call(at, kSetCurrentHeap, mgr, prev);
+    std::fprintf(stderr, "albw: neighbour objects: slot %d: %d object models freed (%s), heap high-water %u KB\n", i, freed, why, (HeapUsedBytes(s.base, s.size) + 1023) >> 10);
+}
+// each frame: the leaning kinds' matrix redone with the current camera (the game calls 004CEAF0 every frame for its Mass models)
+void ObjLeanFrame(const CPU& at) {
+    if (!ObjOn() || NoLean()) return;
+    // the lean depends on the manager's angle, axis and forward (S+0x2B80, +0x2B68, +0x2B74, as 0051E5F8/0051E8AC read them): redone only when they change (a call is ~100 us interpreted)
+    const uint32_t S = SceneS();
+    if (!S) return;
+    static uint32_t last[7]; static bool have;
+    uint32_t now[7] = {rd32(S + 0x2B80), rd32(S + 0x2B68), rd32(S + 0x2B6C), rd32(S + 0x2B70), rd32(S + 0x2B74), rd32(S + 0x2B78), rd32(S + 0x2B7C)};
+    static uint32_t last_attach_objs;
+    uint32_t nobj = 0;
+    for (uint32_t k = 0; k < kObjMax; k++) nobj += ObjSlot(k) != 0;
+    if (have && !std::memcmp(now, last, sizeof now) && nobj == last_attach_objs) return;
+    std::memcpy(last, now, sizeof now); have = true; last_attach_objs = nobj;
+    const double t0 = Ms();
+    unsigned n = 0;
+    for (uint32_t k = 0; k < kObjMax; k++) {
+        if (!ObjSlot(k) || (ObjType(k) & 0x8000)) continue;
+        const ObjKind* kd = AnyKindOf(static_cast<int>(ObjType(k)));
+        if (!kd || kd->lean <= 0.f || !ObjPtr(k)) continue;
+        Call(at, kWorldMatrix, ObjPtr(k));
+        n++;
+    }
+    obj_lean_calls += n;
+    obj_lean_ms += Ms() - t0;
+}
+// every 5 s: the game's own models in the scene list by layer byte (+0x16a) and light base (+0x15c): which base its Mass models (layer 0x24) bind, against our terrain's and objects'
+void ObjGameLog() {
+    if (!ObjOn() || frame_no % 300 != 0) return;
+    const uint32_t scene = rd32(Rel(0x0070B960u));
+    if (scene < 0x00100000u || !k_region_state(scene)) return;
+    const uint32_t head = scene + 0x50;
+    uint32_t n = rd32(head + 4);
+    std::map<std::pair<int, int>, int> hist;
+    std::map<std::pair<int, int>, uint32_t> first;
+    for (int guard = 0; n && n != head && guard < 100000; guard++) {
+        if (n < 0x00100000u || !k_region_state(n)) break;
+        const uint32_t model = n - 0x10;
+        n = rd32(n + 4);
+        if (!k_region_state(model + 0x170)) continue;
+        bool ours = false;
+        for (uint32_t k = 0; k < kObjMax && !ours; k++) ours = ObjSlot(k) && ObjPtr(k) == model;
+        for (int i = 0; i < kSlots && !ours; i++) ours = ReadSlot(i).area >= 0 && ReadSlot(i).model == model;
+        if (ours) continue;
+        const std::pair<int, int> key{g_mem[model + 0x16a], static_cast<int32_t>(rd32(model + 0x15c))};
+        if (!hist[key]++) first[key] = model;
+    }
+    std::fprintf(stderr, "albw: neighbour objects: the game's own scene models by (layer byte, light base +0x15c) at frame %u:", frame_no);
+    for (const auto& [key, c] : hist) std::fprintf(stderr, " (%02x,%d):%d", key.first, key.second, c);
+    std::fprintf(stderr, "\n");
+    static const unsigned gamelist_at = [] { const char* e = std::getenv("PWR_ALBW_OBJ_GAMELIST"); const int v = e ? std::atoi(e) : 0; return v > 1 ? static_cast<unsigned>(v) : 600u; }();   // (=1: frame 600; = a frame number: that one, a multiple of 300)
+    if (std::getenv("PWR_ALBW_OBJ_GAMELIST") && frame_no == gamelist_at) {
+        if (ObjStaticOn()) StatBuildCells();   // (a diagnostic: the game's layer 0x24 models by place, to tell which of our kinds each is)
+        uint32_t q = rd32(head + 4);
+        for (int guard = 0; q && q != head && guard < 100000; guard++) {
+            const uint32_t model = q - 0x10;
+            q = rd32(q + 4);
+            if (!k_region_state(model + 0x170)) continue;
+            float t[3], sc[3]; std::memcpy(&t[0], g_mem + model + MLocal + 12, 4); std::memcpy(&t[1], g_mem + model + MLocal + 28, 4); std::memcpy(&t[2], g_mem + model + MLocal + 44, 4);
+            const int sid = ObjStaticOn() && std::fabs(t[0]) < 1e5f && std::fabs(t[2]) < 1e5f ? StatIdAt(t[0], t[2]) : 0;   // (OBJS2: a model where the stage puts a TileTornado/Signboard: listed whatever its layer)
+            if (!sid && g_mem[model + 0x16a] != 0x24 && !(g_mem[model + 0x16a] == 0xC4 && rd32(model + 0x15c) == 0)) continue;
+            std::memcpy(sc, g_mem + model + 0x74, 12);
+            std::fprintf(stderr, "albw: neighbour objects: GAMELIST%s layer %02x %08x at %.2f %.2f %.2f scale %.2f lightbase %d flags %08x lean134 %.2f 138 %.2f words%s\n", sid == 303 ? " STATIC TileTornado" : sid == 120 ? " STATIC Signboard" : "", g_mem[model + 0x16a], model, t[0], t[1], t[2], sc[0], static_cast<int32_t>(rd32(model + 0x15c)), rd32(model + MFlags),
+                         *reinterpret_cast<const float*>(g_mem + model + 0x134), *reinterpret_cast<const float*>(g_mem + model + 0x138), LsWords(model).c_str());
+        }
+    }
+    for (const auto& [key, m] : first)
+        if (key.first == 0x24 || key.first == 0xC4) std::fprintf(stderr, "albw: neighbour objects:   example (%02x,%d) model %08x flags %08x light words%s\n", key.first, key.second, m, rd32(m + MFlags), LsWords(m).c_str());
+}
+// once a second: totals, and where the models are registered (model array, layer 2, the 0023328C table, the draw array)
+void ObjStatLog() {
+    ObjGameLog();
+    if (!ObjOn() || frame_no % 60 != 0) return;
+    std::map<int, int> by_kind; std::set<uint32_t> slots; int res = 0;
+    for (uint32_t k = 0; k < kObjMax; k++) { if (!ObjSlot(k)) continue; if (ObjType(k) & 0x8000) res++; else { by_kind[static_cast<int>(ObjType(k))]++; slots.insert(ObjSlot(k)); } }
+    if (by_kind.empty() && frame_no % 600 != 0) return;
+    char kinds[256]; size_t kl = 0; kinds[0] = 0; int total = 0;
+    for (const auto& [id, c] : by_kind) { kl += static_cast<size_t>(std::snprintf(kinds + kl, sizeof kinds - kl, " %d:%d", id, c)); total += c; }
+    uint32_t cnt = 0, cap = 0; ModelRoom(&cnt, &cap);
+    const uint32_t S = SceneS();
+    uint32_t G = 0; char t23[160] = "n/a";
+    if (RegWorld(G)) {
+        const uint32_t stride = rd32(Rel(0x0023336Cu));
+        size_t o = 0; t23[0] = 0;
+        for (int h = 0; h < 2; h++) {
+            const uint32_t base = G + static_cast<uint32_t>(h) * stride * 4u;
+            if (!k_region_state(base + 0x1624)) continue;
+            const uint32_t n = rd32(base + 0x161c), room = rd32(base + 0x1620), arr = rd32(base + 0x1624);
+            uint32_t used = 0;
+            if (n <= 4096 && arr >= 0x00100000u && k_region_state(arr + n * 0x38u)) for (uint32_t q = 0; q < n; q++) used += g_mem[arr + q * 0x38u + 0x34] != 0;
+            o += static_cast<size_t>(std::snprintf(t23 + o, sizeof t23 - o, "%shalf %d %u used of %u (count %u)", h ? "; " : "", h, used, room, n));
+        }
+    }
+    std::fprintf(stderr, "albw: neighbour objects: 1 s (frame %u): %d models (%s ) in %zu slots, %d resources; lean calls %u (%.2f ms); model array S+0x5C %u of %u, layer 2 S+0x207C %u of %u, table 0023328C: %s; draw array %u of %u, drops so far %llu\n",
+                 frame_no, total, kinds + (kinds[0] == ' ' ? 1 : 0), slots.size(), res, obj_lean_calls.exchange(0), obj_lean_ms, cnt, cap, S ? rd32(S + 0x207C) : 0u, S ? rd32(S + 0x2080) : 0u, t23,
+                 S ? rd32(S + 0x1870) : 0u, S ? rd32(S + 0x1874) : 0u, static_cast<unsigned long long>(g_draw_drops.load()));
+    obj_lean_ms = 0;
+}
+// ---- OBJRANK1: nearest area first (PWR_ALBW_NEIGHBOUR_OBJECTS_EVICT, default 1 with PWR_ALBW_NEIGHBOUR_OBJECTS=1; 0 = the earlier behaviour) ----
+// 1. A waiting (nearer) area makes room by detaching the objects of the FARTHEST attached areas, each farther than it by more than kEvictGap units, never a nearer or equal one, never the
+//    XOVER2 handover's area; only if the farther ones' models together make it fit; at most one such cycle per kEvictCool frames (no swapping back and forth).
+// 2. Link's position is read from the player data (pd+0x1C) the moment the game's scene is the new area, but for some frames it is still the previous room's (run 33b: 0.1 3.7 on leaving the house, the
+//    area being FieldLight11). It counts as known only when it lies within the game's current area's square (+ kKnownSlack); until then ObjManage returns before ranking.
+bool ObjEvictOn() { static const bool v = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_OBJECTS_EVICT"); const bool on = !(e && *e == '0');
+    std::fprintf(stderr, "albw: neighbour objects: PWR_ALBW_NEIGHBOUR_OBJECTS_EVICT=%d (1: a nearer area waiting for room detaches farther areas' objects; Link's position must lie in the game's area before ranking)\n", on ? 1 : 0); return on; }(); return v; }
+int HoAreaNow();   // (defined after XOVER2's state)
+int g_game_area = -1;   // (the areas[] index of the game's own current area, set by the caller each frame; -1 unknown)
+bool ObjLinkKnown(float lx, float lz) {
+    constexpr float kKnownSlack = 4.f;
+    static unsigned skipped; static bool told_skip;
+    const bool ok = g_game_area < 0 || g_game_area >= static_cast<int>(areas.size()) ||
+                    (std::fabs(lx - areas[g_game_area].x) <= areas[g_game_area].hx + kKnownSlack && std::fabs(lz - areas[g_game_area].z) <= areas[g_game_area].hz + kKnownSlack);
+    if (!ok) { skipped++; if (!told_skip) { told_skip = true; std::fprintf(stderr, "albw: neighbour objects: Link position %.1f %.1f is not in the game's area %s yet (frame %u): not ranking or attaching\n", lx, lz, areas[g_game_area].archive.c_str(), frame_no); } }
+    else if (told_skip) { told_skip = false; std::fprintf(stderr, "albw: neighbour objects: Link position %.1f %.1f is in the game's area now (frame %u, %u frames skipped): ranking from here\n", lx, lz, frame_no, skipped); skipped = 0; }
+    return ok;
+}
+uint32_t wait_need[64], stat_wait[64];   // (models an area waits for room for; 0 = not waiting. The statics' likewise)
+float g_link_x, g_link_z;
+bool ObjEvictFor(const CPU& at, int w, const Area& wa, float wd, uint32_t need) {
+    constexpr float kEvictGap = 8.f; constexpr unsigned kEvictCool = 30, kEvictWait = 60, kEvictSettle = 90;   // (a crossing makes room by itself within some frames: run e1 threw out 7 areas for 10 models that came back at once)
+    static unsigned last_evict = 0, wait_since[64];
+    if (!wait_need[w]) { wait_since[w] = frame_no; return false; }   // (first frame of waiting: the clock starts)
+    if (frame_no - wait_since[w] < kEvictWait) return false;
+    if (HoAreaNow() >= 0 || frame_no - area_change_frame < kEvictSettle) return false;   // (a crossing: the game's old area is still in the model array, room comes by itself)
+    if (frame_no - last_evict < kEvictCool && last_evict) return false;
+    // the attached areas farther than the waiting one by more than the gap, farthest first
+    const float R = ObjRadius(); (void)R;
+    std::vector<std::pair<float, int>> far_;
+    int total_far = 0;
+    for (int i = 0; i < kSlots; i++) {
+        if (i == w) continue;
+        const SlotRec s = ReadSlot(i);
+        if (s.area < 0 || s.area >= static_cast<int>(areas.size()) || s.area == HoAreaNow()) continue;
+        const int n = ObjCountOf(i, nullptr, 1) + ObjCountOf(i, nullptr, 2);
+        if (n <= 0) continue;
+        const Area& a = areas[s.area];
+        const float ox = std::max(std::fabs(a.x - g_link_x) - a.hx, 0.f), oz = std::max(std::fabs(a.z - g_link_z) - a.hz, 0.f), d = std::hypot(ox, oz);
+        if (d <= wd + kEvictGap) continue;
+        far_.push_back({d, i}); total_far += n;
+    }
+    if (far_.empty()) return false;
+    if (ModelRoom() + static_cast<uint32_t>(total_far) < need + ObjMargin()) return false;   // (even all of them would not make it fit: nothing is thrown away for nothing)
+    std::sort(far_.begin(), far_.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+    for (const auto& [d, i] : far_) {
+        if (ModelRoom() >= need + ObjMargin()) break;
+        const Area& fa = areas[ReadSlot(i).area];
+        std::fprintf(stderr, "albw: neighbour objects: %s (%.1f units) detached to make room for %s (%.1f units)\n", fa.archive.c_str(), d, wa.archive.c_str(), wd);
+        ObjDetach(at, i, "to make room for a nearer area");
+        obj_tried[i] = 0; wait_need[i] = 0; stat_tried[i] = 0; stat_wait[i] = 0;
+    }
+    last_evict = frame_no ? frame_no : 1;
+    return true;
+}
+// the neighbour copies near Link get their objects, those far lose them (areas_lock held, the areas list read). Nearest first, one slot a frame, all of an area or none:
+// the model array (512, S+0x5C) is the limit, and half an area's grass is worse than none; an area that did not fit waits until there is room (a slot freed)
+void ObjManage(const CPU& at, float lx, float lz) {
+    if (!ObjMgrOn()) return;
+    g_link_x = lx; g_link_z = lz;
+    if (ObjEvictOn() && !ObjLinkKnown(lx, lz)) return;   // (OBJRANK1: Link's position is not the new area's yet: nothing ranked or attached)
+    static bool told;
+    const float R = ObjRadius();
+    if (!told) { told = true; std::fprintf(stderr, "albw: neighbour objects: radius %.1f units from Link (PWR_ALBW_NEIGHBOUR_OBJECTS_RADIUS), model-array margin %u\n", R, ObjMargin()); }
+    static std::string told_set;
+    std::string set;
+    std::vector<std::pair<float, int>> want, wants;   // (wants: the slots whose statics are to come, OBJS2)
+    for (int i = 0; i < kSlots; i++) {
+        const SlotRec s = ReadSlot(i);
+        if (s.area < 0 || s.area >= static_cast<int>(areas.size())) { wait_need[i] = 0; stat_wait[i] = 0; continue; }
+        const Area& a = areas[s.area];
+        if (a.wood >= 0 || (a.mass.empty() && a.stat.empty())) continue;
+        const float ox = std::max(std::fabs(a.x - lx) - a.hx, 0.f), oz = std::max(std::fabs(a.z - lz) - a.hz, 0.f), d = std::hypot(ox, oz);
+        const bool has = ObjCountOf(i, nullptr, 1) > 0, has_stat = ObjCountOf(i, nullptr, 2) > 0;
+        if (has || has_stat) set += a.archive + " ";
+        if ((has || has_stat) && d > R * 1.25f + 8.f) { ObjDetach(at, i, "out of the radius"); obj_tried[i] = 0; wait_need[i] = 0; stat_tried[i] = 0; stat_wait[i] = 0; continue; }
+        if (d > R) continue;
+        if (!has && !a.mass.empty() && !(obj_tried[i] == slot_stamp[i].load() && !wait_need[i])) want.push_back({d, i});
+        if (!has_stat && !a.stat.empty() && stat_tried[i] != slot_stamp[i].load()) wants.push_back({d, i});
+    }
+    std::sort(want.begin(), want.end());
+    bool attached = false;
+    for (const auto& [d, i] : want) {
+        const SlotRec s = ReadSlot(i);
+        const Area& a = areas[s.area];
+        uint32_t need = 0;
+        for (const MassInst& m : a.mass) need += KindWanted(m.id);
+        if (ModelRoom() < need + ObjMargin() && ObjEvictOn() && ObjEvictFor(at, i, a, d, need)) {}   // (OBJRANK1: farther areas' objects went, room is there now)
+        if (ModelRoom() < need + ObjMargin()) {
+            if (wait_need[i] != need) { wait_need[i] = need; obj_tried[i] = slot_stamp[i].load(); std::fprintf(stderr, "albw: neighbour objects: %s slot %d (%.1f units from Link): its %u models do not fit the model array now (room %u, margin %u): it waits\n", a.archive.c_str(), i, d, need, ModelRoom(), ObjMargin()); }
+            continue;   // (a farther one with fewer models may still fit)
+        }
+        wait_need[i] = 0;
+        obj_tried[i] = slot_stamp[i].load();
+        ObjAttach(at, i, a);
+        if (set.find(a.archive + " ") == std::string::npos) set += a.archive + " ";
+        attached = true;
+        break;
+    }
+    // OBJS2: the statics come in a frame without a Mass attach, and only with the Mass objects' reserve left over
+    if (!attached && !wants.empty() && ObjStaticOn()) {
+        std::sort(wants.begin(), wants.end());
+        for (const auto& [d, i] : wants) {
+            const SlotRec s = ReadSlot(i);
+            const Area& a = areas[s.area];
+            uint32_t need = 0;
+            for (const MassInst& m : a.stat) need += m.id == 120 ? 2u : 1u;
+            if (ModelRoom() < need + ObjMargin() + StatReserve()) {
+                if (stat_wait[i] != need) { stat_wait[i] = need; std::fprintf(stderr, "albw: neighbour objects: static %s slot %d (%.1f units from Link): its %u models do not fit the model array now (room %u, margin %u + reserve %u): it waits\n", a.archive.c_str(), i, d, need, ModelRoom(), ObjMargin(), StatReserve()); }
+                continue;
+            }
+            stat_wait[i] = 0;
+            stat_tried[i] = slot_stamp[i].load();
+            ObjAttachStatic(at, i, a);
+            if (set.find(a.archive + " ") == std::string::npos) set += a.archive + " ";
+            break;
+        }
+    }
+    if (set != told_set) { told_set = set; std::fprintf(stderr, "albw: neighbour objects: areas with objects now (frame %u, Link %.1f %.1f): %s\n", frame_no, lx, lz, set.c_str()); }
+}
+
+// ---- PWR_ALBW_SWAP_TEST (SK-NB, 2026-12-22; a test, all off unless set) ----
+// Does our copy of an area's terrain look different from the game's own because of light 0's direction, or for another reason? With
+// PWR_ALBW_SWAP_TEST=1 and PWR_ALBW_SWAP_MODE=copy|copylight (game = no swap, the game's own terrain), a fresh copy of the CURRENT area's terrain is loaded at its own
+// place (SlotLoad, as a neighbour's, but uncut) once the area has been in play 90 frames; 45 frames later (the copy is then pushed behind the game's own, whose draws
+// pica.c noted: their light 0 direction regs 0x144/0x145 per mesh) the game's own terrain model of the area (list-drawn, flag 0x2000000, local translation = the area's
+// centre) gets +0x164 bit 0x1000, which the game's own draw-list build (0x1312BC) skips. PWR_ALBW_SWAP_LIGHT=1 (or mode copylight): pica.c writes the game's
+// 0x144/0x145 of the same mesh (same index count and first texture) into the copy's draws. Needs no PWR_ALBW_NEIGHBOURS. Use PWR_ALBW_NEIGHBOUR_PUSH=0 so the copy is not pushed back.
+struct SwapCfg { bool on = false, light = false; int mode = 0; };
+const SwapCfg& Swap() {
+    static const SwapCfg c = [] {
+        SwapCfg s;
+        const char* t = std::getenv("PWR_ALBW_SWAP_TEST"); const char* m = std::getenv("PWR_ALBW_SWAP_MODE"); const char* l = std::getenv("PWR_ALBW_SWAP_LIGHT");
+        if (t && *t == '1') {
+            s.mode = m && !std::strcmp(m, "game") ? 0 : m && !std::strcmp(m, "copylight") ? 2 : 1;
+            s.on = s.mode != 0;
+            s.light = s.on && (s.mode == 2 || (l && *l == '1'));
+            std::fprintf(stderr, "albw: swap test: PWR_ALBW_SWAP_TEST=1 mode %s: %s, light %s (PWR_ALBW_SWAP_MODE=game|copy|copylight, PWR_ALBW_SWAP_LIGHT=1)\n",
+                         s.mode == 0 ? "game" : s.mode == 2 ? "copylight" : "copy", s.on ? "our copy of the current area is made and the game's own terrain hidden" : "nothing changed", s.light ? "overridden by the game's" : "our copy's own");
+        }
+        return s;
+    }();
+    return c;
+}
+int swap_slot = -1, swap_ai = -1, swap_course = -9, swap_scene = -9;
+unsigned swap_loaded = 0, swap_retry = 0;
+std::set<uint32_t> swap_hidden_seen;
+unsigned SwapDelay() { static const unsigned v = [] { const char* e = std::getenv("PWR_ALBW_SWAP_DELAY"); return e ? static_cast<unsigned>(std::max(0, std::atoi(e))) : 45u; }(); return v; }   // (frames the game's own terrain stays after the copy is made; a test: both in one frame's lists)
+// the game's terrain model(s) of the area out of the draws: returns how many were hidden now (or already)
+int SwapHide(const Area& a, unsigned frame_log) {
+    const uint32_t scene = rd32(Rel(0x0070B960u));
+    if (scene < 0x00100000u || !k_region_state(scene)) return -1;
+    const uint32_t head = scene + 0x50;
+    uint32_t n = rd32(head + 4);
+    int hidden = 0, listed = 0, cand = 0;
+    char note[512] = ""; size_t nl = 0;
+    for (int guard = 0; n && n != head && guard < 100000; guard++) {
+        if (n < 0x00100000u || !k_region_state(n)) break;
+        const uint32_t model = n - 0x10;
+        n = rd32(n + 4);
+        listed++;
+        bool ours = false;
+        for (int i = 0; i < kSlots; i++) ours |= ReadSlot(i).model == model && ReadSlot(i).area >= 0;
+        if (ours || !k_region_state(model + MFlags)) continue;
+        const uint32_t fl = rd32(model + MFlags);
+        if (!(fl & 0x2000000u)) continue;
+        float t[3];
+        std::memcpy(&t[0], g_mem + model + MLocal + 12, 4); std::memcpy(&t[1], g_mem + model + MLocal + 28, 4); std::memcpy(&t[2], g_mem + model + MLocal + 44, 4);
+        cand++;
+        if (nl < sizeof note - 80) nl += static_cast<size_t>(std::snprintf(note + nl, sizeof note - nl, " [%08x fl %08x t %.1f %.1f %.1f]", model, fl, t[0], t[1], t[2]));
+        if (std::fabs(t[0] - a.x) > 2.f || std::fabs(t[2] - a.z) > 2.f) continue;
+        if (!(fl & 0x1000u)) wr32(model + MFlags, fl | 0x1000u);
+        hidden++;
+        { static unsigned toldw; if (toldw++ % 200 == 0) std::fprintf(stderr, "albw: swap test: game terrain %08x +0x15c %d +0x160 %08x light words%s (frame %u)\n", model, static_cast<int32_t>(rd32(model + 0x15c)), rd32(model + 0x160), LsWords(model).c_str(), frame_no); }
+        if (swap_hidden_seen.insert(model).second)
+            std::fprintf(stderr, "albw: swap test: HID the game's list-drawn model %08x of %s (flags %08x -> %08x, translation %.1f %.1f %.1f; the area's centre %.1f %.1f), frame %u\n", model, a.archive.c_str(), fl, rd32(model + MFlags), t[0], t[1], t[2], a.x, a.z, frame_no);
+    }
+    if (frame_log % 120 == 0) std::fprintf(stderr, "albw: swap test: frame %u: %d models in the scene list, %d list-drawn, %d of them hidden (bit 0x1000 set, skipped by 0x1312BC)%s%s\n", frame_no, listed, cand, hidden, hidden ? "" : "; candidates:", hidden ? "" : note);
+    return hidden;
+}
+void SwapFrame(const CPU& at) {
+    const SwapCfg& cfg = Swap();
+    if (!cfg.on || !Ready()) return;
+    const uint32_t sm = rd32(kSceneMgr);
+    const bool have = sm >= 0x00100000u && k_region_state(sm);
+    const int course = have ? static_cast<int8_t>(g_mem[sm + SmCourse]) : -1, scene = have ? static_cast<int32_t>(rd32(sm + SmScene)) : -1, pending = have ? static_cast<int8_t>(g_mem[sm + SmPending]) : 0;
+    static int last_c = -9, last_s = -9;
+    static unsigned stable_from = 0;
+    if (course != last_c || scene != last_s) { last_c = course; last_s = scene; stable_from = frame_no; }
+    const bool play = have && (course == 0 || course == 1) && pending == -1;
+    if (swap_slot >= 0 && ReadSlot(swap_slot).area != swap_ai) swap_slot = -1;   // (forgotten: a state loaded)
+    if (swap_slot >= 0 && (!play || course != swap_course || scene != swap_scene)) {
+        std::lock_guard<std::mutex> g(areas_lock);
+        std::fprintf(stderr, "albw: swap test: leaving %s%d: our copy freed (frame %u)\n", swap_course ? "FieldDark" : "FieldLight", swap_scene + 1, frame_no);
+        SlotFree(at, swap_slot, "swap test: the area changed");
+        swap_slot = -1; swap_hidden_seen.clear();
+    }
+    if (!play) return;
+    if (swap_slot < 0) {
+        if (frame_no - stable_from < 90 || frame_no < swap_retry) return;
+        if (areas_state.load() == 0 && !areas_state.exchange(1)) std::thread(ReadAreas).detach();
+        if (areas_state.load() != 2) return;
+        std::lock_guard<std::mutex> g(areas_lock);
+        int ai = -1;
+        for (int i = 0; i < static_cast<int>(areas.size()); i++) if (areas[i].course == course && areas[i].scene == scene && areas[i].wood < 0) ai = i;
+        if (ai < 0) { std::fprintf(stderr, "albw: swap test: %s%d is not in the area table: no copy\n", course ? "FieldDark" : "FieldLight", scene + 1); swap_retry = frame_no + 100000; return; }
+        uint32_t av, rc, rr;
+        if (RegAvail(av, rc, rr) && av < 4) { std::fprintf(stderr, "albw: swap test: model registry full (%u of %u): no copy\n", rc, rr); swap_retry = frame_no + 600; return; }
+        const Area& a = areas[ai];
+        Prepared p = ReadTerrain(a, true);
+        if (p.bch.empty()) { std::fprintf(stderr, "albw: swap test: %s: no terrain bytes\n", a.archive.c_str()); swap_retry = frame_no + 600; return; }
+        const uint32_t size = HeapSizeFor(static_cast<uint32_t>(p.bch.size()), a.objheap), base = AllocRange(size);
+        int free_i = -1;
+        for (int i = 0; i < kSlots && free_i < 0; i++) { const SlotRec s = ReadSlot(i); if (s.area < 0 && frame_no - s.freed_frame > 3 && !s.size) free_i = i; }
+        for (int i = 0; i < kSlots && free_i < 0 && std::getenv("PWR_ALBW_SWAP_REUSE"); i++) { const SlotRec s = ReadSlot(i); if (s.area < 0 && frame_no - s.freed_frame > 3) free_i = i; }   // (OBJS2, PWR_ALBW_SWAP_REUSE=1: a slot freed earlier by this test is used again, for the third copy of a run)
+        if (!base || free_i < 0) { std::fprintf(stderr, "albw: swap test: no range or slot for %s (heap wanted %u KB, range %08x, free slot %d, frame %u)\n", a.archive.c_str(), size >> 10, base, free_i, frame_no); swap_retry = frame_no + 600; return; }
+        if (!SlotLoad(at, free_i, base, size, ai, a, p)) { std::fprintf(stderr, "albw: swap test: %s did not load\n", a.archive.c_str()); swap_retry = frame_no + 600; return; }
+        swap_slot = free_i; swap_ai = ai; swap_course = course; swap_scene = scene; swap_loaded = frame_no; swap_hidden_seen.clear();
+        if (ObjSwapOn()) { ObjAttach(at, free_i, a); if (ObjStaticOn()) ObjAttachStatic(at, free_i, a); }   // (OBJ2: the copy's objects at their own places; pica.c skips the game's draws of the same meshes with the terrain's)
+        std::fprintf(stderr, "albw: swap test: LOADED a fresh uncut copy of %s (%s, %zu bytes) in slot %d at %.1f %.1f, frame %u; the game's own terrain is hidden 45 frames later\n", a.archive.c_str(), a.model.c_str(), p.bch.size(), free_i, a.x, a.z, frame_no);
+        return;
+    }
+    if (frame_no - swap_loaded >= SwapDelay()) {
+        std::lock_guard<std::mutex> g(areas_lock);
+        SwapHide(areas[swap_ai], frame_no - swap_loaded);
+    }
+}
+
+// ---- PWR_ALBW_NO_LEAN=1 (default off): the objects' and characters' backward lean at its source (LEAN3) ----
+// The game leans every model back by one global lean object, set each frame at 0x12FDD0 (r0 = the object, r1 = the camera's pitch): lean = maxLean * (pitch - lo) / (hi - lo)
+// with maxLean = the float at 0x70B970 (30 degrees as a binary angle, 0x4DAAAAAB; set by the static initialiser 0x5A5A6C), lo = 0x70B974, hi = 0x70B978; the angle goes to
+// object+0x2B80, its matrix to +0x2B84, the on flag is +0x2C18. With the switch on, the hook at the entry of 0x12FDD0 writes 0.0f over maxLean before every call (so a state that
+// brings 30 back is corrected at once), and logs the object's +0x2B80 / +0x2C18 once a second. Off: no hook, nothing written.
+bool NoLean() { static const bool v = [] { const char* e = std::getenv("PWR_ALBW_NO_LEAN"); return e && *e == '1'; }(); return v; }
+uint32_t lean_mgr = 0;
+void LeanHook(CPU* c) {
+    const uint32_t a = Rel(0x0070B970u);
+    static unsigned told;
+    const uint32_t before = rd32(a);
+    if (before != 0) {
+        wr32(a, 0);
+        if (told++ < 4) std::fprintf(stderr, "albw: no lean: maxLean word at %08x was %08x (%.1f as a float), now %08x (frame %u, lo %08x hi %08x, mgr %08x)\n", a, before, *reinterpret_cast<const float*>(&before), rd32(a), frame_no, rd32(a + 4), rd32(a + 8), c->r[0]);
+    }
+    lean_mgr = c->r[0];
+}
+void LeanLog() {
+    if (!NoLean() || frame_no % 60 != 0) return;
+    const uint32_t m = lean_mgr;
+    if (m < 0x00100000u || !k_region_state(m + 0x2C18)) { std::fprintf(stderr, "albw: no lean: frame %u: the lean object not seen yet (0x12FDD0 not called)\n", frame_no); return; }
+    std::fprintf(stderr, "albw: no lean: frame %u: lean object %08x +0x2B80 angle %08x, +0x2C18 flag %02x, maxLean word %08x (PWR_ALBW_NO_LEAN=1)\n", frame_no, m, rd32(m + 0x2B80), g_mem[m + 0x2C18], rd32(Rel(0x0070B970u)));
+}
+
+// The game gives its terrain its base some frames after the model is made (-1 at first, later 3, in one run 15), so the copies' base is re-checked every 10 frames:
+// a copy whose +0x15c differs from the game terrain's (when that is known) gets 004CE804 again. Logged at each change.
+void LightSetRecheck(const CPU& at) {
+    if (!LightSetOn() || frame_no % 10 != 0) return;
+    if (ObjStaticOn()) StatBaseScan();   // (OBJS2: the base of the game's own TileTornados and Signboards)
+    int32_t gb = 3; uint32_t gm = 0;
+    for (int i = 0; i < kSlots; i++) {
+        const SlotRec s = ReadSlot(i);
+        if (s.area < 0 || !s.model || !k_region_state(s.model + 0x160) || areas_state.load() != 2 || s.area >= static_cast<int>(areas.size())) continue;
+        if (!GameTerrainBase(&gb, &gm, areas[s.area].x, areas[s.area].z)) continue;
+        const int32_t cur = static_cast<int32_t>(rd32(s.model + 0x15c));
+        if (cur != gb) {
+            LightSetBind(at, s.model, gb);
+            std::fprintf(stderr, "albw: neighbours: lightset recheck slot %d model %08x +0x15c %d -> %d (game terrain %08x +0x15c %d, frame %u)\n", i, s.model, cur, static_cast<int32_t>(rd32(s.model + 0x15c)), gm, gb, frame_no);
+        }
+        int rebound = 0, rebound_stat = 0;   // (OBJ2: the slot's objects take the base of the game's own Mass models)
+        const int32_t mb = GameMassBase(nullptr);
+        for (uint32_t k = 0; k < kObjMax; k++) {
+            if (ObjSlot(k) != static_cast<uint32_t>(i + 1) || (ObjType(k) & 0x8000) || !ObjPtr(k)) continue;
+            const int tid = static_cast<int>(ObjType(k));
+            if (IsStatId(tid)) {   // (OBJS2: the statics take the base of the game's own model of their kind, once one has been seen)
+                const auto sb = stat_base.find(tid);
+                if (sb == stat_base.end() || static_cast<int32_t>(rd32(ObjPtr(k) + 0x15c)) == sb->second) continue;
+                LightSetBind(at, ObjPtr(k), sb->second);
+                rebound_stat++;
+                continue;
+            }
+            if (static_cast<int32_t>(rd32(ObjPtr(k) + 0x15c)) == mb) continue;
+            LightSetBind(at, ObjPtr(k), mb);
+            rebound++;
+        }
+        if (rebound) std::fprintf(stderr, "albw: neighbour objects: lightset recheck slot %d: %d object models -> base %d (frame %u)\n", i, rebound, mb, frame_no);
+        if (rebound_stat) std::fprintf(stderr, "albw: neighbour objects: lightset recheck slot %d: %d static models -> the game's own bases (frame %u)\n", i, rebound_stat, frame_no);
+    }
+}
+
+// the add 0x1300D4 (r0 = S, r1 = the model): on the first add of an S whose array is still the inline one (cap 512, data S+0x1070) the array is raised. Order (CAP2): the extra nodes linked onto the
+// free list head S+0x68 first, then the pointer array copied and S+0x64 written, the capacity S+0x60 LAST (an empty free list with count < cap makes the game store NULL and the sweep write address 0).
+constexpr uint32_t kModelAddWord0 = 0xE1A02000u, kModelAddWord1 = 0xE280005Cu;
+bool g_model_hook_ok = false;
+void ModelAddHook(CPU* c) {
+    const uint32_t want = ModelCapWant();
+    if (!want || !g_model_hook_ok) return;
+    const uint32_t S = c->r[0];
+    if (S < 0x00100000u || !k_region_state(S + 0x70) || S != rd32(Rel(0x0070B960u)) || !k_region_state(S + 0x1070)) return;
+    const uint32_t count = rd32(S + 0x5C), cap = rd32(S + 0x60), data = rd32(S + 0x64);
+    if (cap != 512u || data != S + 0x1070u || count > 512u) return;
+    static uint32_t told_slot_frame = ~0u;
+    for (int i = 0; i < kSlots; i++) {   // a loaded state with a slot in the reserved range: not raised
+        const SlotRec s = ReadSlot(i);
+        if (s.size && s.base + s.size > kModelTail) {
+            if (told_slot_frame != frame_no / 600) { told_slot_frame = frame_no / 600; std::fprintf(stderr, "albw: model cap: slot %d (%08x+%x) reaches into the reserved last 16 KB %08x: the array is NOT raised\n", i, s.base, s.size, kModelTail); }
+            return;
+        }
+    }
+    const uint32_t extra = want - 512u;
+    uint32_t head = rd32(S + 0x68);
+    for (uint32_t k = extra; k-- > 0; ) {   // node k -> node k+1 ... -> the old head
+        const uint32_t n = kModelNodes + k * 8u;
+        wr32(n, head); wr32(n + 4, 0);
+        head = n;
+    }
+    wr32(S + 0x68, head);
+    std::memcpy(g_mem + kModelPtrs, g_mem + data, static_cast<size_t>(count) * 4);
+    wr32(S + 0x64, kModelPtrs);
+    wr32(S + 0x60, want);
+    static unsigned raises;
+    std::fprintf(stderr, "albw: model cap: 512 -> %u, pointer array S+0x1070 (%08x) -> %08x, %u in use, %u extra nodes linked at %08x..%08x onto the free list (S %08x, raise %u, frame %u)\n", want, data, kModelPtrs, count, extra,
+                 kModelNodes, kModelNodes + extra * 8u, S, ++raises, frame_no);
+}
+void ModelCapLog() {   // once a second: the count against the cap
+    if (!ModelCapWant() || frame_no % 60 != 0) return;
+    uint32_t cnt = 0, cap = 0;
+    ModelRoom(&cnt, &cap);
+    std::fprintf(stderr, "albw: model cap: frame %u: %u models of cap %u (data %08x)\n", frame_no, cnt, cap, SceneS() ? rd32(SceneS() + 0x64) : 0u);
+}
+
+// ---- XOVER2: PWR_ALBW_NEIGHBOUR_HANDOVER=1 (default off) ----
+// When Link crosses into another area, our copy of the area just left is built at once (no LEFT_DELAY wait) but kept NOT DRAWN (model flag 0x1000 on its terrain and objects,
+// the bit the game's draw-list build 0x1312BC skips) until the game stops drawing that area: the end of its transition, 004EF004 (-> 004C4FF8 -> 004ECDE8 deleting the old
+// tag's actors, MapField included; USA addresses, donor albw-native decomp/ghidra_fallback + albw-decomp-ai, game facts). The hook on 004EF004 shows the copy at its entry (the deletion
+// is within that call, before the frame's draw); a copy not shown 120 frames after the crossing is shown anyway.
+bool HandoverOn() {
+    static const bool v = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_HANDOVER"); const bool on = e && *e && *e != '0';
+        if (on) std::fprintf(stderr, "albw: neighbours: PWR_ALBW_NEIGHBOUR_HANDOVER=1: the copy of the area just left is built at once and shown when the game's own old area is taken down (004EF004), LEFT_DELAY not used\n"); return on; }();
+    return v;
+}
+struct Handover { int area = -1; unsigned start = 0, built_at = 0; bool built = false; } ho;
+std::atomic<unsigned> ho_trigger_frame{0};
+int HoAreaNow() { return ho.area >= 0 ? ho.area : -1; }   // (OBJRANK1) the area of the handover being built or hidden
+unsigned ho_hidden_n = 0, ho_hidden_stat = 0;   // (OBJS2: what the last HoSetHidden touched: the models, and the statics among them)
+void HoSetHidden(int i, bool hide) {
+    const SlotRec s = ReadSlot(i);
+    ho_hidden_n = ho_hidden_stat = 0;
+    auto f = [&](uint32_t m) {
+        if (m < 0x00100000u || !k_region_state(m + MFlags)) return;
+        const uint32_t fl = rd32(m + MFlags);
+        wr32(m + MFlags, hide ? (fl | 0x1000u) : (fl & ~0x1000u));
+        ho_hidden_n++;
+    };
+    f(s.model);
+    for (uint32_t k = 0; k < kObjMax; k++) if (ObjSlot(k) == static_cast<uint32_t>(i + 1) && !(ObjType(k) & 0x8000) && ObjPtr(k)) { f(ObjPtr(k)); ho_hidden_stat += IsStatId(static_cast<int>(ObjType(k))); }
+}
+int HoSlot() { for (int i = 0; i < kSlots; i++) if (ho.area >= 0 && ReadSlot(i).area == ho.area) return i; return -1; }
+void HoShow(const char* trigger) {
+    const int slot = HoSlot();
+    if (slot >= 0) HoSetHidden(slot, false);
+    if (areas_state.load() == 2 && ho.area < static_cast<int>(areas.size()))
+        std::fprintf(stderr, "albw: neighbours: handover %s copy %s, shown frame %u (trigger %s; crossing frame %u)\n", areas[ho.area].archive.c_str(),
+                     ho.built ? ("built frame " + std::to_string(ho.built_at)).c_str() : "not built", frame_no, trigger, ho.start);
+    ho.area = -1; ho.built = false;
+}
+void OldAreaDeleteHook(CPU*) {   // 004EF004 entered: the end of the area transition
+    ho_trigger_frame = frame_no;
+    if (dbg > 0) std::fprintf(stderr, "albw: neighbours: handover: 004EF004 entered at frame %u (the game's area change was at frame %u, pending handover %s)\n", frame_no, area_change_frame, ho.area >= 0 ? "yes" : "no");
+    if (ho.area >= 0 && ho.built && frame_no >= ho.start) HoShow("004EF004 at its entry");
+}
+// each frame, after the loads and the objects: a built copy is hidden (objects attached later too); shown on the trigger or the timeout
+void HoStep() {
+    if (ho.area < 0) return;
+    const int slot = HoSlot();
+    const unsigned trig = ho_trigger_frame.load();
+    if (slot < 0) {
+        if (ho.built) { std::fprintf(stderr, "albw: neighbours: handover: the copy's slot was freed before it was shown (frame %u)\n", frame_no); ho.area = -1; ho.built = false; return; }
+        if (frame_no - ho.start > 120) { std::fprintf(stderr, "albw: neighbours: handover: the copy was not built within 120 frames of the crossing (frame %u)\n", frame_no); ho.area = -1; }
+        return;
+    }
+    if (!ho.built) { ho.built = true; ho.built_at = frame_no; }
+    if (trig && trig >= ho.start) { HoShow("004EF004 entered before the copy was built"); return; }
+    if (frame_no - ho.start > 120) { std::fprintf(stderr, "albw: neighbours: handover: 004EF004 did not fire within 120 frames of the crossing: shown anyway\n"); HoShow("timeout 120 frames"); return; }
+    HoSetHidden(slot, true);
+    if (ObjStaticOn()) {   // (OBJS2: say when the number of hidden models changes: the statics must be among them)
+        static unsigned last_n = ~0u, last_s = ~0u;
+        if (ho_hidden_n != last_n || ho_hidden_stat != last_s) { last_n = ho_hidden_n; last_s = ho_hidden_stat; std::fprintf(stderr, "albw: neighbours: handover: %u models of the copy hidden (flag 0x1000), %u of them static TileTornado/Signboard (frame %u)\n", ho_hidden_n, ho_hidden_stat, frame_no); }
+    }
+}
+
 void FrameHook(CPU* c) {
     frame_no++;
     albw_capture_frame(frame_no);   // H53 (capture.cpp; PWR_ALBW_CAPTURE=1, otherwise one flag test)
@@ -1203,6 +2618,11 @@ void FrameHook(CPU* c) {
     albw_coop_frame(c);   // (coop.cpp: the other players' swords and shields go before their area does)
     static const bool off = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOURS"); return e && *e == '0'; }();
     if (dbg < 0) dbg = std::getenv("PWR_ALBW_NEIGHBOUR_LOG") != nullptr;
+    LeanLog();
+    LightSetRecheck(*c);
+    ObjLeanFrame(*c);   // (OBJ2: nothing unless PWR_ALBW_NEIGHBOUR_OBJECTS=1 or PWR_ALBW_OBJ_SWAP_TEST=1)
+    ObjStatLog();
+    SwapFrame(*c);   // (PWR_ALBW_SWAP_TEST: nothing unless set; independent of PWR_ALBW_NEIGHBOURS)
     if (off || !Ready()) return;
     if (NoReuse()) {   // the ranges kept for the course are let go when the course is left (any other state of the game's scene), 4 frames after their areas were freed
         static int last_cur = -2; static bool reset_due = false;
@@ -1221,6 +2641,7 @@ void FrameHook(CPU* c) {
         if (loads != albw_state_loads()) { loads = albw_state_loads(); CheckAfterLoad(); } }
     const CPU at = *c;
     RegRaise(at);
+    AnimFrame(at);   // (ANIM2: nothing unless PWR_ALBW_NEIGHBOUR_ANIM=1)
     // how far the view reaches past the 3DS's: the camera pulled back (Camera zoom below 1) and the view wider
     const float zoom = P::world_zoom.load(std::memory_order_relaxed);
     float out = zoom > .05f && zoom < 1.f ? 1.f / zoom : 1.f;
@@ -1313,7 +2734,11 @@ void FrameHook(CPU* c) {
     const bool area_changed_now = course != last_course || scene != last_scene;
     if (course != last_course || scene != last_scene) {
         left_area = -1;
-        if (last_course >= 0 && left_delay && last_course == course) {
+        if (last_course >= 0 && HandoverOn() && last_course == course) {   // XOVER2: built at once, hidden till the game's old area is taken down (HoStep)
+            if (ho.area >= 0) HoShow("superseded by another crossing");
+            for (int i = 0; i < static_cast<int>(areas.size()); i++) if (areas[i].course == last_course && areas[i].scene == last_scene && areas[i].wood < 0) { ho.area = i; ho.start = frame_no; ho.built = false; }
+            if (dbg > 0 && ho.area >= 0) std::fprintf(stderr, "albw: neighbours: handover: %s (the area just left) is built at once and hidden till the game takes it down (frame %u)\n", areas[ho.area].archive.c_str(), frame_no);
+        } else if (last_course >= 0 && left_delay && last_course == course) {
             for (int i = 0; i < static_cast<int>(areas.size()); i++) if (areas[i].course == last_course && areas[i].scene == last_scene && areas[i].wood < 0) left_area = i;
             left_until = frame_no + left_delay;
             if (dbg > 0 && left_area >= 0) std::fprintf(stderr, "albw: neighbours: %s (the area just left) is not loaded before frame %u (PWR_ALBW_NEIGHBOUR_LEFT_DELAY=%u)\n", areas[left_area].archive.c_str(), left_until, left_delay);
@@ -1391,10 +2816,10 @@ void FrameHook(CPU* c) {
     std::sort(cand.begin(), cand.end());
     std::vector<char> in_budget(areas.size(), 0);
     if (link_mode) {   // what fits the block, nearest first (3 MB left for the gaps between ranges); the rest are not asked for
-        uint32_t room = kBlockSize - (kHeaps - kBlock) - 0x300000u, want_n = static_cast<uint32_t>(cand.size());
+        uint32_t room = kBlockSize - (ModelCapWant() ? kModelTailSize : 0u) - (kHeaps - kBlock) - 0x300000u, want_n = static_cast<uint32_t>(cand.size());
         std::vector<std::pair<float, int>> fit;
         for (const auto& w : cand) {
-            const uint32_t need = HeapSizeFor(areas[w.second].bytes);
+            const uint32_t need = HeapSizeFor(areas[w.second].bytes, areas[w.second].objheap);
             if (need > room) continue;
             room -= need;
             fit.push_back(w);
@@ -1472,7 +2897,7 @@ void FrameHook(CPU* c) {
         }
         Prepared p;
         if (!TakePrepared(w.second, p)) continue;   // (asked for: a later frame; the next nearest may be ready)
-        const uint32_t size = link_mode ? HeapSizeFor(static_cast<uint32_t>(p.bch.size())) : kSlotSize;
+        const uint32_t size = link_mode ? HeapSizeFor(static_cast<uint32_t>(p.bch.size()), areas[w.second].objheap) : kSlotSize;
         const uint32_t base = p.bch.empty() ? 0 : AllocRange(size);
         if (!p.bch.empty() && !base) {   // the block is full: the farthest loaded one past this one makes room (its range is held 3 frames), else this one waits
             { std::lock_guard<std::mutex> g2(prep_lock); prepared[w.second] = std::move(p); }
@@ -1501,6 +2926,11 @@ void FrameHook(CPU* c) {
     for (const auto& w : cand) { bool loaded = false; for (int i = 0; i < kSlots; i++) loaded |= ReadSlot(i).area == w.second;
         if (!loaded) { std::lock_guard<std::mutex> g2(prep_lock); if (!prepared.count(w.second) && !prep_busy.count(w.second)) { prep_busy.insert(w.second); prep_queue.push_back(w.second); prep_cv.notify_one(); } } }
     TrimPrepared(cand);
+    g_game_area = -1;
+    for (int i = 0; i < static_cast<int>(areas.size()); i++) if (areas[i].course == course && areas[i].scene == scene && areas[i].wood < 0) g_game_area = i;
+    ObjManage(at, lx, lz);
+    HoStep();
+    ModelCapLog();
 }
 
 // the main loop, entered once: its frame function (the framework's virtual +0x64) hooked
@@ -1518,6 +2948,9 @@ void MainLoopHook(CPU* c) {
 
 }  // namespace
 
+extern "C" int albw_swap_on(void) { return Swap().on ? 1 : 0; }        // pica.c (PWR_ALBW_SWAP_TEST)
+extern "C" int albw_swap_hidden(void) { return Swap().on && swap_slot >= 0 && frame_no - swap_loaded >= SwapDelay() ? 1 : 0; }   // pica.c: the game's own draws of the copy's meshes are skipped
+extern "C" int albw_swap_light_on(void) { return Swap().light ? 1 : 0; }
 extern "C" unsigned albw_neighbour_frame(void) { return frame_no; }   // pica.c: the frame count, for its log
 extern "C" unsigned albw_neighbour_area_change_frame(void) { return area_change_frame; }   // pica.c (VRAMLOG)
 // pica.c (VRAMLOG): the slot (loaded area) whose block range holds va, or -1; its area's name in name
@@ -1701,12 +3134,48 @@ extern "C" void albw_neighbour_check_report(uint32_t va, uint32_t count, const f
 }
 
 // screen.cpp (at the start): the frame hook, where the game's code is as albw-native knows it
+extern "C" void albw_cmd_note(uint32_t size) {   // gsp.c, each ProcessCommandList: the list's size in bytes (H56c: the GX command buffer's use)
+    g_cmd_total.fetch_add(size, std::memory_order_relaxed);
+    uint32_t p = g_cmd_peak_list.load(std::memory_order_relaxed);
+    while (size > p && !g_cmd_peak_list.compare_exchange_weak(p, size, std::memory_order_relaxed)) {}
+}
+// capture.cpp: the draw array as the last build entry saw it (items offered = those added plus those refused), the capacity, the refusals so far
+extern "C" void albw_draw_list_state(uint32_t* offered, uint32_t* cap, unsigned long long* drops) {
+    *offered = g_draw_last_offered; *cap = g_draw_last_cap; *drops = g_draw_drops.load();
+}
 extern "C" void albw_neighbours_install(void) {
+    if (NoLean()) {   // LEAN3
+        const uint32_t f = Rel(0x0012FDD0u);
+        if (rt_has_code(f) && rt_add_call_hook(f, LeanHook)) std::fprintf(stderr, "albw: no lean: PWR_ALBW_NO_LEAN=1: the game's lean (maxLean at 0x70B970) is zeroed before each 0x12FDD0\n");
+        else std::fprintf(stderr, "albw: no lean: PWR_ALBW_NO_LEAN=1 but 0x12FDD0 could not be hooked\n");
+    }
+    {   // H56c: the draw array's counters (always) and its raise (PWR_ALBW_DRAW_CAP; hooks only where the game's code has the words they were written for)
+        const uint32_t add = Rel(0x0012F880u), build = Rel(0x001312BCu);
+        const bool code = rt_has_code(add) && rt_has_code(build);
+        const bool words = code && rd32(add) == kAddWord0 && rd32(add + 4) == kAddWord1 && rd32(build) == 0xE92D4FF0u && rd32(build + 4) == 0xE3510000u;
+        if (!words) std::fprintf(stderr, "albw: draw list: the add 0x12F880 / the build 0x1312BC are not as expected (words %08x %08x / %08x %08x, code %d): no draw cap, no drop counter\n",
+                                 code ? rd32(add) : 0u, code ? rd32(add + 4) : 0u, code ? rd32(build) : 0u, code ? rd32(build + 4) : 0u, code ? 1 : 0);
+        else if (rt_add_call_hook(add, DrawAddHook) && rt_add_call_hook(build, DrawBuildHook)) {
+            g_draw_hooks_ok = true;
+            std::fprintf(stderr, "albw: draw list: the per-frame draw array watched (drops counted always; PWR_ALBW_DRAW_CAP=<n> raises its 512, default %u with VR neighbours on, 0 = the game's 512)\n", kDrawAreaMax);
+        } else std::fprintf(stderr, "albw: draw list: no hook left\n");
+    }
     for (const uint32_t pc : kCalls)
         if (!pc || !rt_has_code(pc)) {
             std::fprintf(stderr, "albw: neighbours: the game's code is not where albw-native has it (%06X): the view past the area stays as the game has it\n", pc);
             return;
         }
     if (rt_add_call_hook(Rel(0x002335E0u), RegHook)) std::fprintf(stderr, "albw: registry: the model registry's add watched (PWR_ALBW_NEIGHBOUR_REG_MARGIN, PWR_ALBW_REGISTRY_CAP)\n");
+    if (ModelCapWant()) {   // CAP3
+        const uint32_t f = Rel(0x001300D4u);
+        const bool code = rt_has_code(f), words = code && rd32(f) == kModelAddWord0 && rd32(f + 4) == kModelAddWord1;
+        if (words && rt_add_call_hook(f, ModelAddHook)) { g_model_hook_ok = true; std::fprintf(stderr, "albw: model cap: the model array's add 0x1300D4 watched\n"); }
+        else std::fprintf(stderr, "albw: model cap: 0x1300D4 is not as expected (words %08x %08x, code %d): the array is not raised\n", code ? rd32(f) : 0u, code ? rd32(f + 4) : 0u, code ? 1 : 0);
+    }
+    if (HandoverOn()) {
+        const uint32_t f = Rel(0x004EF004u);
+        if (rt_has_code(f) && rt_add_call_hook(f, OldAreaDeleteHook)) std::fprintf(stderr, "albw: neighbours: handover: the end of the game's area transition (004EF004) watched\n");
+        else std::fprintf(stderr, "albw: neighbours: handover: 004EF004 could not be hooked: the copy is shown 120 frames after the crossing\n");
+    }
     if (rt_add_call_hook(kMainLoop, MainLoopHook)) std::fprintf(stderr, "albw: neighbours: the terrain around the area drawn where the view reaches past it\n");
 }

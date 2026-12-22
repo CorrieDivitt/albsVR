@@ -740,6 +740,7 @@ static void gx_exec(const uint32_t *w_in, uint8_t *snap, int irqs[2]) {
         uint64_t h0 = 0, h1 = 0;   /* PWR_PICA_LISTLOG: did the game write into the list while it ran? */
         for (uint32_t i = 0; ll && i + 4 <= w[2]; i += 4) h0 = h0 * 1000003u + rd32(w[1] + i);
         k_ev(0x12, w[1], w[2] | (snap ? 0x80000000u : 0));
+        { extern void albw_cmd_note(uint32_t size); albw_cmd_note(w[2]); }   /* (albw/neighbours.cpp, H56c: the lists' sizes per frame) */
         { void pica_run_buf_timed(const uint8_t *buf, uint32_t va, uint32_t size); pica_run_buf_timed(snap ? snap : g_mem + w[1], w[1], w[2]); }
         irq = GSP_IRQ_P3D;
         for (uint32_t i = 0; ll && i + 4 <= w[2]; i += 4) h1 = h1 * 1000003u + rd32(w[1] + i);

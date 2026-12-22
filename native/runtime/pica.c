@@ -178,6 +178,87 @@ static int who_on(void) { static int v = -1; if (v < 0) { const char *e = getenv
 static void dd_draw(int skipped);
 static void dd_seg(uint32_t va, uint32_t n);
 static void dd_list(void);
+static uint32_t nb_find(void);
+/* PWR_ALBW_SWAP_TEST (SK-NB, albw/neighbours.cpp): the game's light 0 direction (0x144/0x145) of each non-copy draw, by (index count, first texture), and its
+   writing into the draws of our copy of the current area (PWR_ALBW_SWAP_LIGHT=1 / mode copylight). Written through write_reg, so PWR_PICA_DUMP_JUMP shows it. */
+static void write_reg(uint32_t id, uint32_t value, uint32_t mask);
+extern int albw_swap_on(void), albw_swap_light_on(void), albw_swap_hidden(void);
+#define SW_N 1024
+/* keyed by (index count, hash of the first 512 bytes of the index buffer): our copy's index data are the game's own mesh's, so the same mesh has the same key in both */
+static struct { uint32_t n, ih, r144, r145, distinct; uint32_t l[7]; uint32_t th; uint32_t tv[0x50 + 0x18]; int set; } sw_tab[SW_N];   /* l[]: the light state 0x140-0x145, 0x1D0 */
+static const uint16_t sw_lr[7] = { 0x140, 0x141, 0x142, 0x143, 0x144, 0x145, 0x1D0 };
+static unsigned sw_cnt[8];   /* 6: the game's own draws of a mesh our copy also draws (should be 0 once the game's terrain is hidden) */   /* 0 game draws >= 3000 indices, 1 copy draws, 2 overridden, 3 copy draws without a captured light, 4 keys, 5 light changes of a held key */
+static uint32_t sw_last[5], sw_old[7];
+static struct { uint32_t n, ih; } sw_told[512]; static unsigned sw_ntold;
+static void sw_stats(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); const double now = ts.tv_sec + ts.tv_nsec * 1e-9; static double last;
+    if (now - last < 1.0) return;
+    if (last > 0 && (sw_cnt[0] || sw_cnt[1]))
+        fprintf(stderr, "swap: 1 s: the game's own draws of meshes the copy draws: skipped here %u, drawn %u, the game's draws with >= 3000 indices %u, copy draws %u, light overridden %u, copy draws without a captured light %u, keys held %u, light changes of a key %u; last override (%u indices) 0x144 %08x -> %08x, 0x145 %08x -> %08x (copy's own -> the game's)\n",
+                sw_cnt[7], sw_cnt[6], sw_cnt[0], sw_cnt[1], sw_cnt[2], sw_cnt[3], sw_cnt[4], sw_cnt[5], sw_last[4], sw_last[0], sw_last[1], sw_last[2], sw_last[3]);
+    last = now; sw_cnt[0] = sw_cnt[1] = sw_cnt[2] = sw_cnt[3] = sw_cnt[5] = sw_cnt[6] = sw_cnt[7] = 0;
+}
+/* (OBJ2) a hash of the TEV, blend and lighting registers (0x0C0-0x10F, 0x1C0-0x1D8 less the light 0 words compared on their own): the same mesh drawn by the game and by our copy should carry the same */
+static uint32_t sw_thash(void) {
+    uint32_t h = 2166136261u; unsigned r;
+    for (r = 0x0C0; r < 0x110; r++) h = (h ^ regs[r]) * 16777619u;
+    for (r = 0x1C0; r < 0x1D8; r++) if (r != 0x1D0) h = (h ^ regs[r]) * 16777619u;
+    return h;
+}
+static void sw_tsave(uint32_t *d) { unsigned r, k = 0; for (r = 0x0C0; r < 0x110; r++) d[k++] = regs[r]; for (r = 0x1C0; r < 0x1D8; r++) d[k++] = regs[r]; }
+static void sw_tdiff(const uint32_t *d) {   /* the registers (TEV, blend, lighting) that differ from a saved set, as text on stderr */
+    unsigned r, k = 0; int n = 0;
+    for (r = 0x0C0; r < 0x110; r++, k++) if (d[k] != regs[r] && n++ < 12) fprintf(stderr, " [%03x game %08x copy %08x]", r, d[k], regs[r]);
+    for (r = 0x1C0; r < 0x1D8; r++, k++) if (r != 0x1D0 && d[k] != regs[r] && n++ < 12) fprintf(stderr, " [%03x game %08x copy %08x]", r, d[k], regs[r]);
+}
+static unsigned sw_cmp[4];   /* copy draws with a captured game draw of the same mesh: 0 compared, 1 light words (0x140-0x145, 0x1D0) equal, 2 TEV/blend hash equal, 3 both */
+static uint32_t sw_ihash(uint32_t cnt) {
+    const uint32_t b200 = (regs[0x200] & 0x1fffffffu) << 3, isz = regs[0x227] >> 31 ? 2 : 1, ia = pa_to_va(b200 + (regs[0x227] & 0x0fffffffu));
+    uint32_t h = 2166136261u ^ cnt, n = cnt * isz; if (n > 512) n = 512;
+    if (!ia || ia + n > 0x20000000u) return 0;
+    for (uint32_t i = 0; i < n; i++) h = (h ^ g_mem[ia + i]) * 16777619u;
+    return h | 1;
+}
+/* before a draw: 1 when the copy's light was replaced (the old values in o[4]) */
+static int swap_pre(uint32_t o[4]) {
+    static int on = -1, light; if (on < 0) { on = albw_swap_on(); light = on && albw_swap_light_on(); if (on) fprintf(stderr, "swap: pica.c watching draws (light override %s)\n", light ? "on" : "off"); }
+    if (!on) return 0;
+    sw_stats();
+    const uint32_t cnt = regs[0x228], va = nb_find(), ih = sw_ihash(cnt);
+    if (!ih) return 0;
+    unsigned h = (cnt * 2654435761u ^ ih) >> 8 & (SW_N - 1), k, f = SW_N;
+    for (k = 0; k < 8; k++) { const unsigned j = (h + k) & (SW_N - 1); if (sw_tab[j].set && sw_tab[j].n == cnt && sw_tab[j].ih == ih) { f = j; break; } if (!sw_tab[j].set && f == SW_N) f = j; }
+    if (!va) {
+        if (cnt >= 3000) sw_cnt[0]++;
+        { unsigned i; for (i = 0; i < sw_ntold; i++) if (sw_told[i].n == cnt && sw_told[i].ih == ih) { if (albw_swap_hidden()) { sw_cnt[7]++; return -1; } sw_cnt[6]++; break; } }   /* (the game's own draw of a mesh the copy draws, once the swap is on: skipped here, the model flag alone did not stop them) */
+        if (f < SW_N) {
+            if (!sw_tab[f].set) { sw_tab[f].set = 1; sw_tab[f].n = cnt; sw_tab[f].ih = ih; sw_tab[f].distinct = 1; sw_tab[f].r144 = regs[0x144]; sw_tab[f].r145 = regs[0x145]; sw_tab[f].th = sw_thash(); sw_tsave(sw_tab[f].tv); for (int q = 0; q < 7; q++) sw_tab[f].l[q] = regs[sw_lr[q]]; sw_cnt[4]++; }
+            else { int ch = 0; for (int q = 0; q < 7; q++) ch |= sw_tab[f].l[q] != regs[sw_lr[q]]; ch |= sw_tab[f].th != sw_thash(); if (ch) { sw_cnt[5]++; sw_tab[f].distinct++; sw_tab[f].r144 = regs[0x144]; sw_tab[f].r145 = regs[0x145]; sw_tab[f].th = sw_thash(); sw_tsave(sw_tab[f].tv); for (int q = 0; q < 7; q++) sw_tab[f].l[q] = regs[sw_lr[q]]; } }
+        }
+        return 0;
+    }
+    sw_cnt[1]++;
+    const int have = f < SW_N && sw_tab[f].set && sw_tab[f].n == cnt && sw_tab[f].ih == ih;
+    {   /* each mesh of the copy's draws told once: its own light and the game's */
+        unsigned i; for (i = 0; i < sw_ntold; i++) if (sw_told[i].n == cnt && sw_told[i].ih == ih) break;
+        if (i == sw_ntold && sw_ntold < 512) {
+            sw_told[sw_ntold].n = cnt; sw_told[sw_ntold++].ih = ih;
+            fprintf(stderr, "swap: copy mesh %u: %u indices (index hash %08x): copy's light 0x144 %08x 0x145 %08x; the game's draw of it: ", sw_ntold, cnt, ih, regs[0x144], regs[0x145]);
+            if (have) { unsigned q, ne = 0; for (q = 0; q < 7; q++) ne += sw_tab[f].l[q] != regs[sw_lr[q]];
+                fprintf(stderr, "0x144 %08x 0x145 %08x (%u changes of value seen); light words 0x140-0x145/0x1D0 differing from the copy's: %u; TEV/blend/lighting hash %s\n", sw_tab[f].r144, sw_tab[f].r145, sw_tab[f].distinct - 1, ne, sw_tab[f].th == sw_thash() ? "equal" : "DIFFERENT"); if (sw_tab[f].th != sw_thash()) { fprintf(stderr, "swap:   differing registers:"); sw_tdiff(sw_tab[f].tv); fprintf(stderr, "\n"); } }
+            else fprintf(stderr, "none captured\n");
+        }
+    }
+    if (have) { unsigned q, ne = 0; for (q = 0; q < 7; q++) ne += sw_tab[f].l[q] != regs[sw_lr[q]]; sw_cmp[0]++; sw_cmp[1] += ne == 0; sw_cmp[2] += sw_tab[f].th == sw_thash(); sw_cmp[3] += ne == 0 && sw_tab[f].th == sw_thash();
+        static double lastc; struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); const double now = ts.tv_sec + ts.tv_nsec * 1e-9;
+        if (now - lastc >= 5.0) { lastc = now; fprintf(stderr, "swap: copy draws with a captured game draw of the same mesh (last 5 s): %u, light words equal %u, TEV/blend/lighting hash equal %u, both %u\n", sw_cmp[0], sw_cmp[1], sw_cmp[2], sw_cmp[3]); sw_cmp[0] = sw_cmp[1] = sw_cmp[2] = sw_cmp[3] = 0; } }
+    if (!light || !have) { if (light) sw_cnt[3]++; return 0; }
+    o[0] = regs[0x144]; o[1] = regs[0x145]; o[2] = sw_tab[f].r144; o[3] = sw_tab[f].r145;
+    for (int q = 0; q < 7; q++) { sw_old[q] = regs[sw_lr[q]]; write_reg(sw_lr[q], sw_tab[f].l[q], 0xf); }
+    sw_cnt[2]++; sw_last[0] = o[0]; sw_last[1] = o[2]; sw_last[2] = o[1]; sw_last[3] = o[3]; sw_last[4] = cnt;
+    return 1;
+}
+static void swap_post(const uint32_t o[4]) { (void)o; for (int q = 0; q < 7; q++) write_reg(sw_lr[q], sw_old[q], 0xf); }
 /* a draw (0x22E, 0x22F): out of line, so the writes around it save no registers for it */
 extern uint64_t prof_ns(void);
 unsigned long long g_prof_pre_ns, g_prof_sw_ns;   /* (H45) the hooks before a draw; the whole of pica_sw_draw (its renderer part is g_prof_draw_ns) */
@@ -208,11 +289,14 @@ static __attribute__((noinline)) void write_reg_draw(uint32_t id) {
     fi_draw_pre(id == 0x22F);   /* frame interpolation: the draw's uniforms kept, or moved toward the frame before's */
     if (id == 0x22F && !overlay_replaying && nb_guard()) { if (RARE(dd_on())) dd_draw(1); if (RARE(dump_on()) && !g_fi_replaying) pica_drawdump(1, 1, f24(regs[0x041]) == 120.f && f24(regs[0x043]) == 200.f); fi_draw_post(); goto skipped; }
     if (id == 0x22F && !overlay_replaying && !g_fi_replaying && nb_lod()) { fi_draw_post(); goto skipped; }   /* (PWR_ALBW_NEIGHBOUR_LOD) */
+    uint32_t sw_o[4]; int sw_ovr = 0;
+    if (id == 0x22F && !overlay_replaying && !g_fi_replaying) { sw_ovr = swap_pre(sw_o); if (sw_ovr < 0) { fi_draw_post(); goto skipped; } }   /* (PWR_ALBW_SWAP_TEST) */
     if (RARE(vl_on()) && !overlay_replaying && !g_fi_replaying) vl_draw(id);
     if (RARE(dd_on()) && !overlay_replaying && !g_fi_replaying) dd_draw(0);
     if (RARE(dump_on()) && !overlay_replaying && !g_fi_replaying) pica_drawdump(id == 0x22F, 0, f24(regs[0x041]) == 120.f && f24(regs[0x043]) == 200.f);
     n_draws++; { const uint64_t t1 = prof_ns(); g_prof_pre_ns += t1 - tpre0; pica_sw_draw(id == 0x22F); g_prof_sw_ns += prof_ns() - t1; }
     vl_red = 0;
+    if (sw_ovr) swap_post(sw_o);
     fi_draw_post();
 skipped:;
     if (tfog || tst) { regs[0x0E0] = s0e0; regs[0x0E1] = s0e1; regs[0x105] = s105; regs[0x106] = s106; }
@@ -437,6 +521,9 @@ static int sky_vs(void) {
     }
     return sky;
 }
+/* H57 (PWR_ALBW_VR_HUD, pica_vk.c): the eye the draws now are for (0 left, 1 right), and whether the vertex shader in hand is the game's sky */
+int pica_vr_draw_eye(void) { return left_eye_next ? 0 : 1; }
+int pica_vr_sky_vs(void) { return sky_vs(); }
 static int sky_far_on(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("PWR_ALBW_VR_SKY_FAR"); v = vr_xr_stage() >= 2 && !(e && *e == '0'); if (v) fprintf(stderr, "albw: VR sky far: the game's sky is drawn at the far end of the depth range (PWR_ALBW_VR_SKY_FAR=0 off)\n"); }
@@ -625,7 +712,10 @@ void pica_run_buf(const uint8_t *buf, uint32_t va, uint32_t size) {
     struct jump_t jring[8], jfirst = { 0, 0 };   /* (the list's jumps taken: the first, and the last 8) */
     const uint32_t jcap = jump_cap(); const int jlog = jump_log_on();
     jump_req = -1;
+    static int hp_on = -1; if (hp_on < 0) { extern int albw_hud_panes_on(void); hp_on = albw_hud_panes_on(); }
+    if (hp_on) { extern void albw_hud_pane_reset(void); albw_hud_pane_reset(); }   /* (PWR_ALBW_VR_HUD_PANES: a list starts) */
     while (p + 8 <= end) {
+        if (RARE(hp_on)) { extern void albw_hud_pane_check(uint32_t va); albw_hud_pane_check(p); }   /* (the command at p may start a recorded pane) */
         uint32_t param = LW(p), hdr = LW(p + 4);
         uint32_t id = hdr & 0xffff, mask = (hdr >> 16) & 15, extra = (hdr >> 20) & 0xff, consec = hdr >> 31;
         if (extra && !consec && id - 0x2C1u < 8 && mask == 15 && !g_fi_replaying && !dump_f && !reglog_n && !pica_imm_n) {

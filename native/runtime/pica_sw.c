@@ -23,6 +23,9 @@ uint32_t pica_vs_prog[4096 + 128], pica_vs_version;   /* program words, then the
 static uint32_t prog_ptr, swz_ptr;
 V4 pica_vs_cf[96];                      /* float uniforms */
 #define cf pica_vs_cf
+/* PWR_ALBW_TILT_LOG=1 (TILT1, diagnostic): while g_cf_track is set the scalar vertex shader notes which float uniform rows it reads
+   (g_cf_abs: read directly, g_cf_rel: read with a0/aL added = a bone palette). Off (0) = one flag test per uniform read. */
+int g_cf_track; uint64_t g_cf_abs[2], g_cf_rel[2];
 static uint32_t uni_idx, uni_buf[4], uni_n;
 static V4 fixed_attr[16];
 static uint32_t fixed_idx, fixed_buf[3], fixed_n;
@@ -128,6 +131,7 @@ static V4 src_reg(VS *s, uint32_t idx, uint32_t sel, int neg, int rel) {
     else {
         int ci = (int)idx - 0x20 + (rel == 1 ? s->a0x : rel == 2 ? s->a0y : rel == 3 ? s->aL : 0);
         v = (ci >= 0 && ci < 96) ? cf[ci] : (V4){ 1, 1, 1, 1 };
+        if (__builtin_expect(g_cf_track, 0) && ci >= 0 && ci < 96) (rel ? g_cf_rel : g_cf_abs)[ci >> 6] |= 1ull << (ci & 63);
     }
     V4 o = { comp(v, (sel >> 6) & 3), comp(v, (sel >> 4) & 3), comp(v, (sel >> 2) & 3), comp(v, sel & 3) };
     if (neg) { o.x = -o.x; o.y = -o.y; o.z = -o.z; o.w = -o.w; }
@@ -1204,6 +1208,128 @@ static void ddw_putu(FILE *tf, uint64_t uh, const uint32_t *ub, const V4 *c) {  
     for (int i = 0; i < 96; i++) fprintf(tf, " c%d=%.9g,%.9g,%.9g,%.9g", i, c[i].x, c[i].y, c[i].z, c[i].w);
     fprintf(tf, "\n");
 }
+/* ---- PWR_ALBW_TILT_LOG=1 (TILT1, diagnostic, log only; off unless set, and it only runs in a capture's / DRAWDUMP's frames) ----
+   One "T" line per draw into tilt_<frame>.txt (next to draws_<frame>.txt): the shader (prog hash, entry), the class (nb = our
+   neighbour copy, skin = bone palette read with a0/aL, terrain = world matrix c25-c27 with no rotation and a >= 8 wide mesh,
+   static = other draws with c25-c27, vm = no c25-c27 but c3-c5 (view x model), other), the uniform rows the shader read
+   (abs = directly, rel = through a0/aL), and the tilt about the X axis in degrees (positive = the top goes to -z, away from
+   the game's camera, as LEAN1's bones.py): of the world matrix (lean = atan2(-col1.z, col1.y) of the model's up axis) or for skin
+   each bone matrix (min, max, root = the lowest bone row read); the draw's world position; for draws with a world matrix the
+   vertices after it: ext (world box), shear = the slope of z over y of all vertices as an angle, topbot = the offset of the top
+   tenth against the bottom tenth in z over their y distance as an angle, and the triangles that are walls (|n.y| < 0.8):
+   their lean about X, atan2(ny*nz, 1 - ny^2) (a vertical wall 0; the same as the matrix's lean when a wall is rotated about X),
+   all walls (w) and those facing along z (|nz| > 0.5, wz): count, mean lean (area weighted), share leaning over 10 deg, a
+   histogram of the lean in bins <-10 | -10..-3 | -3..3 | 3..10 | 10..20 | 20..35 | >35. */
+static void tl_ranges(const uint64_t *m, char *o, size_t n) {
+    size_t k = 0; o[0] = 0;
+    for (int i = 0; i < 96 && k + 16 < n;) {
+        if (!(m[i >> 6] >> (i & 63) & 1)) { i++; continue; }
+        int j = i; while (j + 1 < 96 && (m[(j + 1) >> 6] >> ((j + 1) & 63) & 1)) j++;
+        k += (size_t)snprintf(o + k, n - k, "%s%d-%d", k ? "," : "", i, j); i = j + 1;
+    }
+    if (!k) snprintf(o, n, "-");
+}
+static int tl_bit(const uint64_t *m, int i) { return (int)(m[i >> 6] >> (i & 63) & 1); }
+static void tl_mat(const V4 *r, double out[4]) {   /* r: three rows of a 3x4 matrix; out: lean about X, lean about Z (top toward +x), total tilt from vertical, the up axis' length */
+    const double cx = r[0].y, cy = r[1].y, cz = r[2].y, len = sqrt(cx * cx + cy * cy + cz * cz);
+    out[0] = atan2(-cz, cy) * 57.29578; out[1] = atan2(cx, cy) * 57.29578;
+    out[2] = len > 0 ? acos(fmax(-1.0, fmin(1.0, cy / len))) * 57.29578 : 0; out[3] = len;
+}
+static void tl_draw(FILE *tl, unsigned di, unsigned f, uint64_t ph, uint32_t ent, const char *where, int indexed, uint32_t ibase, int idx16, int topo,
+                    uint32_t n, uint32_t first, const float *opos, const uint32_t *have, uint32_t gen, uint32_t nv) {
+    const int nb = (where[0] == 'S' && where[1] >= '0' && where[1] <= '9') || !strncmp(where, "BLOCK", 5);
+    /* matrices read through a0/aL: triplets of rows from c25 on. One triplet = a model matrix the shader indexes (not a skeleton); two or more = a bone palette */
+    int ntrip = 0, trow = -1; for (int r = 25; r + 2 < 90; r += 3) if (tl_bit(g_cf_rel, r) && tl_bit(g_cf_rel, r + 1) && tl_bit(g_cf_rel, r + 2)) { if (trow < 0) trow = r; ntrip++; }
+    const int skin = ntrip >= 2 && indexed;
+    const int mrow = skin || !indexed ? -1 : ntrip == 1 ? trow : (tl_bit(g_cf_abs, 25) && tl_bit(g_cf_abs, 26) && tl_bit(g_cf_abs, 27)) ? 25 : -1;
+    const int has_m = mrow >= 0, has_vm = tl_bit(g_cf_abs, 3) && tl_bit(g_cf_abs, 4) && tl_bit(g_cf_abs, 5);
+    char ab[160], re[160]; tl_ranges(g_cf_abs, ab, sizeof ab); tl_ranges(g_cf_rel, re, sizeof re);
+    double m4[4] = { 0 }, pos[3] = { 0 }; int ident = 0;
+    if (has_m) {
+        tl_mat(&pica_vs_cf[mrow], m4); pos[0] = pica_vs_cf[mrow].w; pos[1] = pica_vs_cf[mrow + 1].w; pos[2] = pica_vs_cf[mrow + 2].w;
+        ident = 1; for (int r = 0; r < 3; r++) { const V4 *q = &pica_vs_cf[mrow + r]; const float e[3] = { q->x, q->y, q->z }; for (int c = 0; c < 3; c++) if (fabsf(e[c] - (r == c)) > 1e-3f) ident = 0; }
+    } else if (has_vm) tl_mat(&pica_vs_cf[3], m4);
+    /* the vertices after the world matrix (draws with c25-c27 that are not skinned) */
+    double ext[6] = { 1e30, -1e30, 1e30, -1e30, 1e30, -1e30 }, shear = 0, topbot = 0, hgt = 0;
+    double wst[2][9] = { { 0 } }; unsigned wcnt[2] = { 0 }, wbig[2] = { 0 }, whist[2][7] = { { 0 } };
+    unsigned nw = 0;
+    static float wx[65536 * 3];
+    if (has_m && !skin && n && n <= 65536) {
+        const V4 *M = &pica_vs_cf[mrow];
+        double sy = 0, sz = 0, syy = 0, syz = 0; unsigned cnt = 0;
+        for (uint32_t s = 0; s < 65536 && cnt < nv; s++) {
+            if (have[s] != gen) continue;
+            const float *p = &opos[3 * s];
+            for (int k = 0; k < 3; k++) wx[3 * s + k] = M[k].x * p[0] + M[k].y * p[1] + M[k].z * p[2] + M[k].w;
+            const double x = wx[3 * s], y = wx[3 * s + 1], z = wx[3 * s + 2]; cnt++;
+            const double q[3] = { x, y, z }; for (int k = 0; k < 3; k++) { if (q[k] < ext[2 * k]) ext[2 * k] = q[k]; if (q[k] > ext[2 * k + 1]) ext[2 * k + 1] = q[k]; }
+            sy += y; sz += z; syy += y * y; syz += y * z;
+        }
+        if (cnt > 2) {
+            const double my = sy / cnt, mz = sz / cnt, vy = syy / cnt - my * my, cyz = syz / cnt - my * mz;
+            if (vy > 1e-8) shear = atan2(-(cyz / vy), 1.0) * 57.29578;
+            hgt = ext[3] - ext[2];
+            if (hgt > 1e-4) {
+                const double lo = ext[2] + 0.1 * hgt, hi = ext[3] - 0.1 * hgt; double zt = 0, zb = 0, yt = 0, yb = 0; unsigned nt = 0, nbm = 0;
+                for (uint32_t s = 0; s < 65536; s++) {
+                    if (have[s] != gen) continue;
+                    const double y = wx[3 * s + 1], z = wx[3 * s + 2];
+                    if (y >= hi) { zt += z; yt += y; nt++; } else if (y <= lo) { zb += z; yb += y; nbm++; }
+                }
+                if (nt && nbm && yt / nt - yb / nbm > 1e-4) topbot = atan2(-(zt / nt - zb / nbm), yt / nt - yb / nbm) * 57.29578;
+            }
+        }
+        /* the triangles */
+        const uint32_t cntv = n;
+        for (uint32_t i = 0; i + 2 < cntv; i += (topo == 0 || topo == 3 ? 3u : 1u)) {   /* (3 = geometry primitive: a list when no geometry shader runs) */
+            uint32_t sl[3];
+            for (int k = 0; k < 3; k++) { const uint32_t j = i + (uint32_t)k; sl[k] = indexed ? (idx16 ? rd16(ibase + 2 * j) : rd8(ibase + j)) : j; }
+            (void)first;
+            if (topo == 2) break;
+            if (sl[0] >= 65536 || sl[1] >= 65536 || sl[2] >= 65536 || have[sl[0]] != gen || have[sl[1]] != gen || have[sl[2]] != gen) continue;
+            const float *a = &wx[3 * sl[0]], *b = &wx[3 * sl[1]], *c = &wx[3 * sl[2]];
+            const double ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2], vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+            double nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+            const double l = sqrt(nx * nx + ny * ny + nz * nz); if (l < 1e-9) continue;
+            nx /= l; ny /= l; nz /= l;
+            if (fabs(ny) >= 0.8) continue;
+            const double area = l * 0.5, lean = atan2(ny * nz, 1 - ny * ny) * 57.29578;
+            const int bin = lean < -10 ? 0 : lean < -3 ? 1 : lean < 3 ? 2 : lean < 10 ? 3 : lean < 20 ? 4 : lean < 35 ? 5 : 6;
+            for (int g = 0; g < 2; g++) {
+                if (g == 1 && fabs(nz) <= 0.5) continue;
+                wcnt[g]++; wst[g][0] += area; wst[g][1] += area * lean; if (lean > 10) wst[g][2] += area; whist[g][bin]++;
+            }
+            nw++;
+        }
+        (void)nw; (void)wbig;
+    }
+    const char *cls = !indexed ? "other" : nb ? "nb" : skin ? "skin" : has_m ? (ident && fmax(ext[1] - ext[0], ext[5] - ext[4]) >= 8.0 ? "terrain" : "static") : has_vm ? "vm" : "other";
+    fprintf(tl, "T i=%u f=%u prog=%08x ent=%04x where=%s cls=%s skin=%d nv=%u abs=%s rel=%s", di, f, (unsigned)(ph ^ ph >> 32), ent, where, cls, skin, nv, ab, re);
+    fprintf(tl, " ntrip=%d", ntrip);
+    fprintf(tl, " cam3pitch=%.1f cam90pitch=%.1f", atan2(-pica_vs_cf[4].z, pica_vs_cf[4].y) * 57.29578, atan2(-pica_vs_cf[91].z, pica_vs_cf[91].y) * 57.29578);
+    if (has_m) fprintf(tl, " M=lean%.2f,leanZ%.2f,tilt%.2f,s%.3f ident=%d mrow=c%d pos=%.2f,%.2f,%.2f", m4[0], m4[1], m4[2], m4[3], ident, mrow, pos[0], pos[1], pos[2]);
+    else if (has_vm) fprintf(tl, " VM=lean%.2f,leanZ%.2f,tilt%.2f,s%.3f", m4[0], m4[1], m4[2], m4[3]);
+    if (skin) {
+        double mn = 1e30, mx = -1e30, root = 0, rp[3] = { 0 }; int nbn = 0, rootrow = -1; char lst[400]; size_t k = 0; lst[0] = 0;
+        for (int r = 25; r + 2 < 96; r += 3) {
+            if (!(tl_bit(g_cf_rel, r) && tl_bit(g_cf_rel, r + 1) && tl_bit(g_cf_rel, r + 2))) continue;
+            double b[4]; tl_mat(&pica_vs_cf[r], b);
+            if (b[0] < mn) mn = b[0]; if (b[0] > mx) mx = b[0];
+            if (rootrow < 0) { rootrow = r; root = b[0]; rp[0] = pica_vs_cf[r].w; rp[1] = pica_vs_cf[r + 1].w; rp[2] = pica_vs_cf[r + 2].w; }
+            if (k + 24 < sizeof lst) k += (size_t)snprintf(lst + k, sizeof lst - k, "%sc%d:%.1f", k ? "," : "", r, b[0]);
+            nbn++;
+        }
+        fprintf(tl, " bones=%d lean_min=%.2f lean_max=%.2f root=c%d:%.2f pos=%.2f,%.2f,%.2f list=%s", nbn, nbn ? mn : 0.0, nbn ? mx : 0.0, rootrow, root, rp[0], rp[1], rp[2], lst);
+    }
+    if (has_m && !skin && ext[0] < 1e29) {
+        fprintf(tl, " ext=%.2f..%.2f,%.2f..%.2f,%.2f..%.2f H=%.2f shear=%.2f topbot=%.2f", ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], hgt, shear, topbot);
+        for (int g = 0; g < 2; g++) {
+            fprintf(tl, " %s=%u,area%.2f,mean%.2f,over10:%.0f%%,hist", g ? "wz" : "w", wcnt[g], wst[g][0], wst[g][0] > 0 ? wst[g][1] / wst[g][0] : 0.0, wst[g][0] > 0 ? 100.0 * wst[g][2] / wst[g][0] : 0.0);
+            for (int h = 0; h < 7; h++) fprintf(tl, "%c%u", h ? '/' : ':', whist[g][h]);
+        }
+    }
+    fputc('\n', tl);
+}
 void pica_drawdump(int indexed, int skipped, int top) {
     static int on = -1, nr, nfull; static unsigned lo[32], hi[32], st[32], flo[32], fhi[32], after_n, full_after = 40; static char dir[600];
     if (on < 0) {
@@ -1229,16 +1355,19 @@ void pica_drawdump(int indexed, int skipped, int top) {
         }
     }
     if (!on && !g_dd_cap_active) return;
-    static FILE *fp, *tf; static unsigned cur = ~0u, di, xing_seen; static int cur_ok, cur_full, ucur;
+    static FILE *fp, *tf, *tl; static unsigned cur = ~0u, di, xing_seen; static int cur_ok, cur_full, ucur;
+    static int tilt_on = -1; if (tilt_on < 0) { const char *e = getenv("PWR_ALBW_TILT_LOG"); tilt_on = e && *e && *e != '0'; if (tilt_on) fprintf(stderr, "albw: TILT_LOG: on (PWR_ALBW_TILT_LOG=1): tilt_<frame>.txt next to draws_<frame>.txt in the dump's folder (log only)\n"); }
     const unsigned f = albw_neighbour_frame();
     if (cap_end) {   /* H53: the capture is over: the last frame's file and the lists */
         if (fp) { fclose(fp); fp = NULL; dd_sum_write(dir, cur); }
+        if (tl) { fclose(tl); tl = NULL; }
         if (tf) { fclose(tf); tf = NULL; }
         cap_end = 0; cap_cur = 0; cur = ~0u; g_dd_cap_active = 0; if (!on) return;
     }
     if (!on && !(cap_serial && f >= cap_lo && f <= cap_hi) && f == cur && !fp) return;
     if (f != cur) {
         if (fp) { fclose(fp); fp = NULL; if (tf) fflush(tf); if (cap_cur) dd_sum_write(dir, cur); }
+        if (tl) { fclose(tl); tl = NULL; }
         cur = f; di = 0; cur_ok = cur_full = 0; cap_cur = 0;
         if (cap_serial && f >= cap_lo && f <= cap_hi) {   /* H53: a capture's frame (a new capture: its own folder, its own tables) */
             if (cap_seen != cap_serial) { cap_seen = cap_serial; if (tf) { fclose(tf); tf = NULL; } memset(dd_seen_u, 0, sizeof dd_seen_u); memset(dd_seen_r, 0, sizeof dd_seen_r); snprintf(dir, sizeof dir, "%s", cap_dir); dd_nsum = 0; }
@@ -1256,6 +1385,7 @@ void pica_drawdump(int indexed, int skipped, int top) {
           } }
         for (int i = 0; i < nfull; i++) if (f >= flo[i] && f <= fhi[i]) cur_full = 1;
         if (cur_ok) { char p[700]; snprintf(p, sizeof p, "%s/draws_%u.txt", dir, f); fp = fopen(p, "w"); if (!fp) { fprintf(stderr, "albw: DRAWDUMP: cannot write %s\n", p); on = 0; return; }
+            if (tilt_on) { char q[700]; snprintf(q, sizeof q, "%s/tilt_%u.txt", dir, f); tl = fopen(q, "w"); }
             extern int albw_neighbour_slot_text(int i, char *out, size_t n);
             for (int i = 0; i < 64; i++) { char t[120]; if (albw_neighbour_slot_text(i, t, sizeof t) && strncmp(t, "empty", 5)) fprintf(fp, "SLOT %d %s\n", i, t); } }
     }
@@ -1297,13 +1427,15 @@ void pica_drawdump(int indexed, int skipped, int top) {
     float ndc[6], nd2[4] = { 1e30f, -1e30f, 1e30f, -1e30f }, obj[6], bw[2] = { 1e30f, -1e30f }; uint32_t bad_w = 0, far_ndc = 0, nv = 0, maxidx = 0, badv = ~0u, nbadv = 0;
     for (int i = 0; i < 3; i++) { ndc[2 * i] = obj[2 * i] = 1e30f; ndc[2 * i + 1] = obj[2 * i + 1] = -1e30f; }
     if (n && n <= 65536) {
-        static uint32_t stamp[65536], gen;
-        if (++gen == 0) { memset(stamp, 0, sizeof stamp); gen = 1; }
+        static uint32_t stamp[65536], gen, tlh[65536]; static float tlp[65536 * 3];   /* (tlh/tlp: TILT_LOG: the slots whose position was fetched, and attribute 0 of each) */
+        if (++gen == 0) { memset(stamp, 0, sizeof stamp); memset(tlh, 0, sizeof tlh); gen = 1; }
+        if (tl) { g_cf_abs[0] = g_cf_abs[1] = g_cf_rel[0] = g_cf_rel[1] = 0; g_cf_track = 1; }
         for (uint32_t i = 0; i < n; i++) {
             const uint32_t v = indexed ? (idx16 ? rd16(ibase + 2 * i) : rd8(ibase + i)) : first + i, slot = indexed ? v : i;
             if (slot >= 65536 || stamp[slot] == gen) continue;
             stamp[slot] = gen; nv++; if (v > maxidx) maxidx = v;
-            { V4 at[16]; if (pica_fetch_attrs(v, at) > 0) { const float c[3] = { at[0].x, at[0].y, at[0].z }; for (int k = 0; k < 3; k++) { if (c[k] < obj[2 * k]) obj[2 * k] = c[k]; if (c[k] > obj[2 * k + 1]) obj[2 * k + 1] = c[k]; }
+            { V4 at[16]; if (pica_fetch_attrs(v, at) > 0) { const float c[3] = { at[0].x, at[0].y, at[0].z };
+                if (tl) { tlp[3 * slot] = c[0]; tlp[3 * slot + 1] = c[1]; tlp[3 * slot + 2] = c[2]; tlh[slot] = gen; } for (int k = 0; k < 3; k++) { if (c[k] < obj[2 * k]) obj[2 * k] = c[k]; if (c[k] > obj[2 * k + 1]) obj[2 * k + 1] = c[k]; }
                 if (fabsf(c[0]) > 1e6f || fabsf(c[1]) > 1e6f || fabsf(c[2]) > 1e6f || c[0] != c[0]) { nbadv++; if (badv == ~0u) badv = v; } } }
             const Vtx vt = shade_vertex(v);
             if (!(vt.pos.w > 1e-6f)) { bad_w++; continue; }
@@ -1312,6 +1444,11 @@ void pica_drawdump(int indexed, int skipped, int top) {
             if (vt.pos.w >= .5f) { if (x < nd2[0]) nd2[0] = x; if (x > nd2[1]) nd2[1] = x; if (y < nd2[2]) nd2[2] = y; if (y > nd2[3]) nd2[3] = y; }
             const float q[3] = { x, y, vt.pos.w };
             for (int k = 0; k < 3; k++) { if (q[k] < ndc[2 * k]) ndc[2 * k] = q[k]; if (q[k] > ndc[2 * k + 1]) ndc[2 * k + 1] = q[k]; }
+        }
+        if (tl) {   /* TILT_LOG: the tilt line of this draw (the uniforms the shader read are noted in g_cf_abs / g_cf_rel) */
+            g_cf_track = 0;
+            char tw[100]; ddw_where(indexed ? ibase : 0, tw, sizeof tw);
+            tl_draw(tl, di, f, ph, R(0x2BA) & 0xffff, tw, indexed, ibase, idx16, topo, n, first, tlp, tlh, gen, nv);
         }
     }
     if (cur_full || bad_w || far_ndc) ddw_putu(tf, uh, ub, pica_vs_cf);
@@ -2570,7 +2707,30 @@ static int ui_world_probe(void) {
     float dx, dy;
     return ui_world_group(x, x, y, y, &dx, &dy);
 }
+/* H57, PWR_ALBW_VR_HAZE (VR stage >= 2; default 0 = the draw below is skipped, 1 = drawn as the game does; never in a non-VR run): the game's screen-locked cloud-haze overlay (research\evidence\HAZE2):
+   ONE draw a pass: vertex entry 0x177, 6 indices, depth test off, additive blend (0x101 = 01160000), unit-0 texture 44b4600 (165a3000), a full-viewport quad (w 23.25), after the world and
+   before the HUD. In VR it covers the whole field with white blotches that stay with the head. NOT matched by the texture alone: 165a3000 is also a cloud frame of the sky dome
+   (program d95be009), which keeps its clouds. Judged on the registers, so on the GPU and the CPU vertex-shader paths alike. */
+static int vr_haze_skip(void) {
+    extern int vr_xr_stage(void), pica_vr_draw_eye(void);
+    static int on = -1; static unsigned cnt[2]; static double last;
+    if (on < 0) {
+        const char *e = getenv("PWR_ALBW_VR_HAZE"); on = vr_xr_stage() >= 2 && !(e && e[0] == '1' && !e[1]);
+        if (vr_xr_stage() >= 2) fprintf(stderr, "vr haze: the screen-locked cloud-haze overlay is %s in VR (PWR_ALBW_VR_HAZE=1 draws it as the game does)\n", on ? "skipped" : "drawn");
+    }
+    if (vr_xr_stage() < 2) return 0;
+    int skip = 0;
+    if (on && (R(0x2BA) & 0xffff) == 0x177 && !imm_active && R(0x228) == 6 && !(R(0x107) & 1) && (R(0x100) >> 8 & 1) && R(0x101) == 0x01160000u && R(0x085) == 0x44b4600u &&
+        f24(R(0x041)) == 120.f && f24(R(0x043)) == 200.f) { skip = 1; cnt[pica_vr_draw_eye()]++; }
+    static unsigned tick;
+    if (!(++tick & 255)) {
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); const double now = (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+        if (now - last >= 1.0) { last = now; fprintf(stderr, "vr haze: skipped %u (L) / %u (R)\n", cnt[0], cnt[1]); cnt[0] = cnt[1] = 0; }
+    }
+    return skip;
+}
 void pica_sw_draw(int indexed) {
+    if (vr_haze_skip()) return;
     {   /* PWR_SKIP_TEX=<hex>: drop the draws with that texture (its address register, 0x085), to see what they are */
         static int st = -1; static uint32_t tex;
         if (st < 0) { const char *e = getenv("PWR_SKIP_TEX"); st = e != NULL; if (e) tex = (uint32_t)strtoul(e, NULL, 16); }
@@ -2644,9 +2804,9 @@ void pica_sw_draw(int indexed) {
     /* (the touch screen's replays are shaded here for their boxes, pica.c pica_overlay_skip; the course HUD's placing pass
        needs none, its groups placed by the viewport: on the GPU, as the rest. Shaded here for each picture it was ~1.5 ms
        of a Steam Deck's GX thread a picture, 2026-12-07) */
-    extern int pica_hud_placing(void);
+    extern int pica_hud_placing(void); extern int pica_vr_hud_cand(void);   /* (H57: a possible 2D draw in VR is shaded here, its vertices tell if it is one) */
     screen_quad_probe_last = screen_quad_probe();
-    if (!screen_quad_probe_last && pica_vk_enabled() && pica_vk_gpu_vs() && pica_vk_vs_ready() && !pica_top_ui() && (!pica_overlay_replaying() || pica_hud_placing()) && !ui_world_probe()) { draw_debug(n, topo, idx, 0); pica_vk_draw(NULL, vlist_index, vlist_slot, nvlist, idx, n, topo); return; }
+    if (!screen_quad_probe_last && pica_vk_enabled() && pica_vk_gpu_vs() && pica_vk_vs_ready() && !pica_top_ui() && (!pica_overlay_replaying() || pica_hud_placing()) && !ui_world_probe() && !pica_vr_hud_cand()) { draw_debug(n, topo, idx, 0); pica_vk_draw(NULL, vlist_index, vlist_slot, nvlist, idx, n, topo); return; }
     if (screen_quad_probe_last) ;   /* (shaded already) */
     else if (nvlist < 128) job_shade(0, 1); else pool_run(job_shade);   /* waking the pool costs more than a small draw */
     draw_debug(n, topo, idx, 1);

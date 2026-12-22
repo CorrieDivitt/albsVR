@@ -132,13 +132,15 @@ static int dpad_circle(int button) {   /* the circle pad direction a pad's D-pad
     return -1;
 }
 static int rs_x, rs_y;
+extern int albw_vr_stick_tilt_consume(void);   /* albw/vr_camera.cpp (H59): the right stick's up/down tilts the VR view: the game does not get it */
 void input_pad_rstick(int x, int y) {
-    const int ax = abs(x), ay = abs(y), m = ax > ay ? ax : ay;
+    const int cy = albw_vr_stick_tilt_consume() ? 0 : y;   /* (rs_y below stays the stick's own) */
+    const int ax = abs(x), ay = abs(cy), m = ax > ay ? ax : ay;
     pthread_mutex_lock(&I);
     rs_x = x; rs_y = y;
     uint32_t bit = 0;
     if (rstick_dpad && m >= (rstick_bits ? 11000 : 16000))   /* past half way; let go under a third */
-        bit = ax > ay ? (x > 0 ? B_RIGHT : B_LEFT) : (y > 0 ? B_UP : B_DOWN);
+        bit = ax > ay ? (x > 0 ? B_RIGHT : B_LEFT) : (cy > 0 ? B_UP : B_DOWN);
     rstick_bits = bit;
     pthread_mutex_unlock(&I);
 }

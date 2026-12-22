@@ -26,18 +26,28 @@
 //   PWR_ALBW_VR_PIVOT=<game units>   the look point's distance from the game camera (the table's middle)   default 21.4
 //   PWR_ALBW_VR_UP=<x>,<y>,<z>       the game world's up axis (default 0,1,0; the log says what the camera's own up row is)
 //   PWR_ALBW_VR_CULL_MARGIN=<f>      the culling field is the rendered one times f (default 1.15)
-//   PWR_ALBW_VR_ANCHOR=camera|target|link   (default link; camera = the base's way) what sets the table middle's HEIGHT (H27): camera = the game camera's eye + pivot x forward (the base's way);
+//   PWR_ALBW_VR_ANCHOR=camera|target|link   (default camera = the base's way; link, target: H27, opt-in) what sets the table middle's HEIGHT (H27): camera = the game camera's eye + pivot x forward (the base's way);
 //                                    target = the camera's look target (cam+0x44+12), link = Link's position (player +0x3D0); the horizontal still follows the camera
 //   PWR_ALBW_VR_ANCHOR_SMOOTH=<s>    critically damped height change time (default 0.5; 0 = none); a 1 unit dead band; link: held while Link moves > 0.4 units/frame up or down
 //   PWR_ALBW_VR_ANCHOR_OFFSET=<u>    added to the anchor's height (game units; default 5.0)
 //   PWR_ALBW_VR_CULL_FIELD=headset|render   the culling's field: the headset's own (default, H38) or the rendered 5:3 one (the old way; the game's draws collapse with it at some head angles)
 //   PWR_ALBW_CULL_TRACE=1            log each culling call for 120 frames after an area change (caller, r3's forward against P1's, the planes)
 //   PWR_ALBW_VR_P1_TRACE=1           log each P1 for 600 frames after an area change (and any frame the camera eye moves > 0.5): eye, forward, middle, cam+0x44.. (9 floats), Link
+// CUT1 (2026-12-22): PWR_ALBW_VR_CUTSCENE=off|table|camera (default off = the code below is as before, nothing here runs): for the game's scripted/low cameras
+// (story scenes, event cameras) the fixed look-point distance (PWR_ALBW_VR_PIVOT, 21.4) puts the scene's subjects behind or above the head and the table's middle
+// under the floor (research\evidence\CAMBACK1, CAMP1). Detection (CutsceneFrame): the camera's forward along the up axis > -0.90 or |target - eye| (cam+0x44 eye,
+// +0x50 target) < 10; the normal room/overworld/dungeon cameras measure -0.97..-0.99 and 20.7-25 (CAMP1 a/c, run33d: all 85 non-scene P1 lines <= -0.97).
+//   table:  the look point (the table's middle) is where the camera's forward line meets the floor, 8..21.4 game units from the camera; k, the head offset and the heading as before.
+//   camera: the head is at the game camera's eye (d = h = 0 about it), life size at PWR_ALBW_VR_CUTSCENE_K game units per metre, the game's heading ahead; the camera's pitch is not applied.
+// Both blend over ~0.5 s (30 P1) between the normal table and the scripted one; entering needs 5 frames in a row, leaving 15 frames of a normal camera.
+//   PWR_ALBW_VR_CUTSCENE=off|table|camera   (default off)    PWR_ALBW_VR_CUTSCENE_K=<game units per metre, camera mode>  (default 1.0)
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include "albw.h"
 #include "common/common_types.h"
 #include "cpu.h"
@@ -69,8 +79,29 @@ const char* const SkipName[3] = {"no camera object", "other camera (layer 1 or 2
 // ---- stage 2a state ----
 bool g_mode2;                       // stage 2a requested (and not refused): P1 writes the table view from the fixed pose
 std::atomic<bool> g_vr2_ready{false};   // the fixed pose is held and the hooks are installed: the writers (here, screen.cpp) are live
-vr_fixed_t g_fx;                    // the fixed pose (copied once; constant afterwards)
+vr_fixed_t g_fx;                    // the fixed pose (copied once; constant afterwards, except centre_pos/centre_rot after a RECENTER1 re-centre)
+std::mutex g_fx_mx;                 // RECENTER1: guards g_fx.centre_* against HudPlace (render thread) while Recentre (game thread) writes them, and g_panel
+void Recentre();                    // RECENTER1, defined after HudPlace
 struct { float h = 0.5f, d = 0.6f, k = 36.f, pivot = 21.4f, up[3] = {0.f, 1.f, 0.f}, cull = 1.15f; } g_t;
+// ---- CUT1: scripted-camera handling (PWR_ALBW_VR_CUTSCENE) ----
+enum { CsOff, CsTable, CsCamera };
+struct {
+    int mode = CsOff; double cam_k = 1.0;
+    bool on; int enter_n, leave_n; double s;           // scripted camera now / frames in a row for / against; blend 0 (the normal table) .. 1 (the scripted one)
+    double piv, d, h, k;                               // this frame's effective look-point distance, table offsets (metres) and game units per metre; Table() reads them while mode != off
+    double dist_raw, floor_y, fwd_u, tgt_dist; const char* floor_src = "-"; bool have_tgt;   // for the trace
+    bool have_floor_mem; double floor_mem; u32 area = 0xFFFFFFFFu;
+} g_cs;
+// ---- H59: the right stick tilts the view (PWR_ALBW_VR_STICK_TILT: default on in stage >= 2; 0 = off, nothing below runs and Table() is as before) ----
+// E = the angle the reference head's line to the table's middle makes with the world's ground, i.e. how steeply you look onto the world: 90 = straight down (bird's eye), 0 = straight on
+// (the ground edge-on, eye level). It starts at the table's own angle E0 = atan(h / d) (so nothing changes until the stick is used) and the stick moves it; the world is turned about
+// the horizontal left-right axis through the table's middle by phi = E - E0 (positive = the world's up axis towards you), so the look point stays where it is.
+// The game's camera matrix is written from this same Table(), so the game's culling (built about that matrix) sees the tilted view.
+bool g_stick_tilt = true, g_stick_invert;
+double g_view_e = -1.0, g_view_e0 = -1.0, g_tilt_phi = 0.0;   // degrees
+std::atomic<int> g_tilt_reset{0};     // INPUT1: R3 (SDL thread) asks, StickTilt (game frame) resets E to E0
+std::atomic<int> g_tilt_consume{0};   // 1: the right stick's up/down is the tilt's, input.c does not give it to the game
+std::atomic<float> g_view_e_pub{-1.f}, g_view_e0_pub{-1.f};
 std::atomic<int> g_eye{-1}, g_layer{-1};   // the eye (0 left, 1 right, else -1; only for the world camera's layer 0) and the layer of the last 0x12FC20
 std::atomic<float> g_world_cot{0.f};       // 2 near / (t - b) of the last frustum the game gave the world camera: tells its culling projections from the other cameras'
 bool g_live;                        // stage 2b: a pose from the ring each P1
@@ -85,7 +116,7 @@ bool g_cull_field_headset = true;   // H38: the culling volume is the headset's 
 
 // ---- H27: height anchor ----
 enum { AnchorCamera, AnchorTarget, AnchorLink };
-int g_anchor = AnchorLink;
+int g_anchor = AnchorCamera;   // owner's decision 2026-12-22: back to the base's way (H27's link anchor is opt-in: PWR_ALBW_VR_ANCHOR=link)
 double g_anchor_smooth = 0.5, g_anchor_off = 5.0;   // 5.0: Link's y 3.0 vs the camera's look point 8.07 in the normal camera (H27 trace), so the usual height is as before
 bool g_anchor_init, g_p1trace;
 double g_anchor_in, g_anchor_cur, g_anchor_vel;   // dead-banded input, smoothed height, its speed (units/s)
@@ -116,12 +147,14 @@ bool Norm(double* a) { const double l = std::sqrt(Dot(a, a)); if (!(l > 1e-9)) r
 // Q turns the game world to the tracking space: game up -> up, the game camera's heading (fh) -> the head's heading (F). All in doubles.
 struct TableInfo { double eye[3], fwd[3], g0[3], up_row[3], fh[3], F[3]; };
 bool Table(const float V[12], float N[12], TableInfo* inf, const float head_rot[9], const float head_pos[3]) {
+    const bool cs = g_cs.mode != CsOff;   // CUT1: with the switch off every value below is the one it always was
+    const double piv = cs ? g_cs.piv : static_cast<double>(g_t.pivot);
     double Rb[3][3], tb[3], U[3] = {g_t.up[0], g_t.up[1], g_t.up[2]};
     for (int r = 0; r < 3; r++) { for (int c = 0; c < 3; c++) Rb[r][c] = V[r * 4 + c]; tb[r] = V[r * 4 + 3]; }
     double eye[3], fwd[3], g0[3];
-    for (int c = 0; c < 3; c++) { eye[c] = -(Rb[0][c] * tb[0] + Rb[1][c] * tb[1] + Rb[2][c] * tb[2]); fwd[c] = -Rb[2][c]; g0[c] = eye[c] + g_t.pivot * fwd[c]; }
+    for (int c = 0; c < 3; c++) { eye[c] = -(Rb[0][c] * tb[0] + Rb[1][c] * tb[1] + Rb[2][c] * tb[2]); fwd[c] = -Rb[2][c]; g0[c] = eye[c] + piv * fwd[c]; }
     if (!Norm(U)) return false;
-    if (g_anchor_on_now) { const double dh = g_anchor_h - Dot(g0, U); for (int c = 0; c < 3; c++) g0[c] += dh * U[c]; }
+    if (g_anchor_on_now && !(cs && g_cs.s > 0.0)) { const double dh = g_anchor_h - Dot(g0, U); for (int c = 0; c < 3; c++) g0[c] += dh * U[c]; }
     double fh[3] = {fwd[0], fwd[1], fwd[2]}, dp = Dot(fh, U);
     for (int c = 0; c < 3; c++) fh[c] -= dp * U[c];
     if (!Norm(fh)) {   // looking straight along the up axis: the screen's up is the ground heading
@@ -138,12 +171,22 @@ bool Table(const float V[12], float N[12], TableInfo* inf, const float head_rot[
     double Rt[3]; Cross(Fh, Upt, Rt);
     double Q[3][3], M[3][3];
     for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Q[i][j] = Rt[i] * rr[j] + Upt[i] * U[j] + Fh[i] * fh[j];
+    double tilt_phi = g_tilt_phi;
+    if (cs && g_cs.mode == CsCamera) tilt_phi *= 1.0 - g_cs.s;   // CUT1: no tilt about the eye in the camera's own view
+    if (tilt_phi != 0.0) {   // H59: turn the world about Rt (the head's right, through the table's middle) by phi: up -> cos(phi) up - sin(phi) heading, i.e. towards the head
+        const double a = tilt_phi * 0.017453292519943295, co = std::cos(a), si = std::sin(a);
+        const double K[3][3] = {{0, -Rt[2], Rt[1]}, {Rt[2], 0, -Rt[0]}, {-Rt[1], Rt[0], 0}};
+        double R[3][3], Q2[3][3];
+        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) R[i][j] = (i == j ? co : 0.0) + si * K[i][j] + (1.0 - co) * Rt[i] * Rt[j];
+        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Q2[i][j] = R[i][0] * Q[0][j] + R[i][1] * Q[1][j] + R[i][2] * Q[2][j];
+        std::memcpy(Q, Q2, sizeof Q);
+    }
     for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) M[i][j] = Rh[0][i] * Q[0][j] + Rh[1][i] * Q[1][j] + Rh[2][i] * Q[2][j];
     // w: the table's middle seen from the head now = (d ahead, h below the REFERENCE head) minus how far the head has moved from there
-    double w[3]; for (int i = 0; i < 3; i++) w[i] = g_t.d * Fh[i] - g_t.h * Upt[i] - (static_cast<double>(head_pos[i]) - g_fx.centre_pos[i]);
+    double w[3]; for (int i = 0; i < 3; i++) w[i] = (cs ? g_cs.d : static_cast<double>(g_t.d)) * Fh[i] - (cs ? g_cs.h : static_cast<double>(g_t.h)) * Upt[i] - (static_cast<double>(head_pos[i]) - g_fx.centre_pos[i]);
     for (int i = 0; i < 3; i++) {
         N[i * 4 + 0] = static_cast<float>(M[i][0]); N[i * 4 + 1] = static_cast<float>(M[i][1]); N[i * 4 + 2] = static_cast<float>(M[i][2]);
-        N[i * 4 + 3] = static_cast<float>(-(M[i][0] * g0[0] + M[i][1] * g0[1] + M[i][2] * g0[2]) + g_t.k * (Rh[0][i] * w[0] + Rh[1][i] * w[1] + Rh[2][i] * w[2]));
+        N[i * 4 + 3] = static_cast<float>(-(M[i][0] * g0[0] + M[i][1] * g0[1] + M[i][2] * g0[2]) + (cs ? g_cs.k : static_cast<double>(g_t.k)) * (Rh[0][i] * w[0] + Rh[1][i] * w[1] + Rh[2][i] * w[2]));
     }
     if (inf) { for (int c = 0; c < 3; c++) { inf->eye[c] = eye[c]; inf->fwd[c] = fwd[c]; inf->g0[c] = g0[c]; inf->up_row[c] = Rb[1][c]; inf->fh[c] = fh[c]; inf->F[c] = Fh[c]; } }
     return true;
@@ -156,7 +199,8 @@ void SetSeparation(u32 cam) {
     float half = Mapped(cam + SplitParams + HalfSep) ? F(rd32(cam + SplitParams + HalfSep)) : 0.f;
     if (g_slider_used > 0.f && half > 1e-6f && std::isfinite(half)) { g_slider_nat = half / g_slider_used; g_split_ok++; }
     else if (g_slider_used > 0.f) g_split_bad++;
-    const float want = 0.5f * g_fx.ipd * g_t.k;   // game units from the middle to each eye
+    const float kk = g_cs.mode != CsOff ? static_cast<float>(g_cs.k) : g_t.k;   // CUT1
+    const float want = 0.5f * g_fx.ipd * kk;   // game units from the middle to each eye
     float slider = g_slider_nat > 0.f ? want / g_slider_nat : 1.f;
     if (!std::isfinite(slider) || slider < 0.01f) slider = 0.01f;
     if (slider > 50.f) slider = 50.f;
@@ -167,7 +211,7 @@ void SetSeparation(u32 cam) {
     if (first_bad) told_bad = true;
     if (Say(n) || first_bad)
         std::fprintf(stderr, "vr2: separation: the game's last half separation %.4f at slider %.3f (%.4f per slider unit; %u good, %u without a reading); wanted half %.4f (IPD %.1f mm x k %.1f), slider now %.3f\n",
-                     half, g_slider_used, g_slider_nat, g_split_ok, g_split_bad, want, g_fx.ipd * 1000.f, g_t.k, slider);
+                     half, g_slider_used, g_slider_nat, g_split_ok, g_split_bad, want, g_fx.ipd * 1000.f, kk, slider);
     g_slider_used = slider; g_slider_owned = true;
 }
 
@@ -182,6 +226,70 @@ bool LinkPos(float p[3]) {
     for (int i = 0; i < 3; i++) { p[i] = F(rd32(l + 0x3D0 + 4 * i)); if (!std::isfinite(p[i]) || std::fabs(p[i]) >= 999.f) return false; }   // 1000 x3 is the game's "not placed yet"
     
     return true;
+}
+
+// CUT1: once per P1 (before AnchorFrame, only when PWR_ALBW_VR_CUTSCENE is table or camera): detect a scripted camera, set this frame's effective table values (g_cs)
+void CutsceneFrame(u32 cam, const float V[12]) {
+    double U[3] = {g_t.up[0], g_t.up[1], g_t.up[2]};
+    Norm(U);
+    double eye[3], fwd[3];
+    for (int c = 0; c < 3; c++) { eye[c] = -(V[0*4+c] * V[3] + V[1*4+c] * V[7] + V[2*4+c] * V[11]); fwd[c] = -V[2*4+c]; }
+    const double eyeU = Dot(eye, U), fwdU = Dot(fwd, U);
+    float t[9] = {0}; const bool have_t = Mapped(cam + 0x44) && Mapped(cam + 0x44 + 36);
+    if (have_t) for (int i = 0; i < 9; i++) t[i] = F(rd32(cam + 0x44 + 4 * i));
+    double tgt[3] = {t[3], t[4], t[5]}, tdist = 0.0;
+    bool tok = have_t;
+    for (int i = 0; i < 3 && tok; i++) if (!std::isfinite(tgt[i])) tok = false;
+    if (tok) tdist = std::sqrt((tgt[0]-eye[0])*(tgt[0]-eye[0]) + (tgt[1]-eye[1])*(tgt[1]-eye[1]) + (tgt[2]-eye[2])*(tgt[2]-eye[2]));
+    u32 area = 0xFFFFFFFEu;
+    if (Mapped(0x709DF8)) { const u32 sm = rd32(0x709DF8); if (Mapped(sm + 0x20)) area = (rd32(sm + 0x18) & 0xFF) << 24 | (rd32(sm + 0x1C) & 0xFFFFFF); }
+    if (area != g_cs.area) { g_cs.area = area; g_cs.have_floor_mem = false; }   // the remembered floor belongs to the area it was seen in
+    // the scripted/low camera: shallow forward, or a target that is only a direction point (2.00 along the look in Demo2)
+    const bool raw = fwdU > -0.90 || (tok && tdist < 10.0);
+    const bool normal = fwdU < -0.95 && (!tok || tdist > 15.0);   // hysteresis: leaving needs a clearly normal camera
+    if (!g_cs.on) { g_cs.enter_n = raw ? g_cs.enter_n + 1 : 0; g_cs.leave_n = 0; }
+    else { g_cs.leave_n = normal ? g_cs.leave_n + 1 : 0; g_cs.enter_n = 0; }
+    if (!g_cs.on && g_cs.enter_n >= 5) {
+        g_cs.on = true; g_cs.enter_n = 0;
+        std::fprintf(stderr, "vr cutscene: %s on (camera forward y %.3f, |target-eye| %.2f)\n", g_cs.mode == CsTable ? "table" : "camera", fwdU, tok ? tdist : -1.0);
+    } else if (g_cs.on && g_cs.leave_n >= 15) {
+        g_cs.on = false; g_cs.leave_n = 0;
+        std::fprintf(stderr, "vr cutscene: %s off (camera forward y %.3f, |target-eye| %.2f)\n", g_cs.mode == CsTable ? "table" : "camera", fwdU, tok ? tdist : -1.0);
+    }
+    // the floor: what the last normal camera of this area looked at (target y - 1.5: CAMP1), else Link's place if the game has put him near the camera, else 0
+    if (!g_cs.on && g_cs.s <= 0.0 && tok && tdist > 15.0) { g_cs.floor_mem = Dot(tgt, U) - 1.5; g_cs.have_floor_mem = true; }
+    double floor_y = 0.0; const char* src = "0";
+    float lk[3];
+    if (g_cs.have_floor_mem) { floor_y = g_cs.floor_mem; src = "last normal camera"; }
+    else if (LinkPos(lk) && (lk[0] != 0.f || lk[1] != 0.f || lk[2] != 0.f)) {
+        const double dx = lk[0]-eye[0], dy = lk[1]-eye[1], dz = lk[2]-eye[2];
+        if (dx*dx + dy*dy + dz*dz < 60.0*60.0) { floor_y = lk[0]*U[0] + lk[1]*U[1] + lk[2]*U[2]; src = "Link"; }
+    }
+    // where the forward line meets the floor, 8..21.4 units from the camera (12 if it never does: level or rising camera, eye under the floor)
+    double dist = 12.0;
+    if (fwdU < -0.02 && eyeU > floor_y) dist = (eyeU - floor_y) / -fwdU;
+    dist = std::fmax(8.0, std::fmin(21.4, dist));
+    g_cs.dist_raw = dist; g_cs.floor_y = floor_y; g_cs.floor_src = src; g_cs.fwd_u = fwdU; g_cs.tgt_dist = tok ? tdist : -1.0; g_cs.have_tgt = tok;
+    // blend 0 .. 1 over ~30 frames
+    g_cs.s += g_cs.on ? 1.0 / 30.0 : -1.0 / 30.0;
+    g_cs.s = std::fmax(0.0, std::fmin(1.0, g_cs.s));
+    const double s = g_cs.s, kn = g_t.k;
+    g_cs.d = g_t.d; g_cs.h = g_t.h; g_cs.k = kn; g_cs.piv = g_t.pivot;
+    if (g_cs.mode == CsTable) {
+        g_cs.piv = g_t.pivot * (1.0 - s) + dist * s;
+    } else {   // camera: the look point slides to the eye, the table offsets go to 0, game units per metre go from the table's to life size
+        g_cs.piv = g_t.pivot * (1.0 - s);
+        g_cs.d = g_t.d * (1.0 - s); g_cs.h = g_t.h * (1.0 - s);
+        g_cs.k = std::exp(std::log(kn) * (1.0 - s) + std::log(g_cs.cam_k) * s);
+    }
+    if (g_p1trace && (g_cs.on || s > 0.0)) {
+        double fh[3] = {fwd[0], fwd[1], fwd[2]}; const double dp = Dot(fh, U); for (int c = 0; c < 3; c++) fh[c] -= dp * U[c];
+        const bool fo = Norm(fh);
+        double g0[3], head[3];
+        for (int c = 0; c < 3; c++) { g0[c] = eye[c] + g_cs.piv * fwd[c]; head[c] = g0[c] - (fo ? g_cs.d * g_cs.k * fh[c] : 0.0) + g_cs.h * g_cs.k * U[c]; }   // the head's place in game units (reference head, no head motion)
+        std::fprintf(stderr, "vr-cs: mode %s on %d s %.2f fwdY %.3f |t-e| %.2f floor %.2f (%s) dist %.2f -> middle %.3f %.3f %.3f head %.3f %.3f %.3f k %.3f eye %.3f %.3f %.3f\n",
+                     g_cs.mode == CsTable ? "table" : "camera", g_cs.on ? 1 : 0, s, fwdU, tok ? tdist : -1.0, floor_y, src, dist, g0[0], g0[1], g0[2], head[0], head[1], head[2], g_cs.k, eye[0], eye[1], eye[2]);
+    }
 }
 
 // once per P1: pick this frame's anchor height (g_anchor_on_now/g_anchor_h) and write the trace
@@ -243,6 +351,42 @@ void AnchorFrame(u32 cam, const float V[12]) {
     last_eye[0] = eye[0]; last_eye[1] = eye[1]; last_eye[2] = eye[2]; have_eye = true;
 }
 
+extern "C" int albw_pointer_stick(void);
+extern "C" void input_sticks(int* lx, int* ly, int* rx, int* ry);
+// H59: once per P1 (game frame): the right stick's up/down moves E (30 deg/s at full deflection past a 20% dead zone; up = towards straight on, PWR_ALBW_VR_STICK_TILT_INVERT=1: the other way)
+void StickTilt() {
+    static std::chrono::steady_clock::time_point last{}, last_log{}; static bool have, pending; static double logged = -1.0;
+    const auto now = std::chrono::steady_clock::now();
+    double dt = have ? std::chrono::duration<double>(now - last).count() : 0.0; last = now; have = true;
+    if (!(dt >= 0.0)) dt = 0.0; if (dt > 0.1) dt = 0.1;
+    if (g_view_e < 0.0) {
+        g_view_e0 = g_view_e = std::atan2(static_cast<double>(g_t.h), static_cast<double>(g_t.d)) * 57.29577951308232;
+        g_view_e_pub.store(static_cast<float>(g_view_e)); g_view_e0_pub.store(static_cast<float>(g_view_e0));
+        std::fprintf(stderr, "vr view tilt: on (PWR_ALBW_VR_STICK_TILT=0: off): the right stick up/down tilts the view between 90 deg (straight down) and 0 deg (straight on), 30 deg/s, R3 = reset to the start; it starts at %.1f deg (the table's own); the stick's up/down is not given to the game while it is on (menus with the pointer excepted)\n", g_view_e0);
+    }
+    if (g_tilt_reset.exchange(0) != 0) {   // INPUT1: R3
+        g_view_e = g_view_e0; g_tilt_phi = 0.0; g_view_e_pub.store(static_cast<float>(g_view_e)); pending = false; logged = g_view_e;
+        std::fprintf(stderr, "vr view tilt: reset by R3 to %.1f deg\n", g_view_e0);
+    }
+    int lx = 0, ly = 0, rx = 0, ry = 0; input_sticks(&lx, &ly, &rx, &ry);
+    const bool consume = albw_pointer_stick() == 0;
+    g_tilt_consume.store(consume ? 1 : 0, std::memory_order_relaxed);
+    double v = ry / 32768.0; const double av = std::fabs(v);
+    v = av < 0.2 ? 0.0 : (v < 0 ? -1.0 : 1.0) * (av - 0.2) / 0.8;
+    if (g_stick_invert) v = -v;
+    if (consume && v != 0.0) {
+        g_view_e -= v * 30.0 * dt;
+        if (g_view_e < 0.0) g_view_e = 0.0; if (g_view_e > 90.0) g_view_e = 90.0;
+        g_tilt_phi = g_view_e - g_view_e0;
+        g_view_e_pub.store(static_cast<float>(g_view_e));
+        pending = true;
+    }
+    const double since = std::chrono::duration<double>(now - last_log).count();
+    if (pending && std::fabs(g_view_e - logged) > 0.05 && (since > 0.5 || (v == 0.0 && since > 0.2))) {
+        std::fprintf(stderr, "vr view tilt: %.1f deg (right stick)\n", g_view_e); logged = g_view_e; last_log = now; if (v == 0.0) pending = false;
+    }
+}
+
 void TurnHook(CPU* c) {
     const u32 tr = Mapped(static_cast<u32>(TaskRenderPtr)) ? rd32(static_cast<u32>(TaskRenderPtr)) : 0;
     if (!Mapped(tr + CamSlot)) { Skip(0, c->r[0], 0); return; }
@@ -253,6 +397,7 @@ void TurnHook(CPU* c) {
         g_vr2_ready.store(true, std::memory_order_release);
         std::fprintf(stderr, "vr2: the fixed head pose is held (waited %u P1 calls): the table view, the headset's fields of view and the IPD separation are live\n", g_wait_logged);
     }
+    if (g_live) Recentre();   // RECENTER1: if the runtime re-centred the space, the table and the HUD are placed again (before this frame's pose is taken)
     if (g_live) {   // stage 2b: this frame's head pose (it gets an id: everything drawn after this P1 until the next carries it)
         if (!vr_xr_pose_take(&g_pose)) { Skip(0, c->r[0], cam); return; }
     } else { std::memset(&g_pose, 0, sizeof g_pose); g_pose.p = g_fx; }
@@ -272,7 +417,9 @@ void TurnHook(CPU* c) {
     }
     float N[12];
     TableInfo ti{};
+    if (g_mode2 && g_cs.mode != CsOff) CutsceneFrame(cam, V);
     if (g_mode2) AnchorFrame(cam, V);
+    if (g_mode2 && g_stick_tilt) StickTilt();
     if (g_mode2) {
         if (!Table(V, N, &ti, g_pose.p.centre_rot, g_pose.p.centre_pos)) { Skip(2, c->r[0], cam); return; }
     } else {
@@ -363,6 +510,110 @@ extern "C" int albw_vr2_tangents(int eye, float t[4], int culling) {
     }
     return 1;
 }
+// H57 (PWR_ALBW_VR_HUD, pica_vk.c): the 2D (HUD, dialogue, menus) is drawn to the same pixels in both eyes, whose fields are asymmetric, so its rays diverge. This is the clip-space
+// scale and the offsets (image right and up positive, in the eye's render field) that put the whole 3DS screen on a head-locked panel `dist` m away, `width` m wide, its middle
+// `down_deg` below the head's forward and on the middle between the eyes: from the left eye that middle lies +ipd/(2 dist) to the right in tangent.
+extern "C" int albw_vr2_hud_map(int eye, float dist, float width, float down_deg, float* scale, float* across, float* down, float* ipd) {
+    if (eye < 0 || eye > 1 || !g_vr2_ready.load(std::memory_order_acquire) || !(dist > 0.f) || !(width > 0.f)) return 0;
+    const float* t = g_fx.tan_render[eye];
+    const float hw = 0.5f * (t[1] - t[0]), cx = 0.5f * (t[0] + t[1]), hh = 0.5f * (t[2] - t[3]), cy = 0.5f * (t[2] + t[3]);
+    if (!(hw > 0.f) || !(hh > 0.f)) return 0;
+    const float a = 0.5f * width / dist;   // half the panel in tangent (the panel keeps the 3DS's 5:3, the render field is 5:3 too)
+    *scale = a / hw;
+    *across = ((eye == 0 ? 1.f : -1.f) * 0.5f * g_fx.ipd / dist - cx) / hw;
+    *down = (std::tan(-down_deg * 0.017453292519943295f) - cy) / hh;
+    *ipd = g_fx.ipd;
+    return 1;
+}
+// H58 (PWR_ALBW_VR_HUD=world,<distance m>,<width m>,<down deg>, pica_vk.c): the 2D layer as a flat panel FIXED in the tracking (play) space, the same space the table lives in. It is
+// placed once from the reference head pose (g_fx, the one that placed the table; there is no recentre event in this code: g_fx is taken once and never changes, so a recentre would
+// be the place to call HudPlace again), `dist` m away straight ahead along the reference head's ground heading, its middle `down_deg` below the reference eye height, tilted to face
+// that eye, `width` m wide and 0.6 x that high (the 3DS's 400x240). The panel's pose is this one struct. PER-ELEMENT PLACEMENT would hook in here: g_panel becomes an array
+// (one pose per HUD item: hearts, items, minimap, dialogue ...) and pica_vk.c's classifier (vrh_decide: it knows each draw's box and shader/texture) passes the element's index in.
+// Not built: one panel for the whole 2D layer.
+namespace {
+struct HudPanel {
+    bool ok; float dist, width, height, down_deg;
+    double c[3], right[3], up[3], normal[3];   // the middle, the panel's right and up axes, the normal (towards the eye): tracking space, metres
+    double ref_pos[3], heading[3];            // the reference head's middle and its ground heading
+};
+HudPanel g_panel;
+void HudPlace(float dist, float width, float down_deg) {
+    double Fh[3] = {-static_cast<double>(g_fx.centre_rot[2]), 0.0, -static_cast<double>(g_fx.centre_rot[8])};   // the same heading Table() uses
+    if (!Norm(Fh)) { Fh[0] = g_fx.centre_rot[1]; Fh[1] = 0.0; Fh[2] = g_fx.centre_rot[7]; if (!Norm(Fh)) { Fh[0] = 0; Fh[1] = 0; Fh[2] = -1; } }
+    const double Up[3] = {0, 1, 0}, d = down_deg * 0.017453292519943295, co = std::cos(d), si = std::sin(d);
+    HudPanel& p = g_panel;
+    p.dist = dist; p.width = width; p.height = width * 0.6f; p.down_deg = down_deg;
+    for (int i = 0; i < 3; i++) {
+        p.ref_pos[i] = g_fx.centre_pos[i]; p.heading[i] = Fh[i];
+        p.c[i] = g_fx.centre_pos[i] + dist * (co * Fh[i] - si * Up[i]);
+        p.normal[i] = -co * Fh[i] + si * Up[i];
+    }
+    Cross(Fh, Up, p.right); Norm(p.right);
+    Cross(p.normal, p.right, p.up); Norm(p.up);
+    p.ok = true;
+    std::fprintf(stderr, "vr hud: world panel placed in the play space (tracking space, metres): middle (%.3f %.3f %.3f), right (%.3f %.3f %.3f), up (%.3f %.3f %.3f), normal to the eye (%.3f %.3f %.3f); "
+                         "%.2f m from the reference head at (%.3f %.3f %.3f) heading (%.3f %.3f %.3f), %.2f m wide x %.2f m high, middle %.1f deg below that eye, tilted to face it; fixed in the play space (placed again on a re-centre: PWR_ALBW_VR_FOLLOW_RECENTER)\n",
+                 p.c[0], p.c[1], p.c[2], p.right[0], p.right[1], p.right[2], p.up[0], p.up[1], p.up[2], p.normal[0], p.normal[1], p.normal[2], dist,
+                 p.ref_pos[0], p.ref_pos[1], p.ref_pos[2], Fh[0], Fh[1], Fh[2], p.width, p.height, down_deg);
+}
+}
+// RECENTER1 (PWR_ALBW_VR_FOLLOW_RECENTER, default on in stage 3; =0: vr_xr_recentre_poll never fires): the runtime moved the origin of our reference space. The new reference head (located by
+// the XR thread at the first frame at or after the event's changeTime, the way the start-up latch does) replaces the heading and position the table (Table(): Fh, centre_pos) and the HUD panel
+// (HudPlace) were placed from. Game thread, from TurnHook, before the pose of this P1 is taken.
+namespace {
+void Recentre() {
+    static unsigned seen;
+    vr_fixed_t n;
+    if (!vr_xr_recentre_poll(&seen, &n)) return;
+    double Fh[3];
+    {
+        std::lock_guard<std::mutex> lk(g_fx_mx);
+        for (int i = 0; i < 3; i++) g_fx.centre_pos[i] = n.centre_pos[i];
+        for (int i = 0; i < 9; i++) g_fx.centre_rot[i] = n.centre_rot[i];
+        Fh[0] = -static_cast<double>(g_fx.centre_rot[2]); Fh[1] = 0.0; Fh[2] = -static_cast<double>(g_fx.centre_rot[8]);   // the heading as Table() and HudPlace take it
+        if (!Norm(Fh)) { Fh[0] = g_fx.centre_rot[1]; Fh[1] = 0.0; Fh[2] = g_fx.centre_rot[7]; if (!Norm(Fh)) { Fh[0] = 0; Fh[1] = 0; Fh[2] = -1; } }
+        if (g_panel.ok) HudPlace(g_panel.dist, g_panel.width, g_panel.down_deg);
+    }
+    std::fprintf(stderr, "vr: re-centre: table and HUD placed again for the head at (%.3f %.3f %.3f) heading (%.3f %.3f %.3f)%s (re-centre #%u; PWR_ALBW_VR_FOLLOW_RECENTER=0 turns this off)\n",
+                 n.centre_pos[0], n.centre_pos[1], n.centre_pos[2], Fh[0], Fh[1], Fh[2], g_panel.ok ? "" : " (the HUD is not a world panel: only the table)", seen);
+}
+}
+// The map of the game's 2D (clip x, y, w of a draw's vertices as the game's shader made them; w about 1460, one w across the draw) to the clip x', y', w' of the eye image, as a
+// 3x3 row-major M: (x', y', w') = M (x, y, w). The game's NDC X = x/w runs along the 3DS framebuffer's 240 (image up with sign sx), Y along its 400 (image right with sign sy) (the
+// measured clip signs of the classifier); a panel point is middle + (sy Y W/2) right + (sx X H/2) up; seen from THIS eye of THE pose the draw's command list was tagged with (the one its
+// world draws were made for: eye = middle of the eyes +- ipd/2 along the head's right axis, the head's orientation, the render field: as the table view and the separation make the world),
+// x'/w', y'/w' are the image's NDC. All linear in (x, y, w), so a plane is exact (and w' varies when the head turns: the texture is interpolated perspective-correctly).
+// Returns 1 = ok; *from_ring: 1 the tagged pose was used (or stage 2a's fixed one), 0 it was gone from the ring and the newest P1's was used.
+extern "C" int albw_vr2_hud_world(int eye, float dist, float width, float down_deg, float sx, float sy, float M[9], int* from_ring) {
+    if (eye < 0 || eye > 1 || !g_vr2_ready.load(std::memory_order_acquire) || !(dist > 0.f) || !(width > 0.f)) return 0;
+    HudPanel p;
+    { std::lock_guard<std::mutex> lk(g_fx_mx);   // RECENTER1: HudPlace reads g_fx.centre_*, which Recentre rewrites
+      if (!g_panel.ok || g_panel.dist != dist || g_panel.width != width || g_panel.down_deg != down_deg) HudPlace(dist, width, down_deg);
+      p = g_panel; }
+    const float* t = g_fx.tan_render[eye];
+    const double hw = 0.5 * (t[1] - t[0]), cx = 0.5 * (t[0] + t[1]), hh = 0.5 * (t[2] - t[3]), cy = 0.5 * (t[2] + t[3]);
+    if (!(hw > 0.0) || !(hh > 0.0)) return 0;
+    vr_pose_t pp; int ring = 1;
+    if (g_live) { ring = vr_xr_pose_of_cmd(&pp); if (!ring) pp.p = g_pose.p; } else pp.p = g_fx;
+    *from_ring = ring;
+    const float* R = pp.p.centre_rot;
+    const double rx[3] = {R[0], R[3], R[6]}, ry[3] = {R[1], R[4], R[7]}, rb[3] = {R[2], R[5], R[8]};   // the head's right, up, back
+    double E[3]; for (int i = 0; i < 3; i++) E[i] = pp.p.centre_pos[i] + (eye ? 0.5 : -0.5) * g_fx.ipd * rx[i];
+    double v[3][3];   // the three input columns x, y, w as vectors in the tracking space
+    for (int i = 0; i < 3; i++) {
+        v[0][i] = p.up[i] * (sx * 0.5 * p.height);
+        v[1][i] = p.right[i] * (sy * 0.5 * p.width);
+        v[2][i] = p.c[i] - E[i];
+    }
+    for (int j = 0; j < 3; j++) {
+        const double xe = Dot(rx, v[j]), ye = Dot(ry, v[j]), ze = Dot(rb, v[j]);   // eye space: x right, y up, z back (the point is at -z)
+        M[0 * 3 + j] = static_cast<float>(sx * (ye + cy * ze) / hh);
+        M[1 * 3 + j] = static_cast<float>(sy * (xe + cx * ze) / hw);
+        M[2 * 3 + j] = static_cast<float>(-ze);
+    }
+    return 1;
+}
 // the frustum the game gave an eye (t b l r at the near plane) and what was written; logs the first of each eye and one in 600
 extern "C" void albw_vr2_note_frustum(int eye, const float game[4], const float wrote[4], float near_plane) {
     const unsigned n = ++g_fr_n[eye];
@@ -404,6 +655,18 @@ extern "C" int albw_vr2_head_pose(float pos[3], float rot[9], unsigned* id, floa
     *id = g_pose.id; *ipd = g_pose.p.ipd; *cant_deg = g_pose.p.cant_deg;
     return 1;
 }
+// H59: the view's steepness for the capture's files and input.c: 1 if the stick tilt is on (e = angle now, e0 = the table's own, degrees)
+extern "C" int albw_vr2_view_tilt(float* e, float* e0) {
+    if (!g_mode2 || !g_stick_tilt) return 0;
+    *e = g_view_e_pub.load(); *e0 = g_view_e0_pub.load();
+    return 1;
+}
+// INPUT1: video.c, R3 pressed: 1 = the stick tilt is on and the reset is asked for (taken on the next game frame), 0 = off (R3 stays what it was)
+extern "C" int albw_vr2_tilt_reset_request(void) {
+    if (!g_mode2 || !g_stick_tilt || g_view_e0 < 0.0) return 0;
+    g_tilt_reset.store(1); return 1;
+}
+extern "C" int albw_vr_stick_tilt_consume(void) { return g_tilt_consume.load(std::memory_order_relaxed); }   // input.c: 1 = the right stick's up/down is not the game's
 extern "C" int albw_vr2_slider_owned(void) { return g_slider_owned ? 1 : 0; }   // gsp.c: leave the 3D slider word alone
 
 // PWR_ALBW_LINK_MTX_TRACE=1: Link's model matrices and how far their up axis leans from the world's Y (H40): each frame for 120 frames after an
@@ -473,6 +736,9 @@ extern "C" void albw_vrcam_frame(void) {
             char* p; const float h = std::strtof(e, &p);
             if (p != e) { g_t.h = h; if (*p == ',') { const float d = std::strtof(p + 1, &p); g_t.d = d; if (*p == ',') { const float k = std::strtof(p + 1, &p); if (k > 0.1f) g_t.k = k; } } }
         }
+        if (const char* e = std::getenv("PWR_ALBW_VR_STICK_TILT")) g_stick_tilt = !(*e == '0');
+        if (const char* e = std::getenv("PWR_ALBW_VR_STICK_TILT_INVERT")) g_stick_invert = *e && *e != '0';
+        if (!g_stick_tilt) std::fprintf(stderr, "vr view tilt: off (PWR_ALBW_VR_STICK_TILT=0)\n");
         if (const char* e = std::getenv("PWR_ALBW_VR_PIVOT")) { const float v = std::strtof(e, nullptr); if (v > 0.1f) g_t.pivot = v; }
         if (const char* e = std::getenv("PWR_ALBW_VR_UP")) {
             float u[3]; char* p = const_cast<char*>(e); bool ok = true;
@@ -487,6 +753,13 @@ extern "C" void albw_vrcam_frame(void) {
         if (const char* e = std::getenv("PWR_ALBW_VR_ANCHOR_OFFSET")) g_anchor_off = std::atof(e);
         if (const char* e = std::getenv("PWR_ALBW_VR_CULL_FIELD")) g_cull_field_headset = std::strcmp(e, "render") != 0;
         if (const char* e = std::getenv("PWR_ALBW_CULL_TRACE")) g_cull_trace = *e && std::strcmp(e, "0") != 0;
+        if (const char* e = std::getenv("PWR_ALBW_VR_CUTSCENE")) {
+            if (!std::strcmp(e, "table")) g_cs.mode = CsTable; else if (!std::strcmp(e, "camera")) g_cs.mode = CsCamera;
+            else if (*e && std::strcmp(e, "off") && std::strcmp(e, "0")) std::fprintf(stderr, "vr cutscene: PWR_ALBW_VR_CUTSCENE=%s not understood (off, table or camera); off\n", e);
+        }
+        if (const char* e = std::getenv("PWR_ALBW_VR_CUTSCENE_K")) { const double v = std::atof(e); if (v > 0.05 && v < 1000.0) g_cs.cam_k = v; }
+        std::fprintf(stderr, "vr cutscene: %s (PWR_ALBW_VR_CUTSCENE=off|table|camera), camera mode life size %.3f game units per metre (PWR_ALBW_VR_CUTSCENE_K)\n",
+                     g_cs.mode == CsTable ? "table mode" : g_cs.mode == CsCamera ? "camera mode" : "off", g_cs.cam_k);
         if (const char* e = std::getenv("PWR_ALBW_VR_P1_TRACE")) g_p1trace = *e && std::strcmp(e, "0") != 0;
         std::fprintf(stderr, "vr2: height anchor: %s (PWR_ALBW_VR_ANCHOR), smoothing %.2f s, offset %.2f, trace %s\n", g_anchor == AnchorCamera ? "camera (the base's way)" : g_anchor == AnchorTarget ? "target (cam+0x50)" : "link (player +0x3D0)", g_anchor_smooth, g_anchor_off, g_p1trace ? "on" : "off");
         if (const char* e = std::getenv("PWR_ALBW_VR_CULL_MARGIN")) { const float v = std::strtof(e, nullptr); if (v >= 1.f && v < 4.f) g_t.cull = v; }

@@ -2082,7 +2082,8 @@ extern "C" float albw_zoom_factor(void) { return ZoomFactor(); }
 extern "C" void albw_sm3dl_fixes_install(void) {
     { extern void albw_rumble_install(void); albw_rumble_install(); }   // (rumble_glue.cpp: the sound-effect cues)
     { extern void albw_capture_install(void); albw_capture_install(); }   // (capture.cpp: PWR_ALBW_CAPTURE=1, the owner's "capture this frame")
-    { extern void albw_neighbours_install(void); albw_neighbours_install(); }   // (neighbours.cpp: the terrain past the area)
+    { extern void albw_neighbours_install(void); albw_neighbours_install(); }
+    { extern void albw_hud_panes_install(void); albw_hud_panes_install(); }   // (hud_panes.cpp: PWR_ALBW_VR_HUD_PANES=1, log only)   // (neighbours.cpp: the terrain past the area)
     { extern void albw_coop_install(void); albw_coop_install(); }   // (coop.cpp: the other players' Links)
     { extern void albw_messages_install(void); albw_messages_install(); }   // (font_glyphs.cpp: the delete prompt's buttons)
     // (the function's first instructions as this game has them: push {r4-r7, lr}; mov r4, r0)

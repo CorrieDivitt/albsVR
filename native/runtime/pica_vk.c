@@ -2884,6 +2884,111 @@ static void nbc_finish(uint32_t n, uint32_t nvlist, uint32_t nidx, uint32_t imin
     nbc_pend.slot = NULL;
 }
 
+/* H57, PWR_ALBW_VR_HUD=<distance m>,<width m>[,<down deg>] (VR stage >= 2; default 1.0,0.8,12; 0 = off, the draws exactly as before): the game's 2D (HUD, dialogue, menus) is
+   drawn into the top target after the world, without a depth test, to the SAME pixels in both eyes; the eyes' fields are asymmetric, so those rays diverge and the 2D cannot be
+   fused. Each such draw is placed per eye by a clip-space scale and offset (the ms/mo below, as the 3DS-mode world's, here composed on top) so it lies on a head-locked panel
+   of that width, that far away, that far below the forward (vr_camera.cpp albw_vr2_hud_map). Done outside albw_single()'s block, which never runs in VR (VR forces 3DS mode).
+   A 2D draw: the top viewport (120/200) into the 240x400 target, depth test off, stencil test off (the shadow resolve quad), not the sky's vertex shader, not a copy of a
+   render target (VRAM texture), every vertex's w the same within 1% (no perspective; NOT w = 1: the game's 2D has w about 1460-1510, measured in the draw dump); a draw covering the whole screen (a fade, a dim) is left as it is. The classifier needs
+   the shaded vertices: pica_vr_hud_cand() keeps such draws on the CPU shading path (pica_sw.c), a few draws a frame (PWR_VK_CPU_VS=1 has them all). */
+/* H58: PWR_ALBW_VR_HUD=world,<distance m>,<width m>,<down deg> (the default, 1.5,1.2,10): the 2D is a flat panel FIXED in the play space, so it stays where it is when the head moves
+   (vr_camera.cpp albw_vr2_hud_world: per draw a 3x3 map of the draw's (x, y, w) to the eye's (x', y', w') with the eye and pose the draw's command list was made for; the panel's pose
+   is one struct there, where a per-element placement would hook in). PWR_ALBW_VR_HUD=head,<d>,<w>,<down> (or the old <d>,<w>[,<down>]) is H57's head-locked panel (scale and offset),
+   0 = off. A world panel's draw behind the eye or wholly out of the image is dropped (counted). */
+static struct { float d, w, dn; int on; float sx, sy; int mode; } vrh = { 1.5f, 1.2f, 10.f, -1, 1.f, -1.f, 1 };   /* mode 1 world, 0 head */   /* sx, sy: the sign of clip x (down the screen) and y (across) against the image's up and right */
+static struct { unsigned mapped, full, stencil, scis, replays, tex, notready, eyemis, behind, outv, posemiss; } vrhc[2];   /* per eye, since the last log line */
+static int vrh_active(void) {
+    if (vrh.on < 0) {
+        extern int vr_xr_stage(void);
+        const char *e = getenv("PWR_ALBW_VR_HUD"); vrh.on = vr_xr_stage() >= 2;
+        if (e && e[0] == '0' && !e[1]) vrh.on = 0;
+        else if (e && *e && vrh.on) {
+            const char *q = e; int mode = -1;
+            if (!strncmp(q, "world", 5)) { mode = 1; q += 5; } else if (!strncmp(q, "head", 4)) { mode = 0; q += 4; }
+            if (mode >= 0 && !*q) vrh.mode = mode;   /* the word alone: the default numbers */
+            else if (mode >= 0 && *q == ',') {
+                float d = vrh.d, w = vrh.w, dn = vrh.dn; const int k = sscanf(q + 1, "%f,%f,%f", &d, &w, &dn);
+                if (k >= 1 && d > 0.05f && w > 0.01f) { vrh.mode = mode; vrh.d = d; vrh.w = w; vrh.dn = dn; }
+                else fprintf(stderr, "vr hud: PWR_ALBW_VR_HUD='%s' not understood (world|head,distance m,width m,down deg): the defaults are used\n", e);
+            } else if (mode < 0) {   /* H57's form: <distance m>,<width m>[,<down deg>] = head-locked */
+                float d, w, dn = vrh.dn; const int k = sscanf(e, "%f,%f,%f", &d, &w, &dn);
+                if (k >= 2 && d > 0.05f && w > 0.01f) { vrh.mode = 0; vrh.d = d; vrh.w = w; vrh.dn = dn; }
+                else fprintf(stderr, "vr hud: PWR_ALBW_VR_HUD='%s' not understood (world|head,distance m,width m,down deg): the defaults are used\n", e);
+            } else fprintf(stderr, "vr hud: PWR_ALBW_VR_HUD='%s' not understood (world|head,distance m,width m,down deg): the defaults are used\n", e);
+        }
+        const char *sg = getenv("PWR_ALBW_VR_HUD_SIGNS");   /* (a test: the signs of clip x and y, e.g. -1,1) */
+        if (sg) { float a, b; if (sscanf(sg, "%f,%f", &a, &b) == 2) { vrh.sx = a; vrh.sy = b; } }
+        if (vr_xr_stage() >= 2) fprintf(stderr, "vr hud: %s, mode %s: distance %.2f m, width %.2f m, %.1f deg down (PWR_ALBW_VR_HUD=world|head,<distance m>,<width m>,<down deg>; =0 off); clip signs x %+.0f y %+.0f; the world panel's place in the play space is logged when the reference pose exists\n", vrh.on ? "on" : "off", vrh.on ? (vrh.mode ? "world (a panel fixed in the play space)" : "head (a head-locked panel)") : "-", vrh.d, vrh.w, vrh.dn, vrh.sx, vrh.sy);
+    }
+    return vrh.on;
+}
+/* the state-only part of the test (pica_sw.c asks it before the shading); count: tally the draws it leaves out */
+static int vrh_state(int count) {
+    if (!vrh_active()) return 0;
+    if (f24(R(0x041)) != 120.f || f24(R(0x043)) != 200.f || (R(0x11E) & 0x7ff) != 240 || ((R(0x11E) >> 12) & 0x3ff) + 1 != 400) return 0;
+    if (R(0x107) & 1) return 0;   /* depth test on: the world */
+    extern int pica_vr_sky_vs(void), pica_vr_draw_eye(void);
+    if (pica_vr_sky_vs()) return 0;
+    if (R(0x105) & 1) { if (count) vrhc[pica_vr_draw_eye()].stencil++; return 0; }
+    { const uint32_t tex = R(0x085) << 3; if ((R(0x080) & 1) && tex >= 0x18000000u && tex < 0x18600000u) { if (count) vrhc[pica_vr_draw_eye()].tex++; return 0; } }
+    return 1;
+}
+int pica_vr_hud_cand(void) { return vrh_state(1); }
+static void vrh_log(void) {
+    extern int vr_xr_stage(void); static unsigned tick; if (++tick & 127 || vr_xr_stage() < 2) return;
+    static double last; struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); const double now = (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+    if (now - last < 1.0) return;
+    last = now;
+    const unsigned a = vrhc[0].mapped + vrhc[0].full + vrhc[0].stencil + vrhc[0].tex + vrhc[1].mapped + vrhc[1].full + vrhc[1].stencil + vrhc[1].tex + vrhc[0].behind + vrhc[1].behind + vrhc[0].outv + vrhc[1].outv;
+    if (!a && !vrh.on) { fprintf(stderr, "vr hud: L 0 mapped / 0 full-screen left / 0 stencil left / 0 scissors mapped / 0 replays; R 0 mapped / 0 full-screen left / 0 stencil left / 0 scissors mapped / 0 replays (off)\n"); return; }
+    fprintf(stderr, "vr hud: L %u mapped / %u full-screen left / %u stencil left / %u scissors mapped / %u replays; R %u mapped / %u full-screen left / %u stencil left / %u scissors mapped / %u replays (render-target copies left: L %u R %u; fixed pose not ready: L %u R %u; eye disagreements: %u; world panel: dropped behind the eye L %u R %u, out of view L %u R %u; tagged pose gone from the ring L %u R %u)\n",
+            vrhc[0].mapped, vrhc[0].full, vrhc[0].stencil, vrhc[0].scis, vrhc[0].replays, vrhc[1].mapped, vrhc[1].full, vrhc[1].stencil, vrhc[1].scis, vrhc[1].replays,
+            vrhc[0].tex, vrhc[1].tex, vrhc[0].notready, vrhc[1].notready, vrhc[0].eyemis + vrhc[1].eyemis, vrhc[0].behind, vrhc[1].behind, vrhc[0].outv, vrhc[1].outv, vrhc[0].posemiss, vrhc[1].posemiss);
+    memset(vrhc, 0, sizeof vrhc);
+}
+static float vrh_M[9];   /* the map of the draw just decided: (x, y, w) -> (x', y', w') of the clip position, row-major, the base placement (msx.. mox..) included */
+/* a draw's decision: 1 = mapped (vrh_M), 0 = left as it is, -1 = a world-panel draw behind the eye / wholly out of the image: dropped (counted). base: msx, msy, mox, moy so far */
+static int vrh_decide(const Vtx *vcache, const uint32_t *vlist_slot, uint32_t nvlist, const float base[4]) {
+    extern int pica_vr_draw_eye(void), pica_overlay_replaying(void), albw_vr2_eye(void), albw_vr2_hud_map(int, float, float, float, float *, float *, float *, float *);
+    extern int albw_vr2_hud_world(int, float, float, float, float, float, float *, int *);
+    if (!vcache || !nvlist || !vrh_state(0)) return 0;
+    const int eye = pica_vr_draw_eye();
+    float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f;
+    for (uint32_t i = 0; i < nvlist; i++) {
+        const Vtx *v = &vcache[vlist_slot[i]];
+        if (!(v->pos.w > 1e-3f) || !(fabsf(v->pos.w - vcache[vlist_slot[0]].pos.w) <= 0.01f * v->pos.w)) return 0;   /* not one w across the draw (perspective): not the 2D */
+        const float nx = v->pos.x / v->pos.w, ny = v->pos.y / v->pos.w;   /* (clip over w: the screen is -1..1) */
+        if (nx < x0) x0 = nx; if (nx > x1) x1 = nx;
+        if (ny < y0) y0 = ny; if (ny > y1) y1 = ny;
+    }
+    if (albw_vr2_eye() >= 0 && albw_vr2_eye() != eye) vrhc[eye].eyemis++;
+    if (x0 <= -0.995f && x1 >= 0.995f && y0 <= -0.995f && y1 >= 0.995f) { vrhc[eye].full++; return 0; }   /* the whole screen (a fade, a dim) */
+    float L[9];
+    if (vrh.mode) {
+        int ring = 1;
+        if (!albw_vr2_hud_world(eye, vrh.d, vrh.w, vrh.dn, vrh.sx, vrh.sy, L, &ring)) { vrhc[eye].notready++; return 0; }
+        if (!ring) vrhc[eye].posemiss++;
+    } else {
+        float sc, across, down, ipd;
+        if (!albw_vr2_hud_map(eye, vrh.d, vrh.w, vrh.dn, &sc, &across, &down, &ipd)) { vrhc[eye].notready++; return 0; }
+        L[0] = sc; L[1] = 0.f; L[2] = vrh.sx * down; L[3] = 0.f; L[4] = sc; L[5] = vrh.sy * across; L[6] = 0.f; L[7] = 0.f; L[8] = 1.f;
+    }
+    for (int r = 0; r < 3; r++) { vrh_M[r * 3 + 0] = L[r * 3 + 0] * base[0]; vrh_M[r * 3 + 1] = L[r * 3 + 1] * base[1]; vrh_M[r * 3 + 2] = L[r * 3 + 0] * base[2] + L[r * 3 + 1] * base[3] + L[r * 3 + 2]; }
+    if (vrh.mode) {   /* the draw's box through the map: all four corners behind the eye, or all in front and wholly off one side of the image: dropped */
+        int nfront = 0, offl = 0, offr = 0, offu = 0, offd = 0;
+        for (int k = 0; k < 4; k++) {
+            const float X = k & 1 ? x1 : x0, Y = k & 2 ? y1 : y0;
+            const float xp = vrh_M[0] * X + vrh_M[1] * Y + vrh_M[2], yp = vrh_M[3] * X + vrh_M[4] * Y + vrh_M[5], wp = vrh_M[6] * X + vrh_M[7] * Y + vrh_M[8];
+            if (wp > 0.01f) { nfront++; offl += xp < -wp; offr += xp > wp; offu += yp < -wp; offd += yp > wp; }
+        }
+        if (!nfront) { vrhc[eye].behind++; return -1; }
+        if (nfront == 4 && (offl == 4 || offr == 4 || offu == 4 || offd == 4)) { vrhc[eye].outv++; return -1; }
+    }
+    vrhc[eye].mapped++; if (pica_overlay_replaying()) vrhc[eye].replays++;
+    { static uint32_t seen[24]; static int ns; const uint32_t en = R(0x2BA) & 0xffff; int k = 0; for (int i = 0; i < ns; i++) k |= seen[i] == en; if (!k && ns < 24) { seen[ns++] = en; fprintf(stderr, "vr hud: mapped shader entry %x first seen: w %.2f, %u vertices, blend %08x, texture %08x\n", en, vcache[vlist_slot[0]].pos.w, nvlist, R(0x101), R(0x085) << 3); } }
+    static int told; if (told < 2) { told++; fprintf(stderr, "vr hud: first mapped draw, eye %d (%s): map (x', y', w') = [%.4f %.4f %.4f; %.4f %.4f %.4f; %.4f %.4f %.4f] (x, y, w), %u vertices, box x %.3f..%.3f y %.3f..%.3f\n", eye, vrh.mode ? "world" : "head", vrh_M[0], vrh_M[1], vrh_M[2], vrh_M[3], vrh_M[4], vrh_M[5], vrh_M[6], vrh_M[7], vrh_M[8], nvlist, x0, x1, y0, y1); }
+    return 1;
+}
 static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const uint32_t *vlist_slot, uint32_t nvlist,
                   const uint32_t *slots, uint32_t n, int topo);
 void pica_vk_draw(const Vtx *vcache, const uint32_t *vlist_index, const uint32_t *vlist_slot, uint32_t nvlist,
@@ -3060,6 +3165,15 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
       if (pica_overlay_skip(vcache, vlist_slot, nvlist)) return; }   /* the touch screen's backdrop (pica.c) */
     { extern int g_overlay_mirror; extern float g_overlay_mirror_mox;   /* a bar mirrored below its middle (pica.c) */
       if (g_overlay_mirror) { msx = -1.f; msy = 1.f; mox = g_overlay_mirror_mox; moy = 0.f; } }
+    int vrh_map = 0;   /* H57/H58: this draw is placed on the HUD panel (above): its map is vrh_M, applied to the shaded vertices below */
+    if (vrh_active()) {
+        vrh_log();
+        const float vrh_base[4] = { msx, msy, mox, moy };
+        const int vrh_r = vrh_decide(vcache, vlist_slot, nvlist, vrh_base);
+        if (vrh_r < 0) return;   /* (a world-panel draw behind the eye or out of the image) */
+        if (vrh_r > 0) { extern int albw_hud_panes_on(void); if (albw_hud_panes_on()) { extern void albw_hud_pane_draw(int); extern int pica_overlay_replaying(void); albw_hud_pane_draw(pica_overlay_replaying()); } }   /* (PWR_ALBW_VR_HUD_PANES: counted per pane, nothing changes) */
+        vrh_map = vrh_r;
+    } else { static unsigned tick; if (vrh.on == 0 && !(++tick & 127)) vrh_log(); }
     if (!nbhit) { extern void pica_neighbour_check(const uint32_t *index, uint32_t count); pica_neighbour_check(vlist_index, nvlist); }   /* (PWR_ALBW_NEIGHBOUR_CHECK, a test) */
     PH(4);
     for (int attempt = 0; attempt < 2; attempt++) {
@@ -3221,7 +3335,12 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
             Vtx *vd = (Vtx *)(vbuf.ptr + voff);
             for (uint32_t i = 0; i < nvlist; i++) vd[i] = vcache[vlist_slot[i]];
             pica_top_ui_extend(vd, nvlist, &ui_ext);   /* (a panel's pattern, pica_sw.c) */
-            if (msx != 1 || msy != 1 || mox != 0 || moy != 0) for (uint32_t i = 0; i < nvlist; i++) { vd[i].pos.x = vd[i].pos.x * msx + vd[i].pos.w * mox; vd[i].pos.y = vd[i].pos.y * msy + vd[i].pos.w * moy; }
+            if (vrh_map) for (uint32_t i = 0; i < nvlist; i++) {   /* H58: x', y', w' = the map of (x, y, w); z keeps its place in the depth range (z / w, as the game made it) */
+                const float x = vd[i].pos.x, y = vd[i].pos.y, w = vd[i].pos.w;
+                const float wp = vrh_M[6] * x + vrh_M[7] * y + vrh_M[8] * w;
+                vd[i].pos.z = w != 0.f ? vd[i].pos.z * (wp / w) : vd[i].pos.z;
+                vd[i].pos.x = vrh_M[0] * x + vrh_M[1] * y + vrh_M[2] * w; vd[i].pos.y = vrh_M[3] * x + vrh_M[4] * y + vrh_M[5] * w; vd[i].pos.w = wp;
+            } else if (msx != 1 || msy != 1 || mox != 0 || moy != 0) for (uint32_t i = 0; i < nvlist; i++) { vd[i].pos.x = vd[i].pos.x * msx + vd[i].pos.w * mox; vd[i].pos.y = vd[i].pos.y * msy + vd[i].pos.w * moy; }
         }
         PH(2);
         uint32_t *id = nbhit ? NULL : (uint32_t *)(ibuf.ptr + ioff);
@@ -3297,6 +3416,28 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
             if (bx >= (int)cur_c->w) bx = (int)cur_c->w - 1; if (by >= (int)cur_c->h) by = (int)cur_c->h - 1;
             int K = cur_scale;
             rc->sc = (VkRect2D){ { ax * K, ay * K }, { bx >= ax ? (uint32_t)((bx - ax + 1) * K) : 0, by >= ay ? (uint32_t)((by - ay + 1) * K) : 0 } };
+        }
+        if (vrh_map && (R(0x065) & 3)) {   /* H57: the scissor goes through the same placement (the dialogue's text stays inside its box) */
+            const float vw_ = f24(R(0x041)), vh_ = f24(R(0x043));
+            int ax = (int)(R(0x066) & 0x3ff), ay = (int)(R(0x066) >> 16 & 0x3ff), bx = (int)(R(0x067) & 0x3ff), by = (int)(R(0x067) >> 16 & 0x3ff);
+            if (bx >= (int)cur_c->w) bx = (int)cur_c->w - 1; if (by >= (int)cur_c->h) by = (int)cur_c->h - 1;
+            if (bx >= ax && by >= ay) {
+                const float X0 = ((float)ax - (float)vx) / vw_ - 1.f, X1 = ((float)bx + 1.f - (float)vx) / vw_ - 1.f, Y0 = ((float)ay - (float)vy) / vh_ - 1.f, Y1 = ((float)by + 1.f - (float)vy) / vh_ - 1.f;
+                float pxa = 1e30f, pxb = -1e30f, pya = 1e30f, pyb = -1e30f; int behind = 0;   /* the rectangle's four corners through the map (the bounding box of what they land on) */
+                for (int k = 0; k < 4; k++) {
+                    const float X = k & 1 ? X1 : X0, Y = k & 2 ? Y1 : Y0;
+                    const float xp = vrh_M[0] * X + vrh_M[1] * Y + vrh_M[2], yp = vrh_M[3] * X + vrh_M[4] * Y + vrh_M[5], wp = vrh_M[6] * X + vrh_M[7] * Y + vrh_M[8];
+                    if (!(wp > 0.01f)) { behind = 1; break; }
+                    const float px = (xp / wp + 1.f) * vw_ + (float)vx, py = (yp / wp + 1.f) * vh_ + (float)vy;
+                    if (px < pxa) pxa = px; if (px > pxb) pxb = px; if (py < pya) pya = py; if (py > pyb) pyb = py;
+                }
+                const float px0 = behind ? -1e9f : pxa, px1 = behind ? 1e9f : pxb, py0 = behind ? -1e9f : pya, py1 = behind ? 1e9f : pyb;   /* (a corner behind the eye: the whole image, the box not tightened) */
+                int32_t sx0 = (int32_t)floorf(fmaxf(fminf(px0, px1), -1e8f) * S), sx1 = (int32_t)ceilf(fminf(fmaxf(px0, px1), 1e8f) * S), sy0 = (int32_t)floorf(fmaxf(fminf(py0, py1), -1e8f) * S), sy1 = (int32_t)ceilf(fminf(fmaxf(py0, py1), 1e8f) * S);
+                const int32_t W_ = (int32_t)(cur_c->w * (uint32_t)cur_scale), H_ = (int32_t)(cur_c->h * (uint32_t)cur_scale);
+                if (sx0 < 0) sx0 = 0; if (sy0 < 0) sy0 = 0; if (sx1 > W_) sx1 = W_; if (sy1 > H_) sy1 = H_;
+                rc->sc = (VkRect2D){ { sx0, sy0 }, { sx1 > sx0 ? (uint32_t)(sx1 - sx0) : 0, sy1 > sy0 ? (uint32_t)(sy1 - sy0) : 0 } };
+                { extern int pica_vr_draw_eye(void); vrhc[pica_vr_draw_eye()].scis++; }
+            }
         }
         if (ui_draw) {   /* the interface within the HUD's edges (the view's, or with "HUD within 16:9" its middle 16:9's): what the
                             game keeps beside the 3DS's screen stays unseen, as there (the file select's yellow edge, waiting

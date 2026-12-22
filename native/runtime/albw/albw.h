@@ -154,6 +154,7 @@ int albw_vrcam_active(void);   /* PWR_ALBW_VR_CAM is set, or stage 2a (PWR_ALBW_
 int albw_vr2_on(void);   /* stage 2a: the fixed head pose is held, the table view and the headset's fields are being written (vr_camera.cpp) */
 int albw_vr2_eye(void);   /* the eye (0 left, 1 right; -1 none) of the draw in hand: the target of the last 0x12FC20 */
 int albw_vr2_tangents(int eye, float t[4], int culling);   /* the field rendered for an eye: tangents left, right, up, down (culling: widened) */
+int albw_vr2_hud_map(int eye, float dist, float width, float down_deg, float* scale, float* across, float* down, float* ipd);   /* H57: the clip-space scale and the offsets (image right / up positive) that put a full-screen 2D draw on a head-locked panel (vr_camera.cpp); 0 until the fixed pose exists */
 void albw_vr2_note_frustum(int eye, const float game[4], const float wrote[4], float near_plane);   /* log + counters */
 void albw_vr2_note_frustum_skip(void);
 float albw_vr2_world_cot(void);   /* 2 near / (t - b) of the world camera's last frustum (0: none yet) */

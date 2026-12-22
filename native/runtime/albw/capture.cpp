@@ -9,7 +9,7 @@
 //   - draws_<F>.txt, tables.txt, lists_<F>.txt: the draw dump of that frame (pica_sw.c pica_drawdump; lists: draws per place, the game's own area = VRAM, each slot),
 //   - eye_<n>_<k>_L.png / _R.png: both eyes' pictures at the render size of the next 3 presents after the first captured game frame begins (video.c eye_shot_rec;
 //     the present can be a frame behind the game: each picture's line says the game frame at that present).
-// Triggers: the right stick's click (a pad; replaces the fast-forward while PWR_ALBW_CAPTURE=1) and F9 on the window (video.c); a test: PWR_ALBW_CAPTURE_AT=<frame>,<frame>,
+// Triggers: the left stick's click, L3 (a pad; INPUT1: while PWR_ALBW_CAPTURE=1 it takes precedence over its ZR touch binding, the touch stays on the C key; R3 no longer captures) and F9 on the window (video.c); a test: PWR_ALBW_CAPTURE_AT=<frame>,<frame>,
 // the frame hook's counts at which the "button" is pressed. A press during a capture is logged and ignored.
 // Outside the 3 frames: one flag test per game frame and one per presented frame; the sub-mesh draw hook (a call hook) returns at its first test.
 #include "albw.h"
@@ -25,6 +25,7 @@
 extern "C" {
 uint32_t k_region_state(uint32_t addr);
 unsigned albw_neighbour_frame(void);
+void albw_draw_list_state(uint32_t* offered, uint32_t* cap, unsigned long long* drops);   /* neighbours.cpp (H56c) */
 int albw_neighbour_slot_info(uint32_t va, char* name, size_t n);
 int albw_neighbour_slot_text(int i, char* out, size_t n);
 unsigned albw_neighbour_area_change_frame(void);
@@ -33,6 +34,7 @@ void pica_drawdump_arm(unsigned lo, unsigned hi, const char* dir);
 void pica_drawdump_end(void);
 void pica_vk_nbc_state(unsigned* mode, unsigned* entries, double* mb, unsigned* chunks, unsigned* cap_chunks, unsigned long long* drops, unsigned long long* hits, unsigned long long* made);
 int albw_vr2_head_pose(float pos[3], float rot[9], unsigned* id, float* ipd, float* cant_deg);
+int albw_vr2_view_tilt(float* e, float* e0);
 }
 
 namespace fs = std::filesystem;
@@ -56,6 +58,7 @@ float Fl(uint32_t w) { float f; std::memcpy(&f, &w, 4); return f; }
 void CloseFile() {
     if (!g_file) return;
     std::fprintf(g_file, "who-total: %u sub-mesh draws, %u list-drawn, %u fell back to table entry 0\n", g_who_calls, g_who_listed, g_who_fell);
+    { uint32_t off = 0, cap = 0; unsigned long long dr = 0; albw_draw_list_state(&off, &cap, &dr); std::fprintf(g_file, "draw-list: items offered %u (capacity %u), drops so far %llu\n", off, cap, dr); }
     std::fclose(g_file); g_file = nullptr;
 }
 
@@ -81,6 +84,7 @@ void WriteHeader(std::FILE* f, unsigned frame) {
             std::fprintf(f, "head: pose id %u pos %.3f %.3f %.3f yaw %.1f pitch %.1f roll %.1f deg, ipd %.4f cant %.2f deg; rot %.4f %.4f %.4f / %.4f %.4f %.4f / %.4f %.4f %.4f\n", id, pos[0], pos[1], pos[2], yaw, pitch, roll, ipd, cant,
                          rot[0], rot[1], rot[2], rot[3], rot[4], rot[5], rot[6], rot[7], rot[8]);
         } else std::fprintf(f, "head: no pose yet\n");
+        { float te = 0, te0 = 0; if (albw_vr2_view_tilt(&te, &te0)) std::fprintf(f, "vr view tilt: %.1f deg (right stick; the table's own %.1f deg; 90 = straight down, 0 = straight on)\n", te, te0); else std::fprintf(f, "vr view tilt: off\n"); }
         float fwd[3], yw = 0, pt = 0; int act = 0; unsigned pid = 0;
         const int fk = albw_vr2_cull_pose(fwd, &yw, &pt, &act, &pid);
         std::fprintf(f, "head: view forward written into the game camera %.3f %.3f %.3f (pose id %u, turn in place %d); fake head angles %s %.1f %.1f\n", fwd[0], fwd[1], fwd[2], pid, act, fk ? "yes" : "no (the real headset)", yw, pt);
@@ -193,6 +197,6 @@ extern "C" void albw_capture_install(void) {
     if ((e = std::getenv("PWR_ALBW_CAPTURE_AT")) != nullptr)
         for (const char* p = e; *p && g_nat < 64;) { char* q; const unsigned a = static_cast<unsigned>(std::strtoul(p, &q, 10)); if (q == p) break; g_at[g_nat++] = a; p = q; if (*p == ',') p++; }
     rt_add_call_hook(Rel(0x170558), WhoCall);
-    std::fprintf(stderr, "albw: CAPTURE: on (PWR_ALBW_CAPTURE=1): press the right stick's click (pad) or F9 (window) to capture the next 3 frames into %s\\<n>\\ (%u test trigger(s) from PWR_ALBW_CAPTURE_AT)\n",
+    std::fprintf(stderr, "albw: CAPTURE: on (PWR_ALBW_CAPTURE=1): press L3, the left stick's click (pad; its ZR touch is off meanwhile, the touch stays on the C key), or F9 (window) to capture the next 3 frames into %s\\<n>\\ (%u test trigger(s) from PWR_ALBW_CAPTURE_AT)\n",
                  std::getenv("PWR_ALBW_CAPTURE_DIR") && *std::getenv("PWR_ALBW_CAPTURE_DIR") ? std::getenv("PWR_ALBW_CAPTURE_DIR") : "capture", g_nat);
 }

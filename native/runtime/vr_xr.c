@@ -68,6 +68,7 @@ static PFN_xrGetInstanceProcAddr xr_gipa;
 static XrInstance g_inst;
 static XrSystemId g_sys;
 static XrSession g_sess;
+static XrReferenceSpaceType g_space_type = XR_REFERENCE_SPACE_TYPE_LOCAL;   /* of g_space (RECENTER1) */
 static XrSpace g_space, g_head_space;   /* LOCAL (or STAGE) space; VIEW space for the initial head pose */
 static XrEnvironmentBlendMode g_blend = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
 static XrGraphicsRequirementsVulkan2KHR g_req;
@@ -238,6 +239,12 @@ uint32_t vr_label_current(void) { return g_cur_id; }
 static int ring_get(uint32_t id, vr_pose_t *o) {   /* pose_mx held */
     if (!id || g_ring[id % RING_N].id != id) return 0;
     *o = g_ring[id % RING_N]; return 1;
+}
+/* H58 (the HUD's world panel, pica_vk.c): the pose of the GX command being run = the pose id it was tagged with at P1 = the one its world draws were made for. 1 and the pose; 0 = no id or already out of the ring */
+int vr_xr_pose_of_cmd(vr_pose_t *out) {
+    const uint32_t id = gsp_gx_tag() & 0xFFFFFFu; int ok;
+    pthread_mutex_lock(&pose_mx); ok = ring_get(id, out); pthread_mutex_unlock(&pose_mx);
+    return ok;
 }
 static void mat_quat(const double R[3][3], float q[4]) {
     double tr = R[0][0] + R[1][1] + R[2][2], x, y, z, w;
@@ -1033,8 +1040,48 @@ static void publish_views(XrTime disp) {
     pthread_mutex_unlock(&pose_mx);
 }
 
+/* RECENTER1 (PWR_ALBW_VR_FOLLOW_RECENTER, default on in stage 3; =0: only the log line): the runtime moved the origin of our reference space (SteamVR re-centre).
+   The XR thread keeps the event's changeTime; at the first XR frame at or after it, the head is located in the new space exactly as the start-up latch does (xrLocateViews at
+   the frame's predicted display time, pose_derive) and published here for the game thread (vr_camera.cpp, TurnHook), which places the table and the HUD again. */
+static int g_rc_on = -1;
+static int recentre_follow(void) {
+    if (g_rc_on < 0) { const char *e = getenv("PWR_ALBW_VR_FOLLOW_RECENTER"); g_rc_on = !(e && *e == '0'); }
+    return g_rc_on && vr_xr_live();
+}
+static struct { unsigned gen; vr_fixed_t p; } g_rc;   /* pose_mx */
+int vr_xr_recentre_poll(unsigned *seen, vr_fixed_t *out) {
+    int r = 0;
+    pthread_mutex_lock(&pose_mx);
+    if (g_rc.gen != *seen) { *out = g_rc.p; *seen = g_rc.gen; r = 1; }
+    pthread_mutex_unlock(&pose_mx);
+    return r;
+}
+/* XR thread: the pending re-centre's head pose; 1 = done (published), 0 = no valid views yet (try again next frame) */
+static int recentre_locate(XrTime disp) {
+    XrViewLocateInfo vli = { XR_TYPE_VIEW_LOCATE_INFO }; vli.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    vli.displayTime = disp; vli.space = g_space;
+    XrViewState vs = { XR_TYPE_VIEW_STATE }; XrView views[2] = { { XR_TYPE_VIEW }, { XR_TYPE_VIEW } }; uint32_t nv = 0;
+    XrResult lr = xrLocateViews(g_sess, &vli, &vs, 2, &nv, views);
+    const XrViewStateFlags need = XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
+    if (!XR_SUCCEEDED(lr) || nv != 2 || (vs.viewStateFlags & need) != need) return 0;
+    vr_fixed_t f; memset(&f, 0, sizeof f);
+    for (int e = 0; e < 2; e++) {
+        f.eye_pos[e][0] = views[e].pose.position.x; f.eye_pos[e][1] = views[e].pose.position.y; f.eye_pos[e][2] = views[e].pose.position.z;
+        f.eye_q[e][0] = views[e].pose.orientation.x; f.eye_q[e][1] = views[e].pose.orientation.y; f.eye_q[e][2] = views[e].pose.orientation.z; f.eye_q[e][3] = views[e].pose.orientation.w;
+        f.tan_hmd[e][0] = tanf(views[e].fov.angleLeft); f.tan_hmd[e][1] = tanf(views[e].fov.angleRight);
+        f.tan_hmd[e][2] = tanf(views[e].fov.angleUp); f.tan_hmd[e][3] = tanf(views[e].fov.angleDown);
+    }
+    pose_derive(&f, NULL);
+    for (int e = 0; e < 2; e++) for (int i = 0; i < 4; i++) f.tan_render[e][i] = g_fx.tan_render[e][i];
+    pthread_mutex_lock(&pose_mx);
+    g_rc.p = f; g_rc.gen++;
+    pthread_mutex_unlock(&pose_mx);
+    return 1;
+}
+
 static void *xr_thread(void *arg) {
     (void)arg;
+    int rc_pending = 0; XrTime rc_time = 0;
     int running = 0, done = 0, exit_asked = 0, fails = 0, first_end = 0, focused = 0, latch_tries = 0, proj_logged = 0; double focus_t = 0;
     unsigned xr_frames = 0, xr_total = 0; double period_hz = 0, last_log = now_s(), stop_t = 0;
     unsigned last_game = g_gsp_top_swaps, last_pres = g_vid_presented;
@@ -1068,6 +1115,15 @@ static void *xr_thread(void *arg) {
                     vlog("the runtime closed the session; the game continues flat");
                     running = 0; g_running = 0; done = 1;
                 }
+            } else if (ev.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+                const XrEventDataReferenceSpaceChangePending *c = (const XrEventDataReferenceSpaceChangePending *)&ev;
+                const int ours = c->referenceSpaceType == g_space_type;
+                vlog("vr: re-centre event: reference space type %d (%s), changeTime %lld, poseValid %d, pose in the previous space: position (%.3f %.3f %.3f) yaw %.1f deg%s",
+                     (int)c->referenceSpaceType, ours ? "the one we use" : "not ours", (long long)c->changeTime, (int)c->poseValid,
+                     c->poseInPreviousSpace.position.x, c->poseInPreviousSpace.position.y, c->poseInPreviousSpace.position.z,
+                     57.29577951308232 * 2.0 * atan2((double)c->poseInPreviousSpace.orientation.y * (c->poseInPreviousSpace.orientation.w < 0 ? -1.0 : 1.0), fabs((double)c->poseInPreviousSpace.orientation.w)),
+                     recentre_follow() ? (ours ? "; table and HUD will be placed again" : "") : " (PWR_ALBW_VR_FOLLOW_RECENTER=0 or not stage 3: nothing is moved)");
+                if (ours && recentre_follow() && g_fx_ready) { rc_pending = 1; rc_time = c->changeTime; }
             } else vlog("event type %d", (int)ev.type);
         }
         if (done) break;
@@ -1104,6 +1160,7 @@ static void *xr_thread(void *arg) {
                         vlog("stage 2: waiting for valid views after FOCUSED: xrLocateViews %s, %u views, flags 0x%x (try %d)", rs(lr), nv, (unsigned)vs.viewStateFlags, latch_tries);
                     if (!g_fx_ready && !g_fx_failed && now_s() - focus_t > 10.0) { g_fx_failed = 1; vlog("stage 2: FAILED: no valid views within 10 s of FOCUSED; the game stays as in stage 1 (quads)"); }
                 }
+                if (rc_pending && fs.predictedDisplayTime >= rc_time && recentre_locate(fs.predictedDisplayTime)) rc_pending = 0;
                 if (vr_xr_live() && g_fx_ready) publish_views(fs.predictedDisplayTime);   /* stage 2b: the newest views for the game's next P1 */
                 xq_lock();   /* the swapchains change only under this lock */
                 if (P.made && !P.dead && P.released_once[0] && P.released_once[1]) pic_latch_pose(fs.predictedDisplayTime);
@@ -1184,6 +1241,7 @@ void vr_xr_start(VkInstance inst, VkPhysicalDevice phys, VkDevice dev, uint32_t 
         if (r != XR_SUCCESS) { vlog("FAILED STAGE reference space: %s", rs(r)); g_space = XR_NULL_HANDLE; xrDestroySession(g_sess); g_sess = XR_NULL_HANDLE; vr_xr_abort(); return; }
         vlog("reference space STAGE OK");
     } else vlog("reference space LOCAL OK");
+    g_space_type = rc.referenceSpaceType;
     {   /* VIEW space for the initial head pose; a failure only means the fallback quad pose */
         XrReferenceSpaceCreateInfo hc = { XR_TYPE_REFERENCE_SPACE_CREATE_INFO }; hc.poseInReferenceSpace.orientation.w = 1.0f; hc.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
         XrResult hr = xrCreateReferenceSpace(g_sess, &hc, &g_head_space);
