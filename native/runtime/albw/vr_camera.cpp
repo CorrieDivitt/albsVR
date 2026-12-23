@@ -23,6 +23,11 @@
 // The eye separation, the per-eye field of view (the session's reference field, constant) and the culling (that field x the margin, about the eye views the
 // game derives from this central view) are as in 2a. The id is what labels the picture (gsp.c, pica_vk.c, vr_xr.c).
 //   PWR_ALBW_VR_TABLE=<height m below the head>,<distance m ahead>,<k game units per metre>   default 0.5,0.6,36
+// ZOOMLIVE: live zoom while playing (stage 3 only), k changed each P1 (PWR_ALBW_VR_ZOOM: default on; 0 = off, k stays VR_TABLE's and no input is taken).
+//   PWR_ALBW_VR_ZOOM_CONTROL=dpad|stick   default dpad: D-pad right = closer, left = further out (in play; the D-pad's left/right then no longer walks Link). stick: the right stick
+//                                    left/right (dead zone 25%, only when |x| > 2|y|); it takes the game's camera look-around to the sides away (the game gets that stick as its D-pad).
+//   PWR_ALBW_VR_ZOOM_MAX=<k>         the far end (default 300); the near end is half the start value. 2 s at full deflection from the start k to the far end. R3 resets k and tilt.
+//   PWR_ALBW_VR_ZOOM_TEST=<s>:<k>,...   (tests) k set to <k> at <s> seconds on the test clock (PWR_TEST_FROM_LOAD=1: from the quick load).
 //   PWR_ALBW_VR_PIVOT=<game units>   the look point's distance from the game camera (the table's middle)   default 21.4
 //   PWR_ALBW_VR_UP=<x>,<y>,<z>       the game world's up axis (default 0,1,0; the log says what the camera's own up row is)
 //   PWR_ALBW_VR_CULL_MARGIN=<f>      the culling field is the rendered one times f (default 1.15)
@@ -102,6 +107,12 @@ double g_view_e = -1.0, g_view_e0 = -1.0, g_tilt_phi = 0.0;   // degrees
 std::atomic<int> g_tilt_reset{0};     // INPUT1: R3 (SDL thread) asks, StickTilt (game frame) resets E to E0
 std::atomic<int> g_tilt_consume{0};   // 1: the right stick's up/down is the tilt's, input.c does not give it to the game
 std::atomic<float> g_view_e_pub{-1.f}, g_view_e0_pub{-1.f};
+// ---- ZOOMLIVE (PWR_ALBW_VR_ZOOM): g_t.k changed on the game thread; everything that uses k reads it there (Table, CutsceneFrame, SetSeparation) ----
+bool g_zoom = true, g_zoom_stick;     // set up in albw_vrcam_frame (stage 3 only); g_zoom_stick: the right stick instead of the D-pad
+double g_zoom_k0, g_zoom_min, g_zoom_max = 300.0;
+std::atomic<int> g_zoom_take{0};      // input.c: 0 nothing, 1 the pad's D-pad left/right is the zoom's, 2 the right stick's left/right is
+std::mutex g_sky_mx;                  // the sky dome's map for pica.c: world' = off + s * world (s = 1, off = 0 at the start k: the draw is left alone)
+float g_sky_s = 1.f, g_sky_off[3];
 std::atomic<int> g_eye{-1}, g_layer{-1};   // the eye (0 left, 1 right, else -1; only for the world camera's layer 0) and the layer of the last 0x12FC20
 std::atomic<float> g_world_cot{0.f};       // 2 near / (t - b) of the last frustum the game gave the world camera: tells its culling projections from the other cameras'
 bool g_live;                        // stage 2b: a pose from the ring each P1
@@ -187,6 +198,17 @@ bool Table(const float V[12], float N[12], TableInfo* inf, const float head_rot[
     for (int i = 0; i < 3; i++) {
         N[i * 4 + 0] = static_cast<float>(M[i][0]); N[i * 4 + 1] = static_cast<float>(M[i][1]); N[i * 4 + 2] = static_cast<float>(M[i][2]);
         N[i * 4 + 3] = static_cast<float>(-(M[i][0] * g0[0] + M[i][1] * g0[1] + M[i][2] * g0[2]) + (cs ? g_cs.k : static_cast<double>(g_t.k)) * (Rh[0][i] * w[0] + Rh[1][i] * w[1] + Rh[2][i] * w[2]));
+    }
+    if (g_zoom && g_zoom_k0 > 0.0) {
+        // ZOOMLIVE: the game's sky is a dome (radius 185) standing in the world; zoomed out the head is outside it. It is scaled by s = k / k0 about the look point, which gives the eyes
+        // the very directions they had at the start k. s is held at 12 so the dome stays inside the far plane (5000); the rest is made up by moving it with the head (Qw: world units per k).
+        const double k = cs ? g_cs.k : static_cast<double>(g_t.k), s = std::fmin(12.0, k / g_zoom_k0);
+        double e[3], qw[3];
+        for (int i = 0; i < 3; i++) e[i] = Rh[0][i] * w[0] + Rh[1][i] * w[1] + Rh[2][i] * w[2];
+        for (int c = 0; c < 3; c++) qw[c] = M[0][c] * e[0] + M[1][c] * e[1] + M[2][c] * e[2];
+        std::lock_guard<std::mutex> lk(g_sky_mx);
+        g_sky_s = std::fabs(k / g_zoom_k0 - 1.0) < 1e-4 ? 1.f : static_cast<float>(s);
+        for (int c = 0; c < 3; c++) g_sky_off[c] = g_sky_s == 1.f ? 0.f : static_cast<float>(g0[c] * (1.0 - s) - qw[c] * (k - s * g_zoom_k0));
     }
     if (inf) { for (int c = 0; c < 3; c++) { inf->eye[c] = eye[c]; inf->fwd[c] = fwd[c]; inf->g0[c] = g0[c]; inf->up_row[c] = Rb[1][c]; inf->fh[c] = fh[c]; inf->F[c] = Fh[c]; } }
     return true;
@@ -353,8 +375,64 @@ void AnchorFrame(u32 cam, const float V[12]) {
 
 extern "C" int albw_pointer_stick(void);
 extern "C" void input_sticks(int* lx, int* ly, int* rx, int* ry);
+extern "C" int albw_overlay_visible(void);
+extern "C" int input_pad_dpad_x(void);
+extern "C" double albw_test_clock(double t0);
+// ZOOMLIVE: once per P1, before the table view is built. reset: R3 was pressed. Returns true while the right stick's sideways push is zooming (the tilt then stays)
+bool ZoomFrame(bool reset) {
+    static std::chrono::steady_clock::time_point last{}, last_log{}; static bool have; static double logged = -1.0;
+    const auto now = std::chrono::steady_clock::now();
+    double dt = have ? std::chrono::duration<double>(now - last).count() : 0.0; last = now; have = true;
+    if (!(dt >= 0.0)) dt = 0.0; if (dt > 0.1) dt = 0.1;
+    if (logged < 0.0) {
+        g_zoom_k0 = g_t.k; g_zoom_min = 0.5 * g_zoom_k0;
+        if (g_zoom_max < g_zoom_k0 * 2.0) g_zoom_max = g_zoom_k0 * 2.0;
+        logged = g_zoom_k0;
+        std::fprintf(stderr, "vr zoom: on (PWR_ALBW_VR_ZOOM=0: off): %s, k %.2f at start, %.2f (closest) .. %.1f (furthest) game units per metre, R3 = reset\n",
+                     g_zoom_stick ? "the right stick left/right (right = closer)" : "D-pad left/right (right = closer)", g_zoom_k0, g_zoom_min, g_zoom_max);
+    }
+    if (reset) {
+        g_t.k = static_cast<float>(g_zoom_k0); logged = g_zoom_k0;
+        std::fprintf(stderr, "vr zoom: reset by R3 to k %.2f\n", g_zoom_k0);
+    }
+    const bool in_play = albw_pointer_stick() == 0 && !albw_overlay_visible();
+    g_zoom_take.store(in_play ? (g_zoom_stick ? 2 : 1) : 0, std::memory_order_relaxed);
+    double v = 0.0;   // +1 = closer
+    bool sideways = false;
+    if (g_zoom_stick) {
+        int lx = 0, ly = 0, rx = 0, ry = 0; input_sticks(&lx, &ly, &rx, &ry);
+        const double x = rx / 32768.0, y = ry / 32768.0, ax = std::fabs(x);
+        sideways = ax > 0.25 && ax > 2.0 * std::fabs(y);
+        if (sideways) v = (x < 0 ? -1.0 : 1.0) * std::fmin(1.0, (ax - 0.25) / 0.7);
+    } else v = input_pad_dpad_x();
+    if (!in_play) v = 0.0;
+    if (v != 0.0) {
+        const double rate = std::log(g_zoom_max / g_zoom_k0) / 2.0;   // the speed is in proportion to k: 2 s from the start value to the far end
+        g_t.k = static_cast<float>(std::fmax(g_zoom_min, std::fmin(g_zoom_max, g_t.k * std::exp(-v * rate * dt))));
+    }
+    {   // PWR_ALBW_VR_ZOOM_TEST
+        static const char* script = std::getenv("PWR_ALBW_VR_ZOOM_TEST");
+        static double at = -1.0;
+        if (script && *script) {
+            const double t = albw_test_clock(0.0);
+            char* end; const double when = std::strtod(script, &end);
+            if (end == script || *end != ':') script = nullptr;
+            else if (t >= 0.0 && t >= when && when > at) {
+                const double k = std::strtod(end + 1, &end); at = when;
+                if (k > 0.1) g_t.k = static_cast<float>(std::fmax(g_zoom_min, std::fmin(g_zoom_max, k)));
+                script = *end == ',' ? end + 1 : nullptr;
+            }
+        }
+    }
+    // the end of a zoom: the control let go (and, at the most every 2 s, while it is still held)
+    if (std::fabs(g_t.k - logged) > 0.005 && (v == 0.0 || std::chrono::duration<double>(now - last_log).count() > 2.0)) {
+        std::fprintf(stderr, "vr zoom: k %.2f%s\n", g_t.k, v == 0.0 ? "" : " (still zooming)"); logged = g_t.k; last_log = now;
+    }
+    return sideways && in_play;
+}
+
 // H59: once per P1 (game frame): the right stick's up/down moves E (30 deg/s at full deflection past a 20% dead zone; up = towards straight on, PWR_ALBW_VR_STICK_TILT_INVERT=1: the other way)
-void StickTilt() {
+void StickTilt(bool reset, bool zooming) {
     static std::chrono::steady_clock::time_point last{}, last_log{}; static bool have, pending; static double logged = -1.0;
     const auto now = std::chrono::steady_clock::now();
     double dt = have ? std::chrono::duration<double>(now - last).count() : 0.0; last = now; have = true;
@@ -364,7 +442,7 @@ void StickTilt() {
         g_view_e_pub.store(static_cast<float>(g_view_e)); g_view_e0_pub.store(static_cast<float>(g_view_e0));
         std::fprintf(stderr, "vr view tilt: on (PWR_ALBW_VR_STICK_TILT=0: off): the right stick up/down tilts the view between 90 deg (straight down) and 0 deg (straight on), 30 deg/s, R3 = reset to the start; it starts at %.1f deg (the table's own); the stick's up/down is not given to the game while it is on (menus with the pointer excepted)\n", g_view_e0);
     }
-    if (g_tilt_reset.exchange(0) != 0) {   // INPUT1: R3
+    if (reset) {   // INPUT1: R3
         g_view_e = g_view_e0; g_tilt_phi = 0.0; g_view_e_pub.store(static_cast<float>(g_view_e)); pending = false; logged = g_view_e;
         std::fprintf(stderr, "vr view tilt: reset by R3 to %.1f deg\n", g_view_e0);
     }
@@ -374,6 +452,7 @@ void StickTilt() {
     double v = ry / 32768.0; const double av = std::fabs(v);
     v = av < 0.2 ? 0.0 : (v < 0 ? -1.0 : 1.0) * (av - 0.2) / 0.8;
     if (g_stick_invert) v = -v;
+    if (zooming) v = 0.0;   // ZOOMLIVE: a clearly sideways push zooms and does not tilt
     if (consume && v != 0.0) {
         g_view_e -= v * 30.0 * dt;
         if (g_view_e < 0.0) g_view_e = 0.0; if (g_view_e > 90.0) g_view_e = 90.0;
@@ -417,9 +496,11 @@ void TurnHook(CPU* c) {
     }
     float N[12];
     TableInfo ti{};
+    const bool reset = g_mode2 && g_tilt_reset.exchange(0) != 0;   // R3: tilt and zoom
+    const bool zooming = g_mode2 && g_zoom && ZoomFrame(reset);
     if (g_mode2 && g_cs.mode != CsOff) CutsceneFrame(cam, V);
     if (g_mode2) AnchorFrame(cam, V);
-    if (g_mode2 && g_stick_tilt) StickTilt();
+    if (g_mode2 && g_stick_tilt) StickTilt(reset, zooming);
     if (g_mode2) {
         if (!Table(V, N, &ti, g_pose.p.centre_rot, g_pose.p.centre_pos)) { Skip(2, c->r[0], cam); return; }
     } else {
@@ -663,9 +744,20 @@ extern "C" int albw_vr2_view_tilt(float* e, float* e0) {
 }
 // INPUT1: video.c, R3 pressed: 1 = the stick tilt is on and the reset is asked for (taken on the next game frame), 0 = off (R3 stays what it was)
 extern "C" int albw_vr2_tilt_reset_request(void) {
-    if (!g_mode2 || !g_stick_tilt || g_view_e0 < 0.0) return 0;
+    if (!g_mode2 || !(g_zoom || (g_stick_tilt && g_view_e0 >= 0.0))) return 0;
     g_tilt_reset.store(1); return 1;
 }
+extern "C" unsigned albw_vr_area_word(void) {   // pica.c (SKYFIX): the area in hand, for its log
+    if (!Mapped(0x709DF8)) return 0;
+    const u32 sm = rd32(0x709DF8);
+    return Mapped(sm + 0x20) ? (rd32(sm + 0x18) & 0xFF) << 24 | (rd32(sm + 0x1C) & 0xFFFFFF) : 0;
+}
+extern "C" int albw_vr_zoom_sky(float* s, float off[3]) {   // pica.c (ZOOMLIVE): 1 while the sky dome is to be mapped
+    std::lock_guard<std::mutex> lk(g_sky_mx);
+    *s = g_sky_s; for (int c = 0; c < 3; c++) off[c] = g_sky_off[c];
+    return g_sky_s != 1.f;
+}
+extern "C" int albw_vr_zoom_take(void) { return g_zoom_take.load(std::memory_order_relaxed); }   // input.c (ZOOMLIVE)
 extern "C" int albw_vr_stick_tilt_consume(void) { return g_tilt_consume.load(std::memory_order_relaxed); }   // input.c: 1 = the right stick's up/down is not the game's
 extern "C" int albw_vr2_slider_owned(void) { return g_slider_owned ? 1 : 0; }   // gsp.c: leave the 3D slider word alone
 
@@ -739,6 +831,11 @@ extern "C" void albw_vrcam_frame(void) {
         if (const char* e = std::getenv("PWR_ALBW_VR_STICK_TILT")) g_stick_tilt = !(*e == '0');
         if (const char* e = std::getenv("PWR_ALBW_VR_STICK_TILT_INVERT")) g_stick_invert = *e && *e != '0';
         if (!g_stick_tilt) std::fprintf(stderr, "vr view tilt: off (PWR_ALBW_VR_STICK_TILT=0)\n");
+        if (const char* e = std::getenv("PWR_ALBW_VR_ZOOM")) g_zoom = !(*e == '0');
+        if (const char* e = std::getenv("PWR_ALBW_VR_ZOOM_CONTROL")) g_zoom_stick = !std::strcmp(e, "stick");
+        if (const char* e = std::getenv("PWR_ALBW_VR_ZOOM_MAX")) { const double v = std::atof(e); if (v > 1.0 && v <= 600.0) g_zoom_max = v; }
+        if (!g_live) g_zoom = false;   // stage 3 only
+        if (!g_zoom) std::fprintf(stderr, "vr zoom: off%s\n", g_live ? " (PWR_ALBW_VR_ZOOM=0)" : " (not stage 3)");
         if (const char* e = std::getenv("PWR_ALBW_VR_PIVOT")) { const float v = std::strtof(e, nullptr); if (v > 0.1f) g_t.pivot = v; }
         if (const char* e = std::getenv("PWR_ALBW_VR_UP")) {
             float u[3]; char* p = const_cast<char*>(e); bool ok = true;

@@ -200,6 +200,7 @@ set(ALBW_NATIVE_SOURCES
   runtime/albw/ini.cpp runtime/albw/user_move.cpp runtime/albw/mods.cpp runtime/albw/patch.cpp runtime/albw/layered_fs.cpp runtime/albw/overlay_host.cpp
   runtime/albw/music.cpp runtime/albw/music_decoders.c
   runtime/albw/launcher.cpp runtime/albw/discord.cpp
+  runtime/albw/npc_far.cpp
   runtime/albw/save_sync.cpp runtime/recomp_saves/recomp_saves_client.cpp runtime/recomp_saves/recomp_saves_sync.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/albw/overlay.cpp
   ${SHO}/pica.vert.inc ${SHO}/pica_vs.vert.inc ${SHO}/pica.frag.inc

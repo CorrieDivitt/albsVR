@@ -132,15 +132,19 @@ static int dpad_circle(int button) {   /* the circle pad direction a pad's D-pad
     return -1;
 }
 static int rs_x, rs_y;
+static int zoom_dl, zoom_dr;   /* ZOOMLIVE: the pad's D-pad left, right as held, when the VR zoom has taken them */
+extern int albw_vr_zoom_take(void);   /* albw/vr_camera.cpp: 0 nothing, 1 the D-pad's left/right, 2 the right stick's left/right is the zoom's: the game does not get it */
+int input_pad_dpad_x(void) { pthread_mutex_lock(&I); const int v = zoom_dr - zoom_dl; pthread_mutex_unlock(&I); return v; }
 extern int albw_vr_stick_tilt_consume(void);   /* albw/vr_camera.cpp (H59): the right stick's up/down tilts the VR view: the game does not get it */
 void input_pad_rstick(int x, int y) {
     const int cy = albw_vr_stick_tilt_consume() ? 0 : y;   /* (rs_y below stays the stick's own) */
-    const int ax = abs(x), ay = abs(cy), m = ax > ay ? ax : ay;
+    const int cx = albw_vr_zoom_take() == 2 ? 0 : x;
+    const int ax = abs(cx), ay = abs(cy), m = ax > ay ? ax : ay;
     pthread_mutex_lock(&I);
     rs_x = x; rs_y = y;
     uint32_t bit = 0;
     if (rstick_dpad && m >= (rstick_bits ? 11000 : 16000))   /* past half way; let go under a third */
-        bit = ax > ay ? (x > 0 ? B_RIGHT : B_LEFT) : (cy > 0 ? B_UP : B_DOWN);
+        bit = ax > ay ? (cx > 0 ? B_RIGHT : B_LEFT) : (cy > 0 ? B_UP : B_DOWN);
     rstick_bits = bit;
     pthread_mutex_unlock(&I);
 }
@@ -283,9 +287,16 @@ void input_key(int sym, int down) {
 /* under I: the pad's buttons and its circle pad from what each held button pressed */
 static void pad_recount(void) {
     pad_keys = 0; pad_cu = pad_cd = pad_cl = pad_cr = 0;
+    zoom_dl = zoom_dr = 0;
+    const int take = albw_vr_zoom_take() == 1;
     for (int b = 0; b < SDL_CONTROLLER_BUTTON_MAX + 12 + 2; b++) {
         const int c = (b < SDL_CONTROLLER_BUTTON_MAX ? pad_held[b] : b < SDL_CONTROLLER_BUTTON_MAX + 12 ? raw_held[b - SDL_CONTROLLER_BUTTON_MAX]
                        : trigger_held[b - SDL_CONTROLLER_BUTTON_MAX - 12]) - 1;
+        if (take && (c == C_CLEFT || c == C_CRIGHT || c == C_LEFT || c == C_RIGHT)) {   /* ZOOMLIVE: the D-pad's own buttons (mapped pads 13, 14; raw hats 10, 11) */
+            const int r = b - SDL_CONTROLLER_BUTTON_MAX;
+            if (b == SDL_CONTROLLER_BUTTON_DPAD_LEFT || r == 10) { zoom_dl = 1; continue; }
+            if (b == SDL_CONTROLLER_BUTTON_DPAD_RIGHT || r == 11) { zoom_dr = 1; continue; }
+        }
         if (c == C_CUP) pad_cu = 1; else if (c == C_CDOWN) pad_cd = 1; else if (c == C_CLEFT) pad_cl = 1; else if (c == C_CRIGHT) pad_cr = 1;
         else if (c >= 0) pad_keys |= ctrl_bit[c];
     }

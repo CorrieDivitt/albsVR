@@ -2085,6 +2085,7 @@ extern "C" void albw_sm3dl_fixes_install(void) {
     { extern void albw_neighbours_install(void); albw_neighbours_install(); }
     { extern void albw_hud_panes_install(void); albw_hud_panes_install(); }   // (hud_panes.cpp: PWR_ALBW_VR_HUD_PANES=1, log only)   // (neighbours.cpp: the terrain past the area)
     { extern void albw_coop_install(void); albw_coop_install(); }   // (coop.cpp: the other players' Links)
+    { extern void albw_npc_far_install(void); albw_npc_far_install(); }   // (npc_far.cpp: PWR_ALBW_NPC_FAR / PWR_ALBW_NPC_TRACE)
     { extern void albw_messages_install(void); albw_messages_install(); }   // (font_glyphs.cpp: the delete prompt's buttons)
     // (the function's first instructions as this game has them: push {r4-r7, lr}; mov r4, r0)
     const char* cull = std::getenv("PWR_ALBW_WIDE_CULLING");

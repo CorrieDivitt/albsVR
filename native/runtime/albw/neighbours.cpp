@@ -343,6 +343,7 @@ uint32_t HeapSizeFor(uint32_t n, uint32_t extra = 0) {
     return r > kSlotSize ? kSlotSize : r;
 }
 
+void TreeFillBuild(const std::vector<Area>& list);   // TREEFILL (tree_fill_nb.inc)
 // the areas of both overworlds (worker thread)
 void ReadAreas() {
     std::vector<Area> got;
@@ -484,6 +485,7 @@ void ReadAreas() {
             break;
         }
     }
+    TreeFillBuild(keep);   // TREEFILL (nothing unless PWR_ALBW_TREE_FILL=1 or PWR_ALBW_TREE_SKIP=1)
     std::lock_guard<std::mutex> g(areas_lock);
     areas = std::move(keep);
     on_map = std::move(layout);
@@ -795,6 +797,7 @@ bool TriOverlaps(const float* x, const float* z, float hx, float hz) {
     return true;
 }
 uint32_t UfFind(std::vector<uint32_t>& p, uint32_t x) { while (p[x] != x) x = p[x] = p[p[x]]; return x; }
+#include "tree_fill_nb.inc"   // TREEFILL
 int CutToSquare(std::vector<uint8_t>& raw, const Area& a) {
     BchFile bf;
     std::memset(&bf, 0, sizeof bf);
@@ -882,6 +885,7 @@ int CutToSquare(std::vector<uint8_t>& raw, const Area& a) {
                 uint8_t* ix = raw.data() + (sm->indices - bf.data);
                 for (uint32_t t = 0; t + 2 < sm->index_count; t += 3) {
                     const uint32_t v[3] = {index(sm, t), index(sm, t + 1), index(sm, t + 2)};
+                    if (TreeFillSpared(a, vx, vy, vz, v)) continue;   // TREEFILL
                     const float* b = &box[4 * static_cast<size_t>(UfFind(par, v[0]))];
                     float cx, cz;
                     if (b[1] - b[0] <= kPieceMax && b[3] - b[2] <= kPieceMax) { cx = (b[0] + b[1]) / 2; cz = (b[2] + b[3]) / 2; }
@@ -3041,6 +3045,7 @@ extern "C" int albw_nn_counts(int slot, int* out, int max) {
     return n;
 }
 
+#include "tree_fill_api.inc"   // TREEFILL
 extern "C" int albw_swap_on(void) { return Swap().on ? 1 : 0; }        // pica.c (PWR_ALBW_SWAP_TEST)
 extern "C" int albw_swap_hidden(void) { return Swap().on && swap_slot >= 0 && frame_no - swap_loaded >= SwapDelay() ? 1 : 0; }   // pica.c: the game's own draws of the copy's meshes are skipped
 extern "C" int albw_swap_light_on(void) { return Swap().light ? 1 : 0; }

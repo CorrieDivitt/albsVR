@@ -10,7 +10,10 @@
    Record: per land draw, what pica_vk_draw_ made of it (vertex and fragment uniforms, pipeline, state, viewport), with our own copies of its vertex and
    index bytes, textures, shader program and light/fog tables. Per frame only: the camera rows c3-5, c86-89, c90-92 (taken from a draw of the game's in the
    same list: that eye's) and the light directions (kept in world space, turned by that view). Not handled: anything else that changes (weather, fog, time
-   of day, material animation), culling (all of a recorded area is drawn). Crossings: a mesh the game draws itself in a list is left out of ours in that list. */
+   of day, material animation), culling (all of a recorded area is drawn). Crossings: a mesh the game draws itself in a list is left out of ours in that list.
+
+   Long sessions: every distinct shader program and light/fog table set is kept once, for the whole session (never moved or freed, so frames in flight can read
+   them). Room for 64 programs and 1024 table sets (about 27 MB of our 128 MB); PWR_ALBW_NATIVE_BIG_STORE=0: the old 8 and 256. */
 extern int albw_nn_slot(uint32_t va, int *slot, uint32_t *stamp, uint32_t *lo, uint32_t *hi, int *parts, char *name, size_t n);
 extern int albw_nn_hide(int slot, uint32_t stamp);
 extern int albw_nn_live(int slot, uint32_t stamp);
@@ -38,6 +41,7 @@ typedef struct {
     uint32_t lmask;                  /* the light tables (and fog table) the draw has enabled: what lhash covers */
     int own;                         /* its draw uploaded light tables of its own (else: what an earlier draw left) */
     uint32_t seen;                   /* the last list the game drew this mesh itself: ours is left out of that list */
+    uint32_t tree_vb;                /* TREEFILL: a tree mesh's vertex start, else 0 */
 } NnRec;
 /* why a land draw the game submitted has no record (the area is not taken over while any has none) */
 enum { NN_OK, NN_PIPE, NN_TEX, NN_POS, NN_TABLES, NN_ROOM, NN_CAMERA, NN_SHADER, NN_FORM, NN_WHYS };
@@ -64,6 +68,11 @@ static int nn_own;                                    /* the draw in hand: light
 static void *nn_old[256]; static int nn_nold;
 static void nn_retire(void *p) { if (p && nn_nold < 256) nn_old[nn_nold++] = p; }
 
+/* the programs and light/fog table sets in the store (by content; see the head) */
+#define NN_PROGS 64
+#define NN_LUTS 1024
+static int nn_max_prog = NN_PROGS, nn_max_lut = NN_LUTS, nn_nprog, nn_nlut;
+
 /* statistics */
 static struct {
     unsigned long long cmp, bad, unread_rows, unread_words, nodonor, norec, eyes[2], refused, lists;
@@ -79,10 +88,11 @@ static int nn_mode(void) {
     const char *e = getenv("PWR_ALBW_NATIVE_NB");
     nn_mode_v = !e || !*e || !strcmp(e, "0") ? 0 : !strcmp(e, "check") ? 2 : 1;
     if ((e = getenv("PWR_ALBW_NATIVE_SEQ"))) nn_seq_left = atoi(e);
+    if ((e = getenv("PWR_ALBW_NATIVE_BIG_STORE")) && !strcmp(e, "0")) { nn_max_prog = 8; nn_max_lut = 256; }
     if (nn_mode_v) {
         if ((e = getenv("PWR_ALBW_NATIVE_REPEAT"))) nn_repeat = atoi(e) < 1 ? 1 : atoi(e) > 64 ? 64 : atoi(e);
         if ((e = getenv("PWR_ALBW_NATIVE_SHIFT"))) sscanf(e, "%f,%f,%f", &nn_shift[0], &nn_shift[1], &nn_shift[2]);
-        fprintf(stderr, "pica_vk: native: PWR_ALBW_NATIVE_NB=%s, repeat %d, shift %g %g %g a copy\n", nn_mode_v == 2 ? "check" : "1", nn_repeat, nn_shift[0], nn_shift[1], nn_shift[2]);
+        fprintf(stderr, "pica_vk: native: PWR_ALBW_NATIVE_NB=%s, repeat %d, shift %g %g %g a copy, store for %d programs and %d light-table sets\n", nn_mode_v == 2 ? "check" : "1", nn_repeat, nn_shift[0], nn_shift[1], nn_shift[2], nn_max_prog, nn_max_lut);
     }
     return nn_mode_v;
 }
@@ -260,6 +270,7 @@ static void nn_report(void) {
     for (int i = 0; i < nn_nset; i++) { rec += nn_set[i].n; frozen += nn_set[i].frozen; parts += nn_set[i].parts; }
     fprintf(stderr, "pica_vk: native: %d areas seen, %d whole, %d records of %d indices, %d textures, %.1f MB of our own; lists %llu, refused draws %llu\n",
             nn_nset, frozen, rec, parts, nn_ntex, (double)nn_fix.used / 1048576.0, nst.lists, nst.refused);
+    fprintf(stderr, "pica_vk: native: store: %.2f of 128 MB, %d of %d shader programs, %d of %d light-table sets, %d of 1024 textures\n", (double)nn_fix.used / 1048576.0, nn_nprog, nn_max_prog, nn_nlut, nn_max_lut, nn_ntex);
     {   unsigned long long f = 0; char b[512]; int o = 0; b[0] = 0;
         for (int i = 1; i < NN_WHYS; i++) if (nst.fail[i]) { f += nst.fail[i]; o += snprintf(b + o, sizeof b - (size_t)o, " [%s %llu]", nn_why_name[i], nst.fail[i]); }
         if (f) fprintf(stderr, "pica_vk: native: record failures since the start (draws; tried again each list):%s\n", b); }
@@ -352,6 +363,7 @@ static uint32_t nn_lights(void) {
     return m;
 }
 
+static uint32_t nn_fill_tree_vb(int slot, const NbLd *ld);   /* TREEFILL */
 static int nn_record(NnRec *r, const NnSet *s, const uint32_t key[4], const NnDraw *d) {
     Pipe *e = pipe_get(d->k, 0, 0);
     if (!e || !atomic_load_explicit(&e->ready, memory_order_acquire) || e->p != d->p) return NN_PIPE;   /* (a generic pipeline for now: a later list) */
@@ -383,19 +395,20 @@ static int nn_record(NnRec *r, const NnSet *s, const uint32_t key[4], const NnDr
     pica_nn_rows_read(d->vi, d->nvlist, r->rows);
     r->cw = cur_c->w; r->ch = cur_c->h; r->nidx = d->nidx; r->nvlist = d->nvlist; r->asize = d->asize;
     memcpy(r->ld, d->ld, sizeof r->ld);
+    r->tree_vb = nn_fill_tree_vb(s->slot, d->ld);   /* TREEFILL */
     r->vshadow = malloc(d->asize); r->ishadow = malloc((size_t)d->nidx * 4);
     for (int l = 0; l < 12; l++) if (d->ld[l].used) memcpy(r->vshadow + d->ld[l].roff, g_mem + d->ld[l].src, d->ld[l].len);
     for (uint32_t i = 0; i < d->nidx; i++) r->ishadow[i] = d->fastmap[d->slots[i]];
     r->voff = nn_put(r->vshadow, d->asize); r->ioff = nn_put(r->ishadow, (VkDeviceSize)d->nidx * 4);
     r->phash = nn_prog_hash(); r->lmask = nn_lut_mask(); r->lhash = nn_lut_hash(r->lmask);
-    {   static uint64_t ph[8]; static VkDeviceSize po[8]; static int np; int i = 0; while (i < np && ph[i] != r->phash) i++;
-        if (i == np) { if (np == 8) return NN_TABLES; ph[np] = r->phash; po[np++] = nn_put(pica_vs_prog, sizeof pica_vs_prog); }
+    {   static uint64_t ph[NN_PROGS]; static VkDeviceSize po[NN_PROGS]; int i = 0; while (i < nn_nprog && ph[i] != r->phash) i++;
+        if (i == nn_nprog) { if (nn_nprog >= nn_max_prog) { free(r->vshadow); free(r->ishadow); return NN_TABLES; } ph[nn_nprog] = r->phash; po[nn_nprog++] = nn_put(pica_vs_prog, sizeof pica_vs_prog); }
         r->poff = po[i]; }
-    {   static uint64_t lh[256]; static VkDeviceSize lo[256]; static int nlut; int i = 0; while (i < nlut && lh[i] != r->lhash) i++;   /* (equal in every enabled table: one copy) */
-        if (i == nlut) { if (nlut == 256) return NN_TABLES;
-            lh[nlut] = r->lhash; lo[nlut] = nn_put(NULL, sizeof light_lut + sizeof fog_lut);
-            if (lo[nlut] != UINT64_MAX) { memcpy(nn_fix.ptr + lo[nlut], light_lut, sizeof light_lut); memcpy(nn_fix.ptr + lo[nlut] + sizeof light_lut, fog_lut, sizeof fog_lut); }
-            nlut++; }
+    {   static uint64_t lh[NN_LUTS]; static VkDeviceSize lo[NN_LUTS]; int i = 0; while (i < nn_nlut && lh[i] != r->lhash) i++;   /* (equal in every enabled table: one copy) */
+        if (i == nn_nlut) { if (nn_nlut >= nn_max_lut) { free(r->vshadow); free(r->ishadow); return NN_TABLES; }
+            lh[nn_nlut] = r->lhash; lo[nn_nlut] = nn_put(NULL, sizeof light_lut + sizeof fog_lut);
+            if (lo[nn_nlut] != UINT64_MAX) { memcpy(nn_fix.ptr + lo[nn_nlut], light_lut, sizeof light_lut); memcpy(nn_fix.ptr + lo[nn_nlut] + sizeof light_lut, fog_lut, sizeof fog_lut); }
+            nn_nlut++; }
         r->loff = lo[i]; }
     if (r->voff == UINT64_MAX || r->ioff == UINT64_MAX || r->poff == UINT64_MAX || r->loff == UINT64_MAX) { free(r->vshadow); free(r->ishadow); return NN_ROOM; }
     {   const uint32_t en = R(0x2BA) & 0xffff; int i = 0; while (i < nn_nentry && nn_entry[i] != en) i++; if (i == nn_nentry && nn_nentry < 16) nn_entry[nn_nentry++] = en; }
@@ -561,6 +574,7 @@ static NnBlk nn_blk[NSETS][NN_BLK]; static uint32_t nn_blk_batch[NSETS]; static 
 static NnRec **nn_draw_r; static uint32_t *nn_draw_copy; static int nn_ndraw, nn_cdraw, nn_nfsu; static unsigned nn_plan_gen; static uint32_t nn_plan_live[2] = { 0, 0 };
 static NnRec **nn_fsu_r; static int nn_cfsu;
 static NnBlk *nn_cur_blk;
+#include "pica_vk_native_fill.inc"   /* TREEFILL */
 
 /* the draws to make: every record of every whole area the game is not in, each nn_repeat times; records sharing fragment uniforms share a copy */
 static void nn_plan(void) {
@@ -584,6 +598,7 @@ static void nn_plan(void) {
             }
         }
     fprintf(stderr, "pica_vk: native: replaying %d draws a list (%d records x %d), %d fragment uniform sets\n", nn_ndraw, nn_ndraw / nn_repeat, nn_repeat, nn_nfsu);
+    nn_fill_plan(live);   /* TREEFILL (nothing unless PWR_ALBW_TREE_FILL=1) */
 }
 /* this list's uniforms: a block of this batch set, the fixed part written when it holds other records, then the view's rows and light directions */
 static NnBlk *nn_block(void) {

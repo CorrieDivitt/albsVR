@@ -220,16 +220,41 @@ static uint32_t sh(void) { return shmem ? shmem->addr : 0; }
 static uint32_t *hdr(uint32_t q) { return (uint32_t *)(g_mem + q); }
 
 void k_ev(int code, uint32_t a, uint32_t b);
+/* FREEZEFIX (2026-12-22, research\evidence\FREEZE1): a completion (PSC0/1, PPF, P3D, DMA) thrown away for a full queue leaves the game waiting for it
+   for good (6 captures in 343 froze). The game's interrupt thread can be kept from running for longer than the 26 VBlanks the 52-entry queue
+   holds. PWR_GSP_KEEP_COMPLETIONS (default on; 0 = as before): once 0x20 are waiting, VBlanks are not added, so 20 places stay for completions.
+   Every interrupt thrown away is logged (the first 20 completions and 8 VBlanks, then every 200th / 600th). */
+static int keep_completions(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("PWR_GSP_KEEP_COMPLETIONS"); on = !(e && *e == '0');
+        fprintf(stderr, "gsp: keep completions %s (PWR_GSP_KEEP_COMPLETIONS=0: off)\n", on ? "on: VBlanks are refused once 32 interrupts wait" : "off"); }
+    return on;
+}
+static void irq_lost_note(int id, int t, uint32_t count, const char *how) {   /* under G */
+    static unsigned nv, nc;
+    const int vb = id == GSP_IRQ_VBLANK_TOP || id == GSP_IRQ_VBLANK_BOTTOM;
+    const unsigned n = vb ? ++nv : ++nc;
+    if (n <= (vb ? 8u : 20u) || n % (vb ? 600u : 200u) == 0)
+        fprintf(stderr, "gsp: interrupt %s: id %d (%s) frame %u vblank tick %u, gsp thread %d with %u waiting, pushed by k%d (%u %s so far)\n",
+                how, id, vb ? "VBlank" : "COMPLETION", g_gsp_top_swaps, g_gsp_vblanks, t, count, k_current_index(), n, vb ? "VBlanks" : "completions");
+}
 static void push_irq_now(int id) {
     k_ev(0x20, (uint32_t)id, 0);
     if (!shmem || !shmem->addr) return;
+    const int refuse_vb = keep_completions() && (id == GSP_IRQ_VBLANK_TOP || id == GSP_IRQ_VBLANK_BOTTOM);
     for (int t = 0; t < nthreads; t++) {
         uint32_t q = sh() + 0x40u * (uint32_t)t, old = __atomic_load_n(hdr(q), __ATOMIC_SEQ_CST), nw;
         do {
             uint32_t first = old & 0xff, count = (old >> 8) & 0xff;
-            if (count >= 0x34) nw = old | 0x10000u;                /* missed */
+            if (refuse_vb && count >= 0x20) nw = old;              /* (FREEZEFIX: the places left are the completions') */
+            else if (count >= 0x34) nw = old | 0x10000u;           /* missed */
             else { wr8(q + 0xC + (first + count) % 0x34, (uint32_t)id); nw = (old & ~0xff00u) | (count + 1) << 8; }
         } while (!__atomic_compare_exchange_n(hdr(q), &old, nw, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+        {   /* (FREEZEFIX) */
+            const uint32_t count = (old >> 8) & 0xff;
+            if (refuse_vb && count >= 0x20) irq_lost_note(id, t, count, "refused");
+            else if (count >= 0x34) irq_lost_note(id, t, count, "LOST (queue full)");
+        }
         /* signaled even when the queue is full: if the game's handler ever missed a wake-up, the queue fills (VBlanks
            alone do it in under half a second) and without a signal it would never run again */
         if (events[t]) k_signal(events[t]);
@@ -252,6 +277,7 @@ static void push_irq(int id) {
             for (int i = 0; i < nheld && told < 5; i++) if (held[i] == id) { told++; fprintf(stderr, "gsp: interrupt %d twice in one held batch (both delivered)\n", id); break; }
         }
         if (nheld < 64) held[nheld++] = id;
+        else irq_lost_note(id, -1, (uint32_t)nheld, "LOST (held batch full)");
         return;
     }
     push_irq_now(id);
@@ -1084,6 +1110,16 @@ void gsp_handle(KThread *t, uint32_t *cmd, KObject *s) {
     }
     case 0x0C: /* TriggerCmdReqQueue */
         if (!gx_thread) pthread_create(&gx_thread, NULL, gx_worker, NULL);
+        {   /* (a test, off unless set) PWR_GSP_TEST_STALL=<from s>,<every s>,<ms>: now and then this game thread, keeping the run token, sleeps that long before its
+               trigger, as a capture stalls it: the VBlanks go on and the game's interrupt thread does not run (FREEZEFIX) */
+            static double from = -2, every, ms, next; static uint64_t t0; static unsigned n;
+            if (from == -2) { const char *e = getenv("PWR_GSP_TEST_STALL"); from = -1; if (e && sscanf(e, "%lf,%lf,%lf", &from, &every, &ms) != 3) from = -1; next = from; t0 = gxs_now(); }
+            if (from >= 0 && (double)(gxs_now() - t0) / 1e9 >= next) {
+                next = (double)(gxs_now() - t0) / 1e9 + every + ms / 1000.0;
+                fprintf(stderr, "gsp: test stall #%u: k%d held %.0f ms before its trigger, frame %u vblank tick %u\n", ++n, k_current_index(), ms, g_gsp_top_swaps, g_gsp_vblanks);
+                pthread_mutex_unlock(&G); k_sleep_ns((int64_t)(ms * 1e6)); g_lock();
+            }
+        }
         {   /* PWR_PICA_LISTLOG=1: command lists as they are queued (pica.c logs them as they run) */
             static int ll = -1; if (ll < 0) ll = getenv("PWR_PICA_LISTLOG") != NULL;
             for (int q = 0; ll && shmem && shmem->addr && q < nthreads; q++) {

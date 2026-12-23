@@ -20,6 +20,8 @@ uint32_t pica_regs[PICA_REG_COUNT];
 #define regs pica_regs
 void pica_sw_write(uint32_t id, uint32_t v);
 void pica_sw_draw(int indexed);
+static void sky_dome_draw(int indexed);
+static int sky_dome(void);
 void pica_sw_imm_flush(void);
 void pica_sw_uniforms(const void *words, uint32_t n);
 static uint32_t n_lists, n_draws;
@@ -294,7 +296,7 @@ static __attribute__((noinline)) void write_reg_draw(uint32_t id) {
     if (RARE(vl_on()) && !overlay_replaying && !g_fi_replaying) vl_draw(id);
     if (RARE(dd_on()) && !overlay_replaying && !g_fi_replaying) dd_draw(0);
     if (RARE(dump_on()) && !overlay_replaying && !g_fi_replaying) pica_drawdump(id == 0x22F, 0, f24(regs[0x041]) == 120.f && f24(regs[0x043]) == 200.f);
-    n_draws++; { const uint64_t t1 = prof_ns(); g_prof_pre_ns += t1 - tpre0; pica_sw_draw(id == 0x22F); g_prof_sw_ns += prof_ns() - t1; }
+    n_draws++; { const uint64_t t1 = prof_ns(); g_prof_pre_ns += t1 - tpre0; sky_dome_draw(id == 0x22F); g_prof_sw_ns += prof_ns() - t1; }
     vl_red = 0;
     if (sw_ovr) swap_post(sw_o);
     fi_draw_post();
@@ -509,6 +511,8 @@ static void vl_draw(uint32_t id) {
    read from the draw dump of Hyrule Field, 2026-12-21, research\evidence\H39b\dump) is drawn at the far end of the depth range, so terrain in front of it (the neighbour
    terrain, pushed back by PWR_ALBW_NEIGHBOUR_PUSH, too) is never covered by it. The hash is the draw dump's (FNV-1a over the program words, the swizzles and the entry). */
 extern int vr_xr_stage(void);
+static int sky_far_on(void);
+static uint64_t sky_hash;   /* (the whole program memory's, as last computed: for the log) */
 static int sky_vs(void) {
     static unsigned ver = ~0u, ent = ~0u; static int sky;
     const unsigned e = regs[0x2BA] & 0xffff;
@@ -518,20 +522,77 @@ static int sky_vs(void) {
         for (size_t i = 0; i < sizeof(uint32_t) * (4096 + 128); i++) h = (h ^ b[i]) * 1099511628211ull;
         const uint32_t e32 = e; b = (const uint8_t *)&e32; for (int i = 0; i < 4; i++) h = (h ^ b[i]) * 1099511628211ull;
         sky = h == 0xd95be009d680718aull;
+        sky_hash = h;
     }
     return sky;
 }
+/* SKYFIX (2026-12-23, research\evidence\GEOM1 section 1): the hash above covers ALL the program memory, so what other programs left there changes it, and in play the dome was not
+   recognised: it covered the land beyond its radius. The dome is now recognised by its own draw: vertex entry 0x107 (shared with shadow volumes and small quads, so not enough by
+   itself), 168 indices over 33 vertices, whose positions span x and z +-184.776 and y -112..96. */
+static int sky_dome(void) {
+    if ((regs[0x2BA] & 0xffff) != 0x107 || regs[0x228] != 168) return 0;
+    const uint32_t ia = pa_to_va(((regs[0x200] & 0x1fffffffu) << 3) + (regs[0x227] & 0x0fffffffu));
+    if (!ia) return 0;
+    const int idx16 = (int)(regs[0x227] >> 31);
+    uint32_t hi = 0;
+    for (uint32_t i = 0; i < 168; i++) { const uint32_t v = idx16 ? rd16(ia + 2 * i) : rd8(ia + i); if (v > hi) hi = v; }
+    if (hi != 32) return 0;
+    float mn[3] = { 1e30f, 1e30f, 1e30f }, mx[3] = { -1e30f, -1e30f, -1e30f };
+    for (uint32_t i = 0; i <= hi; i++) {
+        V4 a[16]; pica_fetch_attrs(i, a);
+        const float p[3] = { a[0].x, a[0].y, a[0].z };
+        for (int k = 0; k < 3; k++) { if (p[k] < mn[k]) mn[k] = p[k]; if (p[k] > mx[k]) mx[k] = p[k]; }
+    }
+    static const float lo[3] = { -184.776f, -112.f, -184.776f }, up[3] = { 184.776f, 96.f, 184.776f };
+    for (int k = 0; k < 3; k++) if (!(fabsf(mn[k] - lo[k]) < 0.5f && fabsf(mx[k] - up[k]) < 0.5f)) return 0;
+    return 1;
+}
+/* one line per area with the dome in it; dome-sized draws of that entry that are not the dome are counted */
+static void sky_note(int dome) {
+    extern unsigned albw_vr_area_word(void);
+    static unsigned other, last = 0xffffffffu, lines;
+    if (!dome) { if (!other++) fprintf(stderr, "albw: VR sky far: a 168-index draw of the sky's vertex entry that is NOT the dome: left as it is (counted)\n"); return; }
+    const unsigned area = albw_vr_area_word();
+    if (area == last || lines >= 200) return;
+    last = area; lines++;
+    (void)sky_vs();   /* (for the hash) */
+    fprintf(stderr, "albw: VR sky far: area %08x: the sky dome recognised by its draw (33 vertices, radius 184.8), %s; the old whole-program hash %016llx %s; 168-index draws of that entry not matched so far: %u\n",
+            area, sky_far_on() ? "drawn at the far end of the depth range" : "left where it is (PWR_ALBW_VR_SKY_FAR=0)", (unsigned long long)sky_hash,
+            sky_hash == 0xd95be009d680718aull ? "matches" : "does NOT match", other);
+}
+
 /* H57 (PWR_ALBW_VR_HUD, pica_vk.c): the eye the draws now are for (0 left, 1 right), and whether the vertex shader in hand is the game's sky */
 int pica_vr_draw_eye(void) { return left_eye_next ? 0 : 1; }
-int pica_vr_sky_vs(void) { return sky_vs(); }
+int pica_vr_sky_vs(void) { return (sky_far_on() && sky_dome()) || sky_vs(); }   /* (the old test kept for the 2D layer: what it left alone before is still left alone) */
 static int sky_far_on(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("PWR_ALBW_VR_SKY_FAR"); v = vr_xr_stage() >= 2 && !(e && *e == '0'); if (v) fprintf(stderr, "albw: VR sky far: the game's sky is drawn at the far end of the depth range (PWR_ALBW_VR_SKY_FAR=0 off)\n"); }
     return v;
 }
 
+/* ZOOMLIVE (albw/vr_camera.cpp): while the live zoom is away from its start value, the sky dome's one draw (168 indices, world matrix in c25-c27, no rotation) has that matrix
+   scaled and moved, so the sky looks from the head as it did at the start value. The game's registers are put back after the draw. */
+static void sky_dome_draw(int indexed) {
+    extern int albw_vr_zoom_sky(float *s, float off[3]);
+    float s, off[3];
+    if (!indexed || regs[0x228] != 168 || !albw_vr_zoom_sky(&s, off) || !sky_dome()) { pica_sw_draw(indexed); return; }
+    V4 *m = &pica_vs_cf[25];
+    if (m[0].x != 1.f || m[1].y != 1.f || m[2].z != 1.f || m[0].y != 0.f || m[0].z != 0.f || m[1].x != 0.f || m[1].z != 0.f || m[2].x != 0.f || m[2].y != 0.f) {
+        static int told; if (!told++) fprintf(stderr, "vr zoom: the sky dome's matrix is not a plain translation: left as it is\n");
+        pica_sw_draw(indexed); return;
+    }
+    V4 keep[3]; memcpy(keep, m, sizeof keep);
+    m[0].x = s; m[1].y = s; m[2].z = s;
+    for (int i = 0; i < 3; i++) m[i].w = off[i] + s * keep[i].w;
+    { static int told; if (!told++) fprintf(stderr, "vr zoom: sky dome mapped (scale %.2f, was at %.2f %.2f %.2f)\n", s, keep[0].w, keep[1].w, keep[2].w); }
+    pica_sw_draw(indexed);
+    memcpy(m, keep, sizeof keep);
+}
+
 void pica_neighbour_depth(float range[2]) {
-    if (sky_far_on() && sky_vs()) {
+    int dome = 0;
+    if (vr_xr_stage() >= 2 && (regs[0x2BA] & 0xffff) == 0x107 && regs[0x228] == 168) { dome = sky_dome(); sky_note(dome); }
+    if (dome && sky_far_on()) {
         static unsigned n; static const float eps = 2e-6f;
         const uint32_t fn = regs[0x107] >> 4 & 7, test = regs[0x107] & 1;
         const float far_ = (fn == 6 || fn == 7) ? eps : 1.f - eps;

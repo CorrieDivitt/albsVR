@@ -2828,6 +2828,11 @@ void pica_sw_draw(int indexed) {
         idx[i] = slot;
         if (vstamp[slot] != draw_stamp) { vstamp[slot] = draw_stamp; vlist_index[nvlist] = v; vlist_slot[nvlist++] = slot; }
     }
+    if (indexed && !imm_active && topo != 1 && topo != 2) {   /* TREEFILL (albw/tree_fill_api.inc; nothing unless PWR_ALBW_TREE_SKIP=1) */
+        extern uint32_t albw_tree_skip(uint32_t *idx, uint32_t n, uint32_t vb, uint32_t stride);
+        n = albw_tree_skip(idx, n, vtx_va(R(0x203)), R(0x205) >> 16 & 0xff);
+        if (!n) return;
+    }
     /* (the touch screen's replays are shaded here for their boxes, pica.c pica_overlay_skip; the course HUD's placing pass
        needs none, its groups placed by the viewport: on the GPU, as the rest. Shaded here for each picture it was ~1.5 ms
        of a Steam Deck's GX thread a picture, 2026-12-07) */
