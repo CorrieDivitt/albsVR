@@ -48,6 +48,7 @@
 #include "cpu.h"
 #include "release.h"
 #include "albw/presentation.h"
+#include "scene_guard.h"
 extern "C" {
 #include "../third_party/albw-native/bch.h"
 uint8_t* albw_romfs_file(const char* path, size_t* size);   // layered_fs.cpp (malloc'd)
@@ -490,6 +491,11 @@ void ReadAreas() {
 }
 
 // ---- calls into the game (from the hook, on the game's thread) ----
+extern "C" int albw_bufdiag_on(void);                        // bufdiag.cpp (BUFDIAG1)
+extern "C" void albw_bufdiag_ours(uint32_t pc, int enter);
+extern "C" void albw_bufdiag_point(const char* where);
+extern "C" void albw_bufdiag_install(void);
+thread_local int g_in_ours_call;   // (OBJFIX: this thread is inside one of our calls into the game)
 uint32_t Call(const CPU& at, uint32_t pc, uint32_t a0 = 0, uint32_t a1 = 0, uint32_t a2 = 0, uint32_t a3 = 0) {
     CPU k = at;
     k.r[0] = a0; k.r[1] = a1; k.r[2] = a2; k.r[3] = a3;
@@ -497,7 +503,12 @@ uint32_t Call(const CPU& at, uint32_t pc, uint32_t a0 = 0, uint32_t a1 = 0, uint
     k.r[14] = EXIT_MAGIC;
     k.r[15] = pc & ~1u;
     k.thumb = pc & 1;
+    const bool diag = albw_bufdiag_on() != 0;   // (BUFDIAG1: PWR_ALBW_BUFDIAG=1)
+    if (diag) albw_bufdiag_ours(pc, 1);
+    g_in_ours_call++;
     rt_run(&k);
+    g_in_ours_call--;
+    if (diag) albw_bufdiag_ours(pc, 0);
     return k.r[0];
 }
 uint32_t VCall(const CPU& at, uint32_t obj, uint32_t slot, uint32_t a1 = 0, uint32_t a2 = 0, uint32_t a3 = 0) {
@@ -1154,7 +1165,12 @@ std::shared_ptr<ObjData> MakeObjData(const Area& a, const std::vector<uint8_t>& 
     obj_cache[a.archive] = d;
     return d;
 }
-struct Prepared { std::vector<uint8_t> bch; int dropped = 0; double ms = 0; uint32_t trees = 0, trees_end = 0; };   // (trees: where their points are in it)
+struct Prepared { std::vector<uint8_t> bch; int dropped = 0; double ms = 0; uint32_t trees = 0, trees_end = 0; int parts = 0; std::vector<int> counts; };   // (trees: where their points are in it; parts: NATIVE2)
+// NATIVE2 (PWR_ALBW_NATIVE_NB, default off; native_nb_game.inc, included before FrameHook)
+bool NnArea(const std::string& archive);
+std::vector<size_t> NnFindBoxes(const std::vector<uint8_t>& raw, const Area& a, int* indices, std::vector<int>* counts);
+void NnOpenBoxes(std::vector<uint8_t>& raw, const std::vector<size_t>& at);
+void NnLoaded(int i, const Area& a, const Prepared& p);
 void FindTrees(Prepared& p) {
     BchFile bf;
     std::memset(&bf, 0, sizeof bf);
@@ -1181,11 +1197,14 @@ Prepared ReadTerrain(const Area& a, bool force_uncut = false) {
     if (f == files.end()) return r;
     r.bch.assign(arc.begin() + f->second.first, arc.begin() + f->second.second);
     static const bool uncut = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_CUT"); return e && *e == '0'; }();
+    std::vector<size_t> nn_boxes;   // (NATIVE2: found before the cut, which moves points; opened after it)
+    if (NnArea(a.archive)) nn_boxes = NnFindBoxes(r.bch, a, &r.parts, &r.counts);
     if (a.wood >= 0) {
         r.dropped = MakeWood(r.bch, a);
         if (r.dropped < 0) r.bch.clear();
     } else r.dropped = (uncut || force_uncut) ? 0 : CutToSquare(r.bch, a);
     if (!r.bch.empty()) FindTrees(r);
+    if (!r.bch.empty() && !nn_boxes.empty()) NnOpenBoxes(r.bch, nn_boxes);   // (NATIVE2: every part drawn, so all of it is recorded)
     if (!r.bch.empty() && a.wood < 0 && ObjOn() && (!a.mass.empty() || !a.stat.empty())) MakeObjData(a, arc, files, key);
     r.ms = Ms() - t0;
     return r;
@@ -1201,15 +1220,26 @@ std::shared_ptr<ObjData> ObjDataFor(const Area& a) {
     return MakeObjData(a, arc, files, key);
 }
 
-// CAP3: PWR_ALBW_MODEL_CAP=<n> (default 0 = the game's 512; at most 1536): the game's model array S+0x5C raised (hook below); its extra nodes and the moved pointer array live in the
+// CAP3: PWR_ALBW_MODEL_CAP=<n> (at most 1536; 0 or 512 = the game's 512): the game's model array S+0x5C raised (hook below); its extra nodes and the moved pointer array live in the
 // block's last 16 KB (kModelTail), which the heaps then do not use
 constexpr uint32_t kModelCapMax = 1536u, kModelTailSize = 0x4000u, kModelTail = kBlock + kBlockSize - kModelTailSize;
 constexpr uint32_t kModelNodes = kModelTail, kModelPtrs = kModelTail + 0x2000u;   // 1024 nodes of 8 bytes (8 KB); 1536 pointers (6 KB)
 static_assert(kModelPtrs + kModelCapMax * 4u <= kModelTail + kModelTailSize, "the model cap's buffers fit the block's last 16 KB");
-uint32_t ModelCapWant() { static const uint32_t v = [] { const char* e = std::getenv("PWR_ALBW_MODEL_CAP"); const int n = e && *e ? std::atoi(e) : 0;
+// OBJFIX: unset, with PWR_ALBW_NEIGHBOUR_OBJECTS=1, the default is 1024 and OUR objects are still held to 512: the room above is the game's (OBJINV1: during a
+// crossing the two areas and our objects filled the 512 and 001300D4 silently refused the game's own bushes, tiles and paintings)
+constexpr uint32_t kModelCapDefault = 1024u;
+bool ModelCapExplicit() { static const bool v = [] { const char* e = std::getenv("PWR_ALBW_MODEL_CAP"); return e && *e; }(); return v; }
+uint32_t ModelCapWant() { static const uint32_t v = [] { const char* e = std::getenv("PWR_ALBW_MODEL_CAP"); const int n = ModelCapExplicit() ? std::atoi(e) : ObjMgrOn() ? static_cast<int>(kModelCapDefault) : 0;
     const uint32_t w = n <= 512 ? 0u : static_cast<uint32_t>(std::min<int>(n, static_cast<int>(kModelCapMax)));
-    if (w) std::fprintf(stderr, "albw: model cap: PWR_ALBW_MODEL_CAP=%u: the game's model array (512) raised; the block's last %u KB are kept for it\n", w, kModelTailSize >> 10); return w; }(); return v; }
-uint32_t BlockEnd() { return kBlock + kBlockSize - (ModelCapWant() ? kModelTailSize : 0u); }
+    if (w) std::fprintf(stderr, "albw: model cap: %u (%s; PWR_ALBW_MODEL_CAP=0 gives the game's 512): the game's model array raised%s; the block's last %u KB are kept for it\n", w,
+                        ModelCapExplicit() ? "PWR_ALBW_MODEL_CAP" : "default with neighbour objects", ModelCapExplicit() ? "" : ", our objects still held to 512", kModelTailSize >> 10);
+    else std::fprintf(stderr, "albw: model cap: the game's 512 (not raised)\n"); return w; }(); return v; }
+bool g_model_cap_blocked = false;   // (OBJFIX: a loaded state has a slot where the raised array would go)
+uint32_t BlockEnd() {   // (OBJFIX: a state saved with the array raised keeps its tail even with the switch off)
+    const uint32_t S = rd32(Rel(0x0070B960u));
+    const bool raised = S >= 0x00100000u && k_region_state(S) && k_region_state(S + 0x70) && rd32(S + 0x64) == kModelPtrs;
+    return kBlock + kBlockSize - (ModelCapWant() || raised ? kModelTailSize : 0u);
+}
 
 // a free range of `size` bytes in the block's heaps (first fit among the slots' ranges; a slot freed in the last 3 frames still holds its own); 0 when none
 uint32_t AllocRange(uint32_t size) {
@@ -1572,6 +1602,7 @@ bool SlotLoad(const CPU& at, int i, uint32_t base, uint32_t size, int ai, const 
                               dropped, 2 * a.hx, 2 * a.hz, p.ms, Ms() - t1);
     if (dbg > 0 && a.wood < 0) std::fprintf(stderr, "albw: neighbours: %s slot %d: heap %u KB, heap used %u KB (%.2f times the %u KB of terrain)\n", a.archive.c_str(), i, size >> 10, (used_bytes + 1023) >> 10,
                                             n ? static_cast<double>(used_bytes) / n : 0.0, n >> 10);
+    NnLoaded(i, a, p);
     return true;
 }
 
@@ -1728,7 +1759,14 @@ uint32_t DrawWant() {
     if (env >= 0) return static_cast<uint32_t>(std::min<int>(env, static_cast<int>(kDrawAreaMax)));
     return vr_switch && albw_vr2_on() ? kDrawAreaMax : 0u;
 }
+// NATIVE2: the models whose items are kept out of the scene list (their land drawn by our renderer); set by NnFrame, empty with PWR_ALBW_NATIVE_NB unset
+uint32_t nn_out[64]; int nn_nout; uint64_t nn_kept_out;
 void DrawAddHook(CPU* c) {   // at each add 0x12F880 (r0 = S, r1 = the item): a refused one is counted
+    if (nn_nout && c->r[1] >= 0x00100000u && k_region_state(c->r[1] + 0x8cu)) {   // (NATIVE2)
+        const uint32_t model = rd32(c->r[1] + 0x8cu);
+        for (int i = 0; i < nn_nout; i++) if (nn_out[i] == model) {   // the add returns at once, as it does when the array is full
+            nn_kept_out++; c->thumb = c->r[14] & 1; c->r[15] = c->r[14] & ~1u; return; }
+    }
     const uint32_t s = c->r[0];
     if (s < 0x00100000u || !k_region_state(s + 0x1878)) return;
     if (static_cast<int32_t>(rd32(s + 0x1870)) >= static_cast<int32_t>(rd32(s + 0x1874))) {
@@ -1844,9 +1882,13 @@ uint32_t ModelRoom(uint32_t* count = nullptr, uint32_t* cap = nullptr) {
     const uint32_t c = rd32(S + 0x5C), m = rd32(S + 0x60), head = rd32(S + 0x68);
     if (count) *count = c;
     if (cap) *cap = m;
-    return !head || c >= m ? 0u : m - c;
+    const uint32_t ours_m = !ModelCapExplicit() && m > 512u ? 512u : m;   // (OBJFIX: the default raise is for the game's models)
+    return !head || c >= ours_m ? 0u : ours_m - c;
 }
-unsigned ObjMargin() { static const unsigned v = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_OBJECTS_MARGIN"); return e ? static_cast<unsigned>(std::max(0, std::atoi(e))) : 48u; }(); return v; }   // (model-array entries left for the game)
+unsigned ObjMargin() {   // (model-array entries left for the game; OBJFIX: 128 when the cap should be raised and cannot be: a crossing was 60 models short with 48)
+    static const int env = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_OBJECTS_MARGIN"); return e ? std::max(0, std::atoi(e)) : -1; }();
+    return env >= 0 ? static_cast<unsigned>(env) : g_model_cap_blocked ? 128u : 48u;
+}
 uint32_t HeapUsedBytes(uint32_t base, uint32_t size) {   // (the heap was zeroed at its load: up to the last byte written)
     uint32_t e = size & ~7u;
     while (e >= 8) { uint64_t w; std::memcpy(&w, g_mem + base + e - 8, 8); if (w) break; e -= 8; }
@@ -2514,7 +2556,7 @@ void LightSetRecheck(const CPU& at) {
 // free list head S+0x68 first, then the pointer array copied and S+0x64 written, the capacity S+0x60 LAST (an empty free list with count < cap makes the game store NULL and the sweep write address 0).
 constexpr uint32_t kModelAddWord0 = 0xE1A02000u, kModelAddWord1 = 0xE280005Cu;
 bool g_model_hook_ok = false;
-void ModelAddHook(CPU* c) {
+void ModelCapRaise(CPU* c) {
     const uint32_t want = ModelCapWant();
     if (!want || !g_model_hook_ok) return;
     const uint32_t S = c->r[0];
@@ -2525,10 +2567,12 @@ void ModelAddHook(CPU* c) {
     for (int i = 0; i < kSlots; i++) {   // a loaded state with a slot in the reserved range: not raised
         const SlotRec s = ReadSlot(i);
         if (s.size && s.base + s.size > kModelTail) {
-            if (told_slot_frame != frame_no / 600) { told_slot_frame = frame_no / 600; std::fprintf(stderr, "albw: model cap: slot %d (%08x+%x) reaches into the reserved last 16 KB %08x: the array is NOT raised\n", i, s.base, s.size, kModelTail); }
+            g_model_cap_blocked = true;
+            if (told_slot_frame != frame_no / 600) { told_slot_frame = frame_no / 600; std::fprintf(stderr, "albw: model cap: NOT RAISED: slot %d (%08x+%x) of the loaded state reaches into the reserved last 16 KB %08x; instead %u entries are kept for the game (frame %u)\n", i, s.base, s.size, kModelTail, ObjMargin(), frame_no); }
             return;
         }
     }
+    g_model_cap_blocked = false;
     const uint32_t extra = want - 512u;
     uint32_t head = rd32(S + 0x68);
     for (uint32_t k = extra; k-- > 0; ) {   // node k -> node k+1 ... -> the old head
@@ -2543,6 +2587,20 @@ void ModelAddHook(CPU* c) {
     static unsigned raises;
     std::fprintf(stderr, "albw: model cap: 512 -> %u, pointer array S+0x1070 (%08x) -> %08x, %u in use, %u extra nodes linked at %08x..%08x onto the free list (S %08x, raise %u, frame %u)\n", want, data, kModelPtrs, count, extra,
                  kModelNodes, kModelNodes + extra * 8u, S, ++raises, frame_no);
+}
+// the add 0x1300D4 (r0 = S, r1 = the model): the raise first, then a refused add is said (OBJFIX: always, at most one line a second each for ours and the game's)
+void ModelAddHook(CPU* c) {
+    ModelCapRaise(c);
+    const uint32_t S = c->r[0];
+    if (S < 0x00100000u || !k_region_state(S + 0x70) || S != rd32(Rel(0x0070B960u))) return;
+    if (static_cast<int32_t>(rd32(S + 0x5C)) < static_cast<int32_t>(rd32(S + 0x60))) return;
+    const uint32_t model = c->r[1];
+    const int ours = g_in_ours_call > 0 || (model >= kBlock && model < kBlock + kBlockSize) ? 1 : 0;
+    static unsigned long long total[2]; static unsigned told[2]; static bool any[2];
+    total[ours]++;
+    if (any[ours] && frame_no - told[ours] < 60) return;
+    any[ours] = true; told[ours] = frame_no;
+    std::fprintf(stderr, "albw: model array: REFUSED add, %s model %08x: %u of %u in use (frame %u; %llu of this kind refused since the start)\n", ours ? "OUR" : "the game's", model, rd32(S + 0x5C), rd32(S + 0x60), frame_no, total[ours]);
 }
 void ModelCapLog() {   // once a second: the count against the cap
     if (!ModelCapWant() || frame_no % 60 != 0) return;
@@ -2611,8 +2669,11 @@ void HoStep() {
     }
 }
 
+#include "native_nb_game.inc"   // NATIVE2: the game-thread side of our own renderer of neighbour land
+
 void FrameHook(CPU* c) {
     frame_no++;
+    albw_bufdiag_point("frame start");   // (nothing unless PWR_ALBW_BUFDIAG=1)
     albw_capture_frame(frame_no);   // H53 (capture.cpp; PWR_ALBW_CAPTURE=1, otherwise one flag test)
     { float cam[6]; if (albw_world_camera(cam)) { std::memcpy(lod_head, cam, sizeof lod_head); lod_head_frame.store(static_cast<int>(frame_no)); } }
     albw_coop_frame(c);   // (coop.cpp: the other players' swords and shields go before their area does)
@@ -2638,7 +2699,7 @@ void FrameHook(CPU* c) {
         if (!left) reset_due = false;
     }
     {   static unsigned loads = albw_state_loads();
-        if (loads != albw_state_loads()) { loads = albw_state_loads(); CheckAfterLoad(); } }
+        if (loads != albw_state_loads()) { loads = albw_state_loads(); CheckAfterLoad(); NnStateLoaded(*c); } }
     const CPU at = *c;
     RegRaise(at);
     AnimFrame(at);   // (ANIM2: nothing unless PWR_ALBW_NEIGHBOUR_ANIM=1)
@@ -2930,6 +2991,7 @@ void FrameHook(CPU* c) {
     for (int i = 0; i < static_cast<int>(areas.size()); i++) if (areas[i].course == course && areas[i].scene == scene && areas[i].wood < 0) g_game_area = i;
     ObjManage(at, lx, lz);
     HoStep();
+    NnFrame();   // (NATIVE2: the land the renderer has recorded is hidden from the game's lists)
     ModelCapLog();
 }
 
@@ -2947,6 +3009,37 @@ void MainLoopHook(CPU* c) {
 }
 
 }  // namespace
+
+// NATIVE2 (pica_vk_native.inc, the GX thread): va in the land bytes of a selected area's live copy: its slot, the slot's stamp, the range of its BCH and the parts to record
+extern "C" int albw_nn_slot(uint32_t va, int* slot, uint32_t* stamp, uint32_t* lo, uint32_t* hi, int* parts, char* name, size_t n) {
+    if (va < kHeaps || va >= kBlock + kBlockSize) return 0;
+    const int i = SlotOfVa(va);
+    if (i < 0 || i >= 64) return 0;
+    const uint32_t st = nn_slot[i].ours.load();
+    if (!st || st != slot_stamp[i].load()) return 0;
+    const SlotRec s = ReadSlot(i);
+    if (s.area < 0 || !s.res) return 0;
+    const uint32_t data = rd32(s.res + RData), len = rd32(s.res + RSize);
+    if (va < data || va >= data + len) return 0;
+    *slot = i; *stamp = st; *lo = data; *hi = data + len; *parts = nn_slot[i].parts.load();
+    std::snprintf(name, n, "%s", nn_slot[i].name);
+    return 1;
+}
+// ... its record is whole: hide its land model (stamp 0: show it). 1 while the slot still holds that copy
+extern "C" int albw_nn_hide(int slot, uint32_t stamp) {
+    if (slot < 0 || slot >= 64) return 0;
+    nn_slot[slot].hide.store(stamp);
+    return 1;
+}
+extern "C" int albw_nn_live(int slot, uint32_t stamp) { return slot >= 0 && slot < 64 && slot_stamp[slot].load() == stamp && ReadSlot(slot).area >= 0 && frame_no - nn_ran.load() <= 5; }
+// (the area Link is in is not excluded here: the renderer leaves out, list by list, what the game draws of a copy itself)
+extern "C" int albw_nn_guarded(int slot) { if (slot < 0 || slot >= 64) return 0; const SlotRec s = ReadSlot(slot); return s.area >= 0 && albw_scene_guard_land_out(s.area); }
+extern "C" int albw_nn_counts(int slot, int* out, int max) {
+    if (slot < 0 || slot >= 64) return 0;
+    const int n = std::min(nn_slot[slot].ncounts.load(), max);
+    for (int i = 0; i < n; i++) out[i] = nn_slot[slot].counts[i];
+    return n;
+}
 
 extern "C" int albw_swap_on(void) { return Swap().on ? 1 : 0; }        // pica.c (PWR_ALBW_SWAP_TEST)
 extern "C" int albw_swap_hidden(void) { return Swap().on && swap_slot >= 0 && frame_no - swap_loaded >= SwapDelay() ? 1 : 0; }   // pica.c: the game's own draws of the copy's meshes are skipped
@@ -3133,6 +3226,34 @@ extern "C" void albw_neighbour_check_report(uint32_t va, uint32_t count, const f
     if (ac.srcs.find(srcs) == std::string::npos) ac.srcs += std::string(ac.srcs.empty() ? "" : " | ") + srcs;
 }
 
+// scene_guard.cpp (OBJFIX): the loaded copies, how far each is from Link, and which are next to him (within 8 units, or touching the game's current area)
+extern "C" int albw_neighbour_guard_slots(AlbwGuardSlot* out, int max) {
+    if (areas_state.load() != 2) return 0;
+    std::unique_lock<std::mutex> g(areas_lock, std::try_to_lock);
+    if (!g.owns_lock()) return -1;
+    float lx = 0, lz = 0;
+    bool have = false;
+    const uint32_t pd = rd32(kPlayerData);
+    if (pd >= 0x00100000u && k_region_state(pd)) {
+        const uint32_t p = rd32(pd + 0x1C);
+        if (p >= 0x00100000u && k_region_state(p)) { std::memcpy(&lx, g_mem + p, 4); std::memcpy(&lz, g_mem + p + 8, 4); have = true; }
+    }
+    const Area* cur = g_game_area >= 0 && g_game_area < static_cast<int>(areas.size()) ? &areas[g_game_area] : nullptr;
+    int n = 0;
+    for (int i = 0; i < kSlots && n < max; i++) {
+        const SlotRec s = ReadSlot(i);
+        if (s.area < 0 || !s.size || s.area >= static_cast<int>(areas.size())) continue;
+        const Area& a = areas[s.area];
+        AlbwGuardSlot& o = out[n++];
+        o.base = s.base; o.size = s.size; o.land = s.model; o.area = s.area;
+        o.dist = have ? std::hypot(std::max(std::fabs(a.x - lx) - a.hx, 0.f), std::max(std::fabs(a.z - lz) - a.hz, 0.f)) : 0.f;
+        const bool touches = cur && a.course == cur->course && std::fabs(a.x - cur->x) <= a.hx + cur->hx + 1.f && std::fabs(a.z - cur->z) <= a.hz + cur->hz + 1.f;
+        o.near_link = !have || o.dist <= 8.f || touches ? 1 : 0;
+        std::snprintf(o.name, sizeof o.name, "%s%s", a.archive.c_str(), a.wood >= 0 ? "-woods" : "");
+    }
+    return n;
+}
+
 // screen.cpp (at the start): the frame hook, where the game's code is as albw-native knows it
 extern "C" void albw_cmd_note(uint32_t size) {   // gsp.c, each ProcessCommandList: the list's size in bytes (H56c: the GX command buffer's use)
     g_cmd_total.fetch_add(size, std::memory_order_relaxed);
@@ -3166,10 +3287,10 @@ extern "C" void albw_neighbours_install(void) {
             return;
         }
     if (rt_add_call_hook(Rel(0x002335E0u), RegHook)) std::fprintf(stderr, "albw: registry: the model registry's add watched (PWR_ALBW_NEIGHBOUR_REG_MARGIN, PWR_ALBW_REGISTRY_CAP)\n");
-    if (ModelCapWant()) {   // CAP3
+    {   // CAP3, OBJFIX: watched always (refused adds are said), raised when wanted
         const uint32_t f = Rel(0x001300D4u);
         const bool code = rt_has_code(f), words = code && rd32(f) == kModelAddWord0 && rd32(f + 4) == kModelAddWord1;
-        if (words && rt_add_call_hook(f, ModelAddHook)) { g_model_hook_ok = true; std::fprintf(stderr, "albw: model cap: the model array's add 0x1300D4 watched\n"); }
+        if (words && rt_add_call_hook(f, ModelAddHook)) { g_model_hook_ok = true; std::fprintf(stderr, "albw: model cap: the model array's add 0x1300D4 watched (refused adds are logged)\n"); ModelCapWant(); }
         else std::fprintf(stderr, "albw: model cap: 0x1300D4 is not as expected (words %08x %08x, code %d): the array is not raised\n", code ? rd32(f) : 0u, code ? rd32(f + 4) : 0u, code ? 1 : 0);
     }
     if (HandoverOn()) {
@@ -3178,4 +3299,6 @@ extern "C" void albw_neighbours_install(void) {
         else std::fprintf(stderr, "albw: neighbours: handover: 004EF004 could not be hooked: the copy is shown 120 frames after the crossing\n");
     }
     if (rt_add_call_hook(kMainLoop, MainLoopHook)) std::fprintf(stderr, "albw: neighbours: the terrain around the area drawn where the view reaches past it\n");
+    albw_bufdiag_install();   // BUFDIAG1 (nothing unless PWR_ALBW_BUFDIAG=1); after ours
+    albw_scene_guard_install();   // OBJFIX; after bufdiag, so bufdiag sees an item before the guard refuses it
 }

@@ -323,7 +323,7 @@ static void write_reg(uint32_t id, uint32_t value, uint32_t mask) {
 
 /* The depth range of a draw (pica_vk.c, pica_gl.c: 0 to 1 unless changed here). A neighbouring area's terrain
    (albw/neighbours.cpp: its vertices in its block) goes behind whatever the game draws itself, its depth range drawn
-   toward the far end by a quarter (the far end as the game's depth test has it: 0 for "greater", 1 for "less"), so where
+   toward the far end by a small part (PWR_ALBW_NEIGHBOUR_PUSH; the far end as the game's depth test has it: 0 for "greater", 1 for "less"), so where
    both draw (the strips the game's own area reaches past its square, its low-detail copies of the areas around) the game's
    pixels stay. Such a draw is told by any of its vertex buffers or textures: a mesh can take some of its attributes from a
    buffer of the game's own. Frame interpolation's pictures draw from copies of the buffers: looked for where the game's
@@ -555,7 +555,7 @@ void pica_neighbour_depth(float range[2]) {
     }
     { extern void albw_neighbour_count(uint32_t va); albw_neighbour_count(va); }   /* (PWR_ALBW_NEIGHBOUR_LOG's draw counts) */
     if (!va || !(regs[0x107] & 1)) return;
-    static float push = -1.f; if (push < 0.f) { const char *e = getenv("PWR_ALBW_NEIGHBOUR_PUSH"); push = e ? (float)atof(e) : .25f; }
+    static float push = -1.f; if (push < 0.f) { const char *e = getenv("PWR_ALBW_NEIGHBOUR_PUSH"); push = e ? (float)atof(e) : .004f; fprintf(stderr, "albw: neighbours: depth push %g (PWR_ALBW_NEIGHBOUR_PUSH; 0.25 was the earlier default)\n", push); }
     const float by = trees ? .004f : push;   /* trees: where they stand, but for a hair (the game's own tree may stand at the very same place: the two showed in stripes) */
     const uint32_t fn = regs[0x107] >> 4 & 7;
     if (fn == 6 || fn == 7) range[1] = 1.f - by;   /* greater: the far end is 0 */
@@ -777,6 +777,7 @@ void pica_run_buf(const uint8_t *buf, uint32_t va, uint32_t size) {
         }
     }
     pica_sw_imm_flush();
+    if (pica_vk_enabled()) { extern void pica_vk_nn_list_end(void); pica_vk_nn_list_end(); }   /* NATIVE2: what our land has not yet drawn in this list */
     if (pica_vk_enabled()) pica_vk_flush();
     if (dump_f) { fclose(dump_f); dump_f = NULL; }
     pthread_mutex_unlock(&P);

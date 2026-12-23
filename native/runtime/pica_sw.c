@@ -1519,6 +1519,15 @@ static Vtx vcache[65536];
 static uint32_t vlist_index[65536], vlist_slot[65536], nvlist;   /* what to shade this draw */
 static uint32_t vstamp[65536], draw_stamp;
 
+/* NATIVE2 (pica_vk_native.inc): the float uniform rows the vertex shader reads for these vertices (run here, with the TILT_LOG tracking above) */
+void pica_nn_rows_read(const uint32_t *vi, uint32_t n, uint32_t rows[3]) {
+    const int was = g_cf_track; const uint64_t a0 = g_cf_abs[0], a1 = g_cf_abs[1], r0 = g_cf_rel[0], r1 = g_cf_rel[1];
+    g_cf_abs[0] = g_cf_abs[1] = g_cf_rel[0] = g_cf_rel[1] = 0; g_cf_track = 1;
+    for (uint32_t i = 0; i < n; i++) (void)shade_vertex(vi[i]);
+    const uint64_t lo = g_cf_abs[0] | g_cf_rel[0], hi = g_cf_abs[1] | g_cf_rel[1];
+    rows[0] = (uint32_t)lo; rows[1] = (uint32_t)(lo >> 32); rows[2] = (uint32_t)hi;
+    g_cf_track = was; g_cf_abs[0] = a0; g_cf_abs[1] = a1; g_cf_rel[0] = r0; g_cf_rel[1] = r1;
+}
 static void job_shade(int id, int n) {
     for (uint32_t i = (uint32_t)id; i < nvlist; i += (uint32_t)n) vcache[vlist_slot[i]] = shade_vertex(vlist_index[i]);
 }
@@ -2729,6 +2738,24 @@ static int vr_haze_skip(void) {
     }
     return skip;
 }
+/* A draw of more than 65536 indices (TREE1: the game joins neighbouring visible parts of a mesh into one draw, and FieldLight16's trees are one of 70869; the
+   base drops it, and they vanish). An indexed triangle list with 16-bit indices (its vertices within 65536, what the arrays per vertex hold) of up to 3 x 65536
+   indices (what the index arrays here and in the renderers hold) is drawn. PWR_PICA_BIG_DRAWS=0: the base's limit. 0: not drawn, and said so */
+static int big_draw(uint32_t n, int indexed, int idx16, int topo) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("PWR_PICA_BIG_DRAWS"); on = !(e && *e == '0'); fprintf(stderr, "pica: draws of more than 65536 indices %s (PWR_PICA_BIG_DRAWS=0: the earlier limit)\n", on ? "are drawn, up to 196608" : "are NOT drawn"); }
+    if (on && indexed && idx16 && !imm_active && !(R(0x229) & 3) && topo != 1 && topo != 2 && n <= 3 * 65536) {
+        static uint32_t seen[64]; static int nseen;   /* each size once */
+        int i = 0; while (i < nseen && seen[i] != n) i++;
+        if (i == nseen && nseen < 64) { seen[nseen++] = n; fprintf(stderr, "pica: large draw: %u indices, drawn\n", n); }
+        return 1;
+    }
+    static unsigned long long dropped; static time_t told;
+    dropped++;
+    const time_t now = time(NULL);
+    if (dropped <= 4 || now - told >= 5) { told = now; fprintf(stderr, "pica: draw of %u indices NOT drawn, too large (indexed %d, 16-bit %d, topology %d; %llu dropped since the start)\n", n, indexed, idx16, topo, dropped); }
+    return 0;
+}
 void pica_sw_draw(int indexed) {
     if (vr_haze_skip()) return;
     {   /* PWR_SKIP_TEX=<hex>: drop the draws with that texture (its address register, 0x085), to see what they are */
@@ -2781,7 +2808,7 @@ void pica_sw_draw(int indexed) {
     uint32_t n = imm_active ? imm_n : R(0x228), first = imm_active ? 0 : R(0x22A), ib = R(0x227);
     uint32_t ibase = vtx_va(ib & 0x0fffffff);
     int idx16 = (int)(ib >> 31), topo = (int)((R(0x25E) >> 8) & 3);
-    if (n > 65536) return;
+    if (n > 65536 && !big_draw(n, indexed, idx16, topo)) return;
     /* PWR_VK_NB_CACHE (H46, pica_vk.c): a neighbour draw whose vertices and indices the renderer holds on the GPU already (its slot unchanged) needs no walk of its
        indices here, no vertex copy and no index conversion there; the checks below that the draw would meet are the ones its first sight did */
     if (indexed && !imm_active && !(R(0x229) & 3)) {
@@ -2793,7 +2820,7 @@ void pica_sw_draw(int indexed) {
             return;
         }
     }
-    static uint32_t idx[65536];   /* cache slot of each vertex in draw order */
+    static uint32_t idx[3 * 65536];   /* cache slot of each vertex in draw order */
     if (++draw_stamp == 0) { memset(vstamp, 0, sizeof vstamp); draw_stamp = 1; }
     nvlist = 0;
     for (uint32_t i = 0; i < n; i++) {

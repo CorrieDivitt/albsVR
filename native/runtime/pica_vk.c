@@ -1964,7 +1964,9 @@ typedef struct {
     uint8_t clear; float clear_rgba[4], clear_z;   /* the target cleared first, and its depth (2) (pica_vk_draw_: shown) */
     VkDescriptorBufferInfo b[5]; VkDescriptorImageInfo ii[3]; VkDeviceSize voff, ioff; uint32_t nidx;
     VkBuffer ib;   /* its indices' buffer: the NB cache's (H46), or NULL for the ring's */
+    uint8_t nat;   /* NATIVE2: a draw of our own record (timed) */
 } DrawRec;
+static int nn_mode(void); static unsigned long long nn_replay_ns_add(uint64_t ns);   /* NATIVE2 (pica_vk_native.inc) */
 static DrawRec *recs; static uint32_t nrec, caprec, seg = 1;
 static int world_wide_seen;   /* the last world draw's camera saw more than the 3DS's (zoomed out, or a wider view) */
 /* PWR_ALBW_VR_SKY_CLEAR (VR stage 2/3; =0 off; =r,g,b 0-255 the colour, default 130,210,250 sampled from the game's sky at the horizon):
@@ -2110,7 +2112,9 @@ static void seal(void) {
                 if (open) end_rendering();
                 d = recs[j].d; begin_rendering(c, d, run_uses_depth(done, j, c, d)); open = 1; bound = VK_NULL_HANDLE;
             }
-            replay(&recs[j], &bound); done[j] = 1;
+            if (recs[j].nat) { const uint64_t t_ = prof_ns(); replay(&recs[j], &bound); nn_replay_ns_add(prof_ns() - t_); }
+            else replay(&recs[j], &bound);
+            done[j] = 1;
         }
         if (open) end_rendering();
     }
@@ -2782,6 +2786,8 @@ static int nbc_alloc(VkDeviceSize vb, VkDeviceSize ib, uint32_t *chunk, VkDevice
 static void nbc_reset(const char *why) {   /* the batch being recorded sent and the GPU idle: nothing is reading the buffers */
     pica_vk_flush(); sets_idle();
     fprintf(stderr, "pica_vk: NB cache: dropped (%s): %u entries, %.1f MB kept (%llu made, %llu hits since the start)\n", why, nbc_count, (double)nbc_bytes / 1048576.0, nbc_made, nbc_hits);
+    { extern int albw_bufdiag_on(void); extern unsigned albw_neighbour_frame(void);   /* BUFDIAG1: the drop dated (PWR_ALBW_BUFDIAG=1) */
+      if (albw_bufdiag_on()) fprintf(stderr, "albw: bufdiag: NB cache dropped (%s) at frame %u\n", why, albw_neighbour_frame()); }
     memset(nbc_tab, 0, sizeof nbc_tab); nbc_count = 0; nbc_bytes = 0; nbc_cur = 0;
     for (unsigned i = 0; i < nbc_nchunk; i++) nbc_chunk[i].used = 0;
     nbc_resets++;
@@ -2812,6 +2818,8 @@ int pica_vk_nbc_find(uint32_t va, uint32_t *nvout) {
     nbc_hit = NULL; nbc_pend.valid = 0;
     if (!va || state != 1 || nbc_get_mode() == 0) return 0;
     g_prof_nbva++;
+    if (nn_mode()) { extern int albw_nn_slot(uint32_t, int *, uint32_t *, uint32_t *, uint32_t *, int *, char *, size_t); int a_, d_; uint32_t b_, c_, e_; char n_[40];
+        if (albw_nn_slot(va, &a_, &b_, &c_, &e_, &d_, n_, sizeof n_)) return 0; }   /* NATIVE2: a recorded area's land is made the old way (recorded, compared) */
 #ifdef ALBW_OPENGL
     if (pica_gl_on()) return 0;
 #endif
@@ -2989,6 +2997,8 @@ static int vrh_decide(const Vtx *vcache, const uint32_t *vlist_slot, uint32_t nv
     static int told; if (told < 2) { told++; fprintf(stderr, "vr hud: first mapped draw, eye %d (%s): map (x', y', w') = [%.4f %.4f %.4f; %.4f %.4f %.4f; %.4f %.4f %.4f] (x, y, w), %u vertices, box x %.3f..%.3f y %.3f..%.3f\n", eye, vrh.mode ? "world" : "head", vrh_M[0], vrh_M[1], vrh_M[2], vrh_M[3], vrh_M[4], vrh_M[5], vrh_M[6], vrh_M[7], vrh_M[8], nvlist, x0, x1, y0, y1); }
     return 1;
 }
+#include "pica_vk_native.inc"   /* NATIVE2: PWR_ALBW_NATIVE_NB, next-door land from our own record (default off) */
+static unsigned long long nn_replay_ns_add(uint64_t ns) { return nst.replay_ns += ns; }
 static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const uint32_t *vlist_slot, uint32_t nvlist,
                   const uint32_t *slots, uint32_t n, int topo);
 void pica_vk_draw(const Vtx *vcache, const uint32_t *vlist_index, const uint32_t *vlist_slot, uint32_t nvlist,
@@ -3378,7 +3388,7 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
         }
         if (nrec == caprec) { caprec = caprec ? caprec * 2 : 4096; recs = realloc(recs, (size_t)caprec * sizeof *recs); }
         DrawRec *rc = &recs[nrec++];
-        rc->c = cur_c; rc->d = cur_d; rc->p = p; rc->gpu = (uint8_t)gpu; rc->voff = voff; rc->ioff = ioff; rc->nidx = nidx; rc->ib = nbhit ? nbc_chunk[nbhit->chunk].buf : VK_NULL_HANDLE;
+        rc->c = cur_c; rc->d = cur_d; rc->nat = 0; rc->p = p; rc->gpu = (uint8_t)gpu; rc->voff = voff; rc->ioff = ioff; rc->nidx = nidx; rc->ib = nbhit ? nbc_chunk[nbhit->chunk].buf : VK_NULL_HANDLE;
         /* The top screen's first draw since it was shown, with no fill between: the game draws over what its target held.
            A Link Between Worlds' final battle (DungeonBoss1) fills it never, the room covering the 3DS's whole view; there
            it held the touch screen's last picture (its target is the top's last 320 of 400 lines) and whatever lay before
@@ -3469,6 +3479,19 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
         memcpy(rc->ii, ii, sizeof ii);
         cur_c->dirty_batch = batch_no;
         g_vk_draws++; g_vk_verts += nvlist; g_vk_idx += nidx;
+        if (nn_mode() && !(gpu && vsm != vsi_mod)) { const uint32_t va_ = pica_nb_va(); if (va_) nn_missed(va_, nidx, NN_SHADER); }
+        if (nn_mode() && gpu && vsm != vsi_mod) {   /* NATIVE2: this draw's record taken off, ours put before it where the order asks, and it put back */
+            const DrawRec own = recs[--nrec];
+            static uint32_t none[1];
+            const int whole = raw && flist && !nbhit;
+            NnDraw nd = { &k, p, vsu, fsu, &own.vp, &own.sc, own.bc, &s, ld, (uint32_t)asize, nidx, nvlist, slots, whole ? fastmap : none, vlist_index, ii };
+            const uint32_t va_ = pica_nb_va();
+            if (va_ && !whole) { int a_, d_; uint32_t b_, c_, e_; char n_[40]; if (albw_nn_slot(va_, &a_, &b_, &c_, &e_, &d_, n_, sizeof n_)) { nn_missed(va_, nidx, NN_FORM); if (nrec == caprec) { caprec = caprec ? caprec * 2 : 4096; recs = realloc(recs, (size_t)caprec * sizeof *recs); } recs[nrec++] = own; goto nn_done; } }
+            nn_draw(&nd);
+            if (nrec == caprec) { caprec = caprec ? caprec * 2 : 4096; recs = realloc(recs, (size_t)caprec * sizeof *recs); }
+            recs[nrec++] = own;
+        }
+    nn_done:
         kick();
         PH(5);
         if (nbhit) g_prof_nbn++;
