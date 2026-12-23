@@ -87,6 +87,19 @@ static const uint32_t frag_spv11[] =
 static const uint32_t frag_nd_spv11[] =
 #include "pica_nd.frag.11.inc"
 ;
+/* pica.frag with QUAT_ALIGN: the same four with a triangle's normal quaternions turned into one hemisphere (PWR_PICA_QUAT_ALIGN, default on) */
+static const uint32_t frag_qa_spv[] =
+#include "pica_qa.frag.inc"
+;
+static const uint32_t frag_qa_nd_spv[] =
+#include "pica_qa_nd.frag.inc"
+;
+static const uint32_t frag_qa_spv11[] =
+#include "pica_qa.frag.11.inc"
+;
+static const uint32_t frag_qa_nd_spv11[] =
+#include "pica_qa_nd.frag.11.inc"
+;
 static const uint32_t frag_simple_spv[] =   /* PWR_VK_DBG=simplefs, in both modes (SPIR-V 1.3) */
 #include "pica_simple.frag.inc"
 ;
@@ -122,6 +135,7 @@ static int gpu_vs = 1;
    register arrays, a shader old Adreno compilers choke on: #53, an Adreno 640 crashing at the first new draws). Azahar
    has no GPU interpreter at all. On Android; PWR_VK_GPU_INTERP=1 or 0 forces it either way. */
 extern int g_vk_driver_id;   /* video.c */
+extern int g_vk_bary;        /* video.c */
 extern uint32_t g_vk_driver_version;   /* video.c */
 static int static_ds, no_interp;
 /* The depth targets' format (init): D32_SFLOAT_S8_UINT where the GPU has it, else D24_UNORM_S8_UINT (Adreno 6xx has
@@ -1846,10 +1860,23 @@ static int init(void) {
     if (vkCreateShaderModule(dev, &sci, NULL, &vs_mod)) return -1;
     sci.codeSize = v11 ? sizeof vs_spv11 : sizeof vs_spv; sci.pCode = v11 ? vs_spv11 : vs_spv;
     if (vkCreateShaderModule(dev, &sci, NULL, &vsi_mod)) return -1;
-    sci.codeSize = v11 ? sizeof frag_spv11 : sizeof frag_spv; sci.pCode = v11 ? frag_spv11 : frag_spv;
-    if (vkCreateShaderModule(dev, &sci, NULL, &fs_mod)) return -1;
-    sci.codeSize = v11 ? sizeof frag_nd_spv11 : sizeof frag_nd_spv; sci.pCode = v11 ? frag_nd_spv11 : frag_nd_spv;
-    if (vkCreateShaderModule(dev, &sci, NULL, &fs_nd_mod)) return -1;
+    /* PWR_PICA_QUAT_ALIGN (default on, 0 = the shaders without it). The driver's pipeline cache goes by each shader's SPIR-V and pwr_shaders.bin's pipelines are
+       built from these modules, so neither mixes the two. */
+    const char *qe = getenv("PWR_PICA_QUAT_ALIGN");
+    const int qa_want = !(qe && !strcmp(qe, "0")), qa = qa_want && g_vk_bary;
+    fprintf(stderr, "pica_vk: quat align: %s\n", qa ? "on (PWR_PICA_QUAT_ALIGN=0: off)" : !qa_want ? "off (PWR_PICA_QUAT_ALIGN=0)"
+                                                 : "off: this device has no VK_KHR_fragment_shader_barycentric (shading as before)");
+    if (qa) {
+        sci.codeSize = v11 ? sizeof frag_qa_spv11 : sizeof frag_qa_spv; sci.pCode = v11 ? frag_qa_spv11 : frag_qa_spv;
+        if (vkCreateShaderModule(dev, &sci, NULL, &fs_mod)) return -1;
+        sci.codeSize = v11 ? sizeof frag_qa_nd_spv11 : sizeof frag_qa_nd_spv; sci.pCode = v11 ? frag_qa_nd_spv11 : frag_qa_nd_spv;
+        if (vkCreateShaderModule(dev, &sci, NULL, &fs_nd_mod)) return -1;
+    } else {
+        sci.codeSize = v11 ? sizeof frag_spv11 : sizeof frag_spv; sci.pCode = v11 ? frag_spv11 : frag_spv;
+        if (vkCreateShaderModule(dev, &sci, NULL, &fs_mod)) return -1;
+        sci.codeSize = v11 ? sizeof frag_nd_spv11 : sizeof frag_nd_spv; sci.pCode = v11 ? frag_nd_spv11 : frag_nd_spv;
+        if (vkCreateShaderModule(dev, &sci, NULL, &fs_nd_mod)) return -1;
+    }
     {
         static const char *const dbg_names[] = { "", "scissor", "nodraw", "half", "simplefs", "nolight", "notex", "nofragdepth" };
         const char *e = getenv("PWR_VK_DBG");
@@ -2903,6 +2930,52 @@ static void nbc_finish(uint32_t n, uint32_t nvlist, uint32_t nidx, uint32_t imin
    (vr_camera.cpp albw_vr2_hud_world: per draw a 3x3 map of the draw's (x, y, w) to the eye's (x', y', w') with the eye and pose the draw's command list was made for; the panel's pose
    is one struct there, where a per-element placement would hook in). PWR_ALBW_VR_HUD=head,<d>,<w>,<down> (or the old <d>,<w>[,<down>]) is H57's head-locked panel (scale and offset),
    0 = off. A world panel's draw behind the eye or wholly out of the image is dropped (counted). */
+/* ---- LIGHTTEST (research\evidence\LIGHTTEST): PWR_ALBW_LIGHT_TEST=1 (default off: the uniforms stay 0) lets Back + D-pad up / down on the pad (video.c) step the VR world's
+   shading through six modes while playing; PWR_ALBW_LIGHT_MODE=A..E or S starts in one. A as before, B one view direction for both eyes (the game's own camera's), C without the
+   view-dependent light tables (D0, D1), D C without normal maps, E four samples a pixel, S the normals' quaternion alignment off (A has it on: PWR_PICA_QUAT_ALIGN). The bits are pica.frag's LT_*. VR world draws only (the 240x400 target, depth test on). */
+static int lt_mode;
+static double lt_show_until;
+static const char *const lt_name[6] = { "A: as before, with quaternion alignment (the default)", "B: one fixed view direction for both eyes (the game's own camera)", "C: no view-dependent light (D0 and D1 off)",
+                                        "D: flat light, no normal maps, no D0 / D1", "E: four samples of textures, lighting and combiners a pixel",
+                                        "S: quaternion alignment off (shading as before)" };
+static double lt_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (double)ts.tv_sec + ts.tv_nsec * 1e-9; }
+int pica_light_test_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PWR_ALBW_LIGHT_TEST"); on = e && !strcmp(e, "1");
+        if (on) {
+            const char *m = getenv("PWR_ALBW_LIGHT_MODE");
+            if (m && *m) { const int c = *m & ~32; if (c >= 'A' && c <= 'E') lt_mode = c - 'A'; else if (c == 'S') lt_mode = 5; }
+            fprintf(stderr, "light test: on (PWR_ALBW_LIGHT_TEST=1): Back + D-pad up = next mode, Back + D-pad down = the one before; a letter shows for 2 s; starting in mode %s\n", lt_name[lt_mode]);
+        }
+    }
+    return on;
+}
+void pica_light_test_step(int dir) {
+    extern unsigned g_gsp_top_swaps;
+    if (!pica_light_test_on()) return;
+    lt_mode = (lt_mode + (dir > 0 ? 1 : 5)) % 6;
+    lt_show_until = lt_now() + 2.0;
+    fprintf(stderr, "light test: mode %s, from frame %u\n", lt_name[lt_mode], g_gsp_top_swaps);
+}
+/* the two vec4 after the tint in a draw's fragment uniforms, from the draw's own registers (fsu starts with 0x040..0x1DF): also for our recorded land (pica_vk_native.inc) */
+void pica_light_test_apply(uint8_t *fsu) {
+    extern int albw_vr2_light_dir(float d[3], float *ipd), pica_vr_draw_eye(void);
+    float *o = (float *)(fsu + 104 * 16) + 104;
+    memset(o, 0, 8 * sizeof(float));
+    if (!pica_light_test_on()) return;
+    const uint32_t *r = (const uint32_t *)fsu - 0x40;
+    float d[3], ipd;
+    if (f24(r[0x041]) != 120.f || f24(r[0x043]) != 200.f || (r[0x11E] & 0x7ff) != 240 || ((r[0x11E] >> 12) & 0x3ff) + 1 != 400 || !(r[0x107] & 1) || !albw_vr2_light_dir(d, &ipd)) return;
+    static const uint32_t bits[6] = { 0, 4, 1, 2, 8, 16 };
+    uint32_t b = bits[lt_mode];
+    /* B leaves what blends and writes no depth (water and the like) as it is: its look comes from the view */
+    if (b == 4 && (r[0x100] >> 8 & 1) && (r[0x101] >> 16 & 0xff) != 0x01 && !(r[0x107] >> 12 & 1)) b = 0;
+    o[0] = (float)b;
+    o[1] = lt_now() < lt_show_until ? (float)(lt_mode + 1) : 0.f;
+    o[2] = (pica_vr_draw_eye() ? 0.5f : -0.5f) * ipd;
+    o[4] = d[0]; o[5] = d[1]; o[6] = d[2];
+}
 static struct { float d, w, dn; int on; float sx, sy; int mode; } vrh = { 1.5f, 1.2f, 10.f, -1, 1.f, -1.f, 1 };   /* mode 1 world, 0 head */   /* sx, sy: the sign of clip x (down the screen) and y (across) against the image's up and right */
 static struct { unsigned mapped, full, stencil, scis, replays, tex, notready, eyemis, behind, outv, posemiss; } vrhc[2];   /* per eye, since the last log line */
 static int vrh_active(void) {
@@ -3291,6 +3364,7 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
         }
         bloom_scale(fsu);
         { extern void pica_neighbour_tint(float t[4]); pica_neighbour_tint((float *)(fsu + 104 * 16) + 100); }   /* (PWR_ALBW_NEIGHBOUR_TINT, a test: w 0 = none) */
+        pica_light_test_apply(fsu);   /* LIGHTTEST (off: zeros) */
         int same_batch = recording && last_ubatch == batch_no;
         int vs_new = gpu && !(same_batch && last_vsoff != UINT64_MAX && !memcmp(vsu, last_vsu, sizeof vsu));
         int fs_new = !(same_batch && last_uoff != UINT64_MAX && !memcmp(fsu, last_fsu, sizeof fsu));
@@ -3333,7 +3407,8 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
         /* vertices (CPU-shaded) or attributes + vertex shader state (GPU), and indices */
         if (gpu) {
             if (nbhit) { /* (its bytes are in the cache's buffer) */ }
-            else if (raw) { for (int l = 0; l < 12; l++) if (ld[l].used) memcpy(abuf.ptr + aoff + ld[l].roff, g_mem + ld[l].src, ld[l].len); }
+            else if (raw) { for (int l = 0; l < 12; l++) if (ld[l].used) { memcpy(abuf.ptr + aoff + ld[l].roff, g_mem + ld[l].src, ld[l].len);
+                                extern void albw_wall_patch(uint8_t *, uint32_t, uint32_t); albw_wall_patch(abuf.ptr + aoff + ld[l].roff, ld[l].src, ld[l].len); } }   /* WALLEND */
             else {   /* built in cached memory, then one copy into the (write-combined) ring */
                 static V4 *stage; static size_t cap_stage;
                 if (cap_stage < (size_t)nvlist * nattr) { cap_stage = (size_t)nvlist * nattr; stage = realloc(stage, cap_stage * sizeof(V4)); }

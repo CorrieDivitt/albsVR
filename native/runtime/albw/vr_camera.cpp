@@ -147,6 +147,21 @@ void Skip(int why, u32 r0, u32 cam) {
     if (Say(n)) std::fprintf(stderr, "vrcam: skip #%u (%s) r0 %08x cam %08x\n", n, SkipName[why], r0, cam);
 }
 
+// ---- LIGHTTEST (pica_vk.c, mode B): the game's own camera's way back (row 2 of the view it made, before P1 overwrites it), turned into the view space of the frame's table view N.
+// Kept per pose id: the renderer asks with the id its command list carries. ----
+std::mutex g_lt_mx;
+struct { u32 id; float d[3]; bool ok; } g_lt[64];
+int g_lt_last = -1;
+void LightDirKeep(u32 id, const float V[12], const float N[12]) {
+    float d[3]; double l = 0;
+    for (int i = 0; i < 3; i++) { d[i] = N[i * 4] * V[8] + N[i * 4 + 1] * V[9] + N[i * 4 + 2] * V[10]; l += static_cast<double>(d[i]) * d[i]; }
+    if (!(l > 1e-9)) return;
+    std::lock_guard<std::mutex> lk(g_lt_mx);
+    g_lt_last = static_cast<int>(id & 63);
+    g_lt[g_lt_last].id = id; g_lt[g_lt_last].ok = true;
+    for (int i = 0; i < 3; i++) g_lt[g_lt_last].d[i] = static_cast<float>(d[i] / std::sqrt(l));
+}
+
 // ---- stage 2a: the table view ----
 double Dot(const double* a, const double* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 void Cross(const double* a, const double* b, double* o) { o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0]; }
@@ -512,6 +527,7 @@ void TurnHook(CPU* c) {
             N[2*4+col] = -sy * x + cy * z - (col == 3 ? g_pivot : 0.f);
         }
     }
+    if (g_mode2) LightDirKeep(g_pose.id, V, N);
     std::memcpy(g_base, cur, sizeof g_base);
     for (int i = 0; i < 12; i++) { g_written[i] = W(N[i]); wr32(at + 4 * i, g_written[i]); }
     g_cam_at = at; g_active = true;
@@ -574,6 +590,19 @@ extern "C" int albw_vrcam_active(void) {
 extern "C" int albw_vr3_window(void) { return g_active ? 1 : 0; }   // vr_xr.c's order counters: P1 has written the view and the restore has not put it back (read from the game's threads, a racy flag)
 extern "C" int albw_vr2_on(void) { return g_vr2_ready.load(std::memory_order_acquire) ? 1 : 0; }
 extern "C" int albw_vr2_eye(void) { return g_eye.load(std::memory_order_relaxed); }
+// LIGHTTEST: the fixed view direction of the pose the list in hand was made for (else the newest), and the IPD; 0 = no table view yet
+extern "C" int albw_vr2_light_dir(float d[3], float* ipd) {
+    if (!g_vr2_ready.load(std::memory_order_acquire)) return 0;
+    vr_pose_t pp;
+    const bool have = g_live && vr_xr_pose_of_cmd(&pp);
+    std::lock_guard<std::mutex> lk(g_lt_mx);
+    int k = have ? static_cast<int>(pp.id & 63) : g_lt_last;
+    if (k < 0 || !g_lt[k].ok || (have && g_lt[k].id != pp.id)) k = g_lt_last;
+    if (k < 0) return 0;
+    for (int i = 0; i < 3; i++) d[i] = g_lt[k].d[i];
+    *ipd = g_fx.ipd;
+    return 1;
+}
 // the field to render for an eye: tangents left, right, up, down; culling = the same widened about its middle by PWR_ALBW_VR_CULL_MARGIN
 extern "C" int albw_vr2_tangents(int eye, float t[4], int culling) {
     if (eye < 0 || eye > 1 || !g_vr2_ready.load(std::memory_order_acquire)) return 0;

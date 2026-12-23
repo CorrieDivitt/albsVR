@@ -511,6 +511,33 @@ static void memory_fill(uint32_t start, uint32_t value, uint32_t end, uint32_t c
     else { for (uint32_t a = start; a + 3 <= end; a += 3) { wr8(a, value); wr8(a + 1, value >> 8); wr8(a + 2, value >> 16); } }
 }
 
+/* The guest bytes a DisplayTransfer reads and writes (up to in_end and out_end), by its formats and as display_transfer
+   below goes through them. Before, both were counted at 4 bytes per pixel: the touch screen's RGB565 picture (240x320 to
+   1f3a8c00) then ran on over the eyes' depth buffer at 1f3ce480, which counted as written by the CPU and was loaded from
+   memory again, a spike that lost a stereo pair. The input is the whole declared picture (never too small: it decides
+   what comes back from the GPU). PWR_GX_XFER_SIZE=0: 4 bytes per pixel, as before. */
+static void transfer_ends(uint32_t in, uint32_t out, uint32_t in_dim, uint32_t out_dim, uint32_t flags, uint32_t *in_end, uint32_t *out_end) {
+    uint32_t iw = in_dim & 0xffff, ih = in_dim >> 16, ow = out_dim & 0xffff, oh = out_dim >> 16;
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PWR_GX_XFER_SIZE"); on = !e || atoi(e) != 0;
+        fprintf(stderr, "gsp: DisplayTransfer ranges %s\n", on ? "by the formats (PWR_GX_XFER_SIZE=0: 4 bytes per pixel)" : "at 4 bytes per pixel (PWR_GX_XFER_SIZE=0)");
+    }
+    if (!on) { *in_end = in + iw * ih * 4; *out_end = out + ow * oh * 4; return; }
+    int ib = bpp_of[(flags >> 8) & 7], ob = bpp_of[(flags >> 12) & 7];
+    if (!ib) ib = 4;
+    if (!ob) ob = 4;
+    if ((flags >> 3) & 1) { *in_end = in + iw * ih * (uint32_t)ib; *out_end = out + iw * ih * (uint32_t)ib; return; }   /* texture copy: the input's size both sides */
+    const int scale = (flags >> 24) & 3, same = (flags >> 5) & 1;
+    int out_tiled = (flags >> 1) & 1;
+    const int in_tiled = !out_tiled;
+    if (same) out_tiled = in_tiled;
+    ow /= scale ? 2u : 1u; oh /= scale == 2 ? 2u : 1u;   /* (with scaling the register holds the size before it) */
+    if (in_tiled) { iw = (iw + 7u) & ~7u; ih = (ih + 7u) & ~7u; }   /* tiled: whole 8x8 tiles */
+    if (out_tiled) { ow = (ow + 7u) & ~7u; oh = (oh + 7u) & ~7u; }
+    *in_end = in + iw * ih * (uint32_t)ib; *out_end = out + ow * oh * (uint32_t)ob;
+}
+
 static void display_transfer(uint32_t in, uint32_t out, uint32_t in_dim, uint32_t out_dim, uint32_t flags) {
     uint32_t iw = in_dim & 0xffff, ih = in_dim >> 16, ow = out_dim & 0xffff, oh = out_dim >> 16;
     int ifmt = (flags >> 8) & 7, ofmt = (flags >> 12) & 7, flip = flags & 1, out_tiled = (flags >> 1) & 1, raw = (flags >> 3) & 1;
@@ -814,7 +841,8 @@ static void gx_exec(const uint32_t *w_in, uint8_t *snap, int irqs[2]) {
         }
         if (!g_fi_replaying) { void pica_top_eye(uint32_t out, uint32_t out_dim); pica_top_eye(w[2], w[4]); }   /* which eye's it is (pica.c) */
         { void pica_overlay_transfer(uint32_t in, uint32_t in_dim, uint32_t out_dim); pica_overlay_transfer(w[1], w[3], w[4]); }   /* the touch screen's menu on the top screen (pica.c) */
-        uint32_t in_end = w[1] + (w[3] & 0xffff) * (w[3] >> 16) * 4, out_end = w[2] + (w[4] & 0xffff) * (w[4] >> 16) * 4;
+        uint32_t in_end, out_end;
+        transfer_ends(w[1], w[2], w[3], w[4], w[5], &in_end, &out_end);
         pica_vk_gx_reads(w[1], in_end);
         if (pica_vk_transfer_gpu(w[1], w[2], w[3], w[4], w[5])) { irq = GSP_IRQ_PPF; break; }   /* the bloom chain, on the GPU */
         /* the scan-out copy at the internal resolution, from the target's image: then the guest bytes are not needed (video.c
@@ -838,8 +866,8 @@ static void gx_exec(const uint32_t *w_in, uint8_t *snap, int irqs[2]) {
                 static uint32_t seen[32][3]; static int ns; int known = 0;
                 for (int i = 0; i < ns; i++) known |= seen[i][0] == w[1] && seen[i][1] == w[2] && seen[i][2] == w[4];
                 if (!known && ns < 32) { seen[ns][0] = w[1]; seen[ns][1] = w[2]; seen[ns][2] = w[4]; ns++;
-                    fprintf(stderr, "gx: DisplayTransfer by the CPU %08x -> %08x in %ux%u out %ux%u flags %08x: %.2f ms\n", w[1], w[2], w[3] & 0xffff, w[3] >> 16,
-                            w[4] & 0xffff, w[4] >> 16, w[5], (prof_ns() - x0) / 1e6); }
+                    fprintf(stderr, "gx: DisplayTransfer by the CPU %08x -> %08x in %ux%u out %ux%u flags %08x: %.2f ms (read to %08x, written to %08x)\n", w[1], w[2], w[3] & 0xffff, w[3] >> 16,
+                            w[4] & 0xffff, w[4] >> 16, w[5], (prof_ns() - x0) / 1e6, in_end, out_end); }
             }
         }
         irq = GSP_IRQ_PPF;

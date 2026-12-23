@@ -275,6 +275,15 @@ static void fake_pose(double now, vr_fixed_t *p) {
     fake_cfg();
     const double D2R = 3.14159265358979 / 180.0, t = now - FK.t0;
     double yaw, pitch, roll = 0;
+    {   /* (a test) PWR_ALBW_VR_FAKESCRIPT=<s>:<yaw>,<pitch>,<x m>;... : the held head moved at those times on the test clock (the screenshots') */
+        extern double albw_test_clock(double t0);
+        const char *q = getenv("PWR_ALBW_VR_FAKESCRIPT");
+        if (FK.hold && q) {
+            const double tt = albw_test_clock(FK.t0);
+            /* (LEDGEFIX: ,<y m>,<z m>,<roll> may follow, so one run can take several views) */
+            while (*q) { double at, a, b, x, y, z, r; const int k = sscanf(q, "%lf:%lf,%lf,%lf,%lf,%lf,%lf", &at, &a, &b, &x, &y, &z, &r); if (k < 4 || at > tt) break; FK.hyaw = a; FK.hpitch = b; FK.hpos[0] = x; if (k >= 6) { FK.hpos[1] = y; FK.hpos[2] = z; } if (k >= 7) FK.hroll = r; const char *n = strchr(q, ';'); if (!n) break; q = n + 1; }
+        }
+    }
     if (FK.hold) { yaw = FK.hyaw; pitch = FK.hpitch; roll = FK.hroll; }
     else { yaw = FK.yaw_amp * sin(2 * 3.14159265358979 * t / FK.period); pitch = 0.5 * (FK.pmin + FK.pmax) + 0.5 * (FK.pmax - FK.pmin) * sin(2 * 3.14159265358979 * t / (FK.period * 1.37)); }
     if (!FK.hold && FK.roll_amp != 0) roll = FK.roll_amp * sin(2 * 3.14159265358979 * t / (FK.period * 0.81));

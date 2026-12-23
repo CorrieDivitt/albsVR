@@ -207,6 +207,7 @@ static void nn_light_patch(uint8_t *fsu, const NnRec *r, const float (*cam)[4]) 
             lf[32 + 4 * l + 0] = nn_s11(x); lf[32 + 4 * l + 1] = nn_s11(y); lf[32 + 4 * l + 2] = nn_s11(z);
         }
     }
+    pica_light_test_apply(fsu);   /* LIGHTTEST: this frame's mode and view direction, not the record's */
 }
 /* the light tables the draw in hand has enabled (bit t: light_lut[t]; pica_int.h pica_sc_light's rules), and bit 24: fog on */
 static uint32_t nn_lut_mask(void) {
@@ -575,11 +576,13 @@ static NnRec **nn_draw_r; static uint32_t *nn_draw_copy; static int nn_ndraw, nn
 static NnRec **nn_fsu_r; static int nn_cfsu;
 static NnBlk *nn_cur_blk;
 #include "pica_vk_native_fill.inc"   /* TREEFILL */
+#include "pica_vk_objects.inc"       /* OBJAB */
 
 /* the draws to make: every record of every whole area the game is not in, each nn_repeat times; records sharing fragment uniforms share a copy */
 static void nn_plan(void) {
     uint32_t live[2] = { 0, 0 };
     for (int i = 0; i < nn_nset; i++) if (nn_set[i].frozen && albw_nn_live(nn_set[i].slot, nn_set[i].stamp)) live[i >> 5] |= 1u << (i & 31);
+    if (nobj_dirty()) nn_gen++;   /* OBJAB */
     if (nn_plan_gen == nn_gen && !memcmp(live, nn_plan_live, sizeof live)) return;
     nn_gen++; nn_plan_gen = nn_gen; memcpy(nn_plan_live, live, sizeof live);
     nn_ndraw = 0; nn_nfsu = 0;
@@ -599,6 +602,7 @@ static void nn_plan(void) {
         }
     fprintf(stderr, "pica_vk: native: replaying %d draws a list (%d records x %d), %d fragment uniform sets\n", nn_ndraw, nn_ndraw / nn_repeat, nn_repeat, nn_nfsu);
     nn_fill_plan(live);   /* TREEFILL (nothing unless PWR_ALBW_TREE_FILL=1) */
+    nobj_plan();          /* OBJAB (nothing without PWR_ALBW_OBJ_ALL) */
 }
 /* this list's uniforms: a block of this batch set, the fixed part written when it holds other records, then the view's rows and light directions */
 static NnBlk *nn_block(void) {
@@ -619,6 +623,7 @@ static NnBlk *nn_block(void) {
             memcpy(at, r->vsu, VS_UBO_SIZE);
             const float k = (float)nn_draw_copy[i];
             if (k > 0.f) for (int a = 0; a < 3; a++) { float w; memcpy(&w, r->vsu + (25 + a) * 16 + 12, 4); w += k * nn_shift[a]; memcpy(at + (25 + a) * 16 + 12, &w, 4); }
+            nobj_patch(at, i);   /* OBJAB */
         }
         memcpy(at + 3 * 16, nl.cam[0], 3 * 16); memcpy(at + 86 * 16, nl.cam[3], 7 * 16);
     }
@@ -682,7 +687,8 @@ static void nn_draw(NnDraw *d) {
         const uint32_t bl = R(0x101); const int blended = d->k->blend_on && !((bl >> 16 & 15) == 1 && (bl >> 20 & 15) == 0);
         nn_seq(!d->ds->dt ? (d->ds->ste ? 'T' : 'D') : d->ds->ste ? 'S' : land ? (blended ? 'n' : 'N') : va ? (blended ? 'o' : 'O') : (blended ? 'g' : 'G'));
     }
-    if (va) nn_land(d, va);
+    if (!va && nobj_nown && cur_c->w == 240 && cur_c->h == 400) nobj_own_check(d->vsu);   /* (H80) */
+    if (va) { if (!nobj_take(d, va)) nn_land(d, va); }
     else nn_donor(d->ds);
     if (nn_mode_v != 1 || !nl.donor || cur_c != nl.c || cur_d != nl.d) {
         if (nn_mode_v == 1 && nl.donor && d->ds->ste) nl.stencil_seen = 1;

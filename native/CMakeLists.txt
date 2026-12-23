@@ -163,6 +163,11 @@ albw_shader(pica.frag.inc pica.frag vulkan1.3 ${ALBW_FRAG_DEFS})
 albw_shader(pica.frag.11.inc pica.frag vulkan1.1 ${ALBW_FRAG_DEFS})
 albw_shader(pica_nd.frag.inc pica.frag vulkan1.3 -DNO_FRAG_DEPTH ${ALBW_FRAG_DEFS})
 albw_shader(pica_nd.frag.11.inc pica.frag vulkan1.1 -DNO_FRAG_DEPTH ${ALBW_FRAG_DEFS})
+# The same four with the corners' normal quaternions aligned (pica.frag QUAT_ALIGN; pica_vk.c uses them where the device has VK_KHR_fragment_shader_barycentric)
+albw_shader(pica_qa.frag.inc pica.frag vulkan1.3 -DQUAT_ALIGN ${ALBW_FRAG_DEFS})
+albw_shader(pica_qa.frag.11.inc pica.frag vulkan1.1 -DQUAT_ALIGN ${ALBW_FRAG_DEFS})
+albw_shader(pica_qa_nd.frag.inc pica.frag vulkan1.3 -DQUAT_ALIGN -DNO_FRAG_DEPTH ${ALBW_FRAG_DEFS})
+albw_shader(pica_qa_nd.frag.11.inc pica.frag vulkan1.1 -DQUAT_ALIGN -DNO_FRAG_DEPTH ${ALBW_FRAG_DEFS})
 albw_shader(pica_simple.frag.inc pica_simple.frag vulkan1.1)   # PWR_VK_DBG=simplefs (a GPU cost test), for both modes
 foreach(sh present.vert present.frag fsr_easu.frag fsr_rcas.frag albw.vert albw.frag hdr.frag)
   albw_shader(${sh}.inc ${sh} vulkan1.1)
@@ -207,6 +212,7 @@ set(ALBW_NATIVE_SOURCES
   ${SHO}/present.vert.inc ${SHO}/present.frag.inc
   ${SHO}/fsr_easu.frag.inc ${SHO}/fsr_rcas.frag.inc ${SHO}/pica_nd.frag.inc ${SHO}/albw.vert.inc ${SHO}/albw.frag.inc
   ${SHO}/hdr.frag.inc ${SHO}/pica.vert.11.inc ${SHO}/pica_vs.vert.11.inc ${SHO}/pica.frag.11.inc ${SHO}/pica_nd.frag.11.inc ${SHO}/pica_simple.frag.inc
+  ${SHO}/pica_qa.frag.inc ${SHO}/pica_qa.frag.11.inc ${SHO}/pica_qa_nd.frag.inc ${SHO}/pica_qa_nd.frag.11.inc
   ${ALBW_GL_SOURCES})
 if (ANDROID)
     # The Android app (native/android): this program as libmain.so, which SDL's Java side loads and runs (SDL_main);

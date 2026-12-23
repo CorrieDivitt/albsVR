@@ -344,6 +344,13 @@ uint32_t HeapSizeFor(uint32_t n, uint32_t extra = 0) {
 }
 
 void TreeFillBuild(const std::vector<Area>& list);   // TREEFILL (tree_fill_nb.inc)
+void WallEndBuild(const std::vector<Area>& list);   // WALLEND (wall_end.inc)
+// OBJAB (objects_nb.inc, included before FrameHook)
+void NobjRead(const Byaml& stage, const std::string& archive, const std::string& terrain, float px, float py, float pz, const std::vector<uint8_t>& arc,
+              const std::map<uint32_t, std::pair<uint32_t, uint32_t>>& files, uint32_t key);
+void StoryApply(const CPU& at, int i, const Area& a, uint32_t model);
+void NobjDrop(const CPU& at, const char* why);
+uint32_t NobjReserve();
 // the areas of both overworlds (worker thread)
 void ReadAreas() {
     std::vector<Area> got;
@@ -437,6 +444,7 @@ void ReadAreas() {
             a.px = Byaml::Num(pos[0].first, pos[0].second); a.py = Byaml::Num(pos[1].first, pos[1].second); a.pz = Byaml::Num(pos[2].first, pos[2].second);
             a.x = a.px + ox;
             a.z = a.pz + oz;
+            { const std::vector<uint8_t> sb = RomFile("World/Byaml/" + name + "_stage.byaml"); NobjRead(Byaml(sb), name, own[0], a.px, a.py, a.pz, arc, files, key); }   // OBJAB
             a.mass = std::move(mass);
             a.stat = std::move(stat);
             {   // the heap its objects want: the BCHs of its kinds (x1.5 for the resource and set-up) and each model's own
@@ -486,6 +494,7 @@ void ReadAreas() {
         }
     }
     TreeFillBuild(keep);   // TREEFILL (nothing unless PWR_ALBW_TREE_FILL=1 or PWR_ALBW_TREE_SKIP=1)
+    WallEndBuild(keep);    // WALLEND (nothing with PWR_ALBW_WALL_END=0)
     std::lock_guard<std::mutex> g(areas_lock);
     areas = std::move(keep);
     on_map = std::move(layout);
@@ -798,12 +807,22 @@ bool TriOverlaps(const float* x, const float* z, float hx, float hz) {
 }
 uint32_t UfFind(std::vector<uint32_t>& p, uint32_t x) { while (p[x] != x) x = p[x] = p[p[x]]; return x; }
 #include "tree_fill_nb.inc"   // TREEFILL
+#include "wall_end.inc"       // WALLEND
+#include "keep_land.inc"      // GEOMFIX
 int CutToSquare(std::vector<uint8_t>& raw, const Area& a) {
     BchFile bf;
     std::memset(&bf, 0, sizeof bf);
     if (bch_load(&bf, raw.data(), raw.size()) != 0) { std::fprintf(stderr, "albw: neighbours: %s: %s\n", a.model.c_str(), bf.error); bch_free(&bf); return -1; }
+    const auto wall_edits = WallEndCopy(raw, bf, a);   // WALLEND
     int dropped = 0;
     constexpr float kPieceMax = 8.f;
+    // GEOMFIX: this area's places to keep past its square, and what was kept
+    std::vector<const KeepRect*> rects;
+    if (KeepLandOn())
+        for (const KeepRect& r : kKeepLand)
+            if (r.area == AreaNumber(a)) rects.push_back(&r);
+    int kept = 0, rowed = 0;
+    float kept_area = 0.f;
     for (int mi = 0; mi < bf.model_count; mi++) {
         const BchModel* md = &bf.models[mi];
         std::vector<float> bones(static_cast<size_t>(md->bone_count + 1) * 12);
@@ -878,7 +897,17 @@ int CutToSquare(std::vector<uint8_t>& raw, const Area& a) {
                     std::copy(u, u + 4, bb);
                 }
             }
-            std::vector<uint8_t> big(nv, 0);
+            std::vector<uint8_t> big(nv, 0), stays(nv, 0);   // (stays: GEOMFIX: a vertex not moved onto the edge)
+            // GEOMFIX: nothing of a backdrop mesh (the two cloud rooms of FieldLight3 and 4 reach far past the square) or a painted cloud, no tree and no tree shadow
+            bool keepable = !rects.empty();
+            if (keepable) {
+                const float reach = std::max(a.hx, a.hz) + 45.f;
+                for (uint32_t i = 0; i < nv; i++) keepable &= std::fabs(vx[i]) <= reach && std::fabs(vz[i]) <= reach && vy[i] <= 90.f;
+                const char* name = m->material < md->material_count ? md->materials[m->material].name : nullptr;
+                if (name && (std::strstr(name, "Tree") || std::strstr(name, "shadow") || std::strstr(name, "m_sp_vr"))) keepable = false;   // (m_sp_vr*: painted clouds)
+                if (keepable)
+                    for (uint32_t i = 0; i < nv; i++) stays[i] = InKeep(rects, a.x + vx[i], vy[i], a.z + vz[i]);
+            }
             for (int si = 0; si < m->submesh_count; si++) {
                 const BchSubMesh* sm = &m->submeshes[si];
                 if (sm->primitive != 0) continue;
@@ -895,6 +924,18 @@ int CutToSquare(std::vector<uint8_t>& raw, const Area& a) {
                         cx = cz = TriOverlaps(tx, tz, a.hx, a.hz) ? 0.f : 1e30f;
                     }
                     if (cx >= -a.hx && cx <= a.hx && cz >= -a.hz && cz <= a.hz) continue;
+                    if (keepable) {   // GEOMFIX: by the triangle's middle (a small piece: the piece's, as the cut)
+                        const bool small = b[1] - b[0] <= kPieceMax && b[3] - b[2] <= kPieceMax;
+                        const float px = small ? (b[0] + b[1]) / 2 : (vx[v[0]] + vx[v[1]] + vx[v[2]]) / 3, pz = small ? (b[2] + b[3]) / 2 : (vz[v[0]] + vz[v[1]] + vz[v[2]]) / 3;
+                        const float py = (vy[v[0]] + vy[v[1]] + vy[v[2]]) / 3;
+                        if (InKeep(rects, a.x + px, py, a.z + pz) && !LeftOut(AreaNumber(a), a.x + (vx[v[0]] + vx[v[1]] + vx[v[2]]) / 3, py, a.z + (vz[v[0]] + vz[v[1]] + vz[v[2]]) / 3)) {
+                            stays[v[0]] = stays[v[1]] = stays[v[2]] = 1;
+                            const float ux = vx[v[1]] - vx[v[0]], uy = vy[v[1]] - vy[v[0]], uz = vz[v[1]] - vz[v[0]], wx = vx[v[2]] - vx[v[0]], wy = vy[v[2]] - vy[v[0]], wz = vz[v[2]] - vz[v[0]];
+                            const float n2 = std::sqrt((uy * wz - uz * wy) * (uy * wz - uz * wy) + (uz * wx - ux * wz) * (uz * wx - ux * wz) + (ux * wy - uy * wx) * (ux * wy - uy * wx));
+                            if (n2 > 0.f) { kept++; kept_area += n2 / 2; }
+                            continue;
+                        }
+                    }
                     for (uint32_t c = 1; c < 3; c++) {
                         const uint32_t e = t + c;
                         if (sm->index_16bit) { ix[2 * e] = static_cast<uint8_t>(v[0]); ix[2 * e + 1] = static_cast<uint8_t>(v[0] >> 8); }
@@ -903,19 +944,27 @@ int CutToSquare(std::vector<uint8_t>& raw, const Area& a) {
                     dropped++;
                 }
             }
+            // LEDGEFIX: past the map's side edges a point keep_land left in place is still held to the area's own rows (kOwnRows, wall_end.inc)
+            const OwnRow* row = nullptr;
+            if (OwnRowsOn())
+                for (const OwnRow& o : kOwnRows)
+                    if (o.area == AreaNumber(a)) row = &o;
             if (!pa->fixed && !skinned && m->vertices && pa->scale != 0) {   // the ground's vertices past the square onto its edge
                 uint8_t* vb = raw.data() + (m->vertices - bf.data);
                 for (uint32_t i = 0; i < nv; i++) {
-                    if (!big[i]) continue;
+                    if (!big[i] || (stays[i] && !(row && std::fabs(a.x + vx[i]) >= 127.99f))) continue;
                     float p[4];
                     bch_vertex_attr(m, pa, i, p);
-                    const float lim[3] = {a.hx, 0, a.hz};
+                    float lo[3] = {-a.hx, 0, -a.hz}, hi[3] = {a.hx, 0, a.hz};
+                    if (stays[i]) { lo[0] = -1e9f; hi[0] = 1e9f; lo[2] = row->z0 - a.z; hi[2] = row->z1 - a.z; }   // LEDGEFIX
+                    bool moved = false;
                     for (int c = 0; c < 3 && c < pa->components; c += 2) {
                         const float w = p[c] + m->position_offset[c];
-                        if (w >= -lim[c] && w <= lim[c]) continue;
-                        const float edge = (w > 0 ? lim[c] : -lim[c]) - m->position_offset[c];
+                        if (w >= lo[c] && w <= hi[c]) continue;
+                        const float edge = (w > hi[c] ? hi[c] : lo[c]) - m->position_offset[c];
                         float r = edge / pa->scale;
-                        r = w > 0 ? std::floor(r) : std::ceil(r);
+                        r = w > hi[c] ? std::floor(r) : std::ceil(r);
+                        moved = true;
                         uint8_t* q = vb + static_cast<size_t>(i) * m->stride + pa->offset;
                         switch (pa->type) {
                         case BCH_TYPE_S8: reinterpret_cast<int8_t*>(q)[c] = static_cast<int8_t>(r); break;
@@ -924,11 +973,15 @@ int CutToSquare(std::vector<uint8_t>& raw, const Area& a) {
                         default: { const float f = edge / pa->scale; std::memcpy(q + 4 * c, &f, 4); break; }
                         }
                     }
+                    rowed += stays[i] && moved;
                 }
             }
         }
     }
+    WallEndAgain(raw, wall_edits);   // WALLEND (H82; empty with PWR_ALBW_WALL_BLOCK=0)
     bch_free(&bf);
+    if (rowed) std::fprintf(stderr, "albw: own rows: %s: %d point(s) past the map's edge held to its own rows\n", a.archive.c_str(), rowed);
+    if (!rects.empty()) std::fprintf(stderr, "albw: keep land: %s: %d triangles (area %.0f) kept past its square, %d cut\n", a.archive.c_str(), kept, kept_area, dropped);
     return dropped;
 }
 
@@ -1207,6 +1260,7 @@ Prepared ReadTerrain(const Area& a, bool force_uncut = false) {
         r.dropped = MakeWood(r.bch, a);
         if (r.dropped < 0) r.bch.clear();
     } else r.dropped = (uncut || force_uncut) ? 0 : CutToSquare(r.bch, a);
+    if (!r.bch.empty() && a.wood < 0) MakeTwoSided(r.bch, a);   // GEOMFIX
     if (!r.bch.empty()) FindTrees(r);
     if (!r.bch.empty() && !nn_boxes.empty()) NnOpenBoxes(r.bch, nn_boxes);   // (NATIVE2: every part drawn, so all of it is recorded)
     if (!r.bch.empty() && a.wood < 0 && ObjOn() && (!a.mass.empty() || !a.stat.empty())) MakeObjData(a, arc, files, key);
@@ -1242,6 +1296,7 @@ bool g_model_cap_blocked = false;   // (OBJFIX: a loaded state has a slot where 
 uint32_t BlockEnd() {   // (OBJFIX: a state saved with the array raised keeps its tail even with the switch off)
     const uint32_t S = rd32(Rel(0x0070B960u));
     const bool raised = S >= 0x00100000u && k_region_state(S) && k_region_state(S + 0x70) && rd32(S + 0x64) == kModelPtrs;
+    if (const uint32_t r = NobjReserve()) return kBlock + kBlockSize - r;   // (OBJAB: the object template's heap and the model array's tail)
     return kBlock + kBlockSize - (ModelCapWant() || raised ? kModelTailSize : 0u);
 }
 
@@ -1576,6 +1631,7 @@ bool SlotLoad(const CPU& at, int i, uint32_t base, uint32_t size, int ai, const 
         Call(at, kWorldMatrix, model);
         SnapTake(i, model);
         LogPalette(ai, a);
+        StoryApply(at, i, a, model);   // (OBJAB: rifts and before/after pieces; PWR_ALBW_NEIGHBOUR_STORY=0: nothing)
         if (a.wood < 0 && AnimMode()) AnimLoad(at, i, a, res, mres_an, model);   // (ANIM2: off unless PWR_ALBW_NEIGHBOUR_ANIM is set; the slot's heap is current)
     }
     Call(at, kSetCurrentHeap, mgr, prev);
@@ -1611,6 +1667,7 @@ bool SlotLoad(const CPU& at, int i, uint32_t base, uint32_t size, int ai, const 
 }
 
 void FreeAll(const CPU& at, const char* why) {
+    NobjDrop(at, why);   // (OBJAB)
     for (int i = 0; i < kSlots; i++) if (ReadSlot(i).area >= 0) SlotFree(at, i, why);
 }
 
@@ -1886,7 +1943,10 @@ uint32_t ModelRoom(uint32_t* count = nullptr, uint32_t* cap = nullptr) {
     const uint32_t c = rd32(S + 0x5C), m = rd32(S + 0x60), head = rd32(S + 0x68);
     if (count) *count = c;
     if (cap) *cap = m;
-    const uint32_t ours_m = !ModelCapExplicit() && m > 512u ? 512u : m;   // (OBJFIX: the default raise is for the game's models)
+    // OBJAB: PWR_ALBW_OBJ_ROOM=1 (default): all of the raised array counts (the margin below is still kept for the game); 0: ours held to the game's 512 (OBJFIX)
+    static const bool full = [] { const char* e = std::getenv("PWR_ALBW_OBJ_ROOM"); const bool on = !(e && *e == '0');
+        std::fprintf(stderr, "albw: model cap: PWR_ALBW_OBJ_ROOM=%d: our objects' room counted up to %s\n", on ? 1 : 0, on ? "the array's real size" : "512"); return on; }();
+    const uint32_t ours_m = !full && !ModelCapExplicit() && m > 512u ? 512u : m;
     return !head || c >= ours_m ? 0u : ours_m - c;
 }
 unsigned ObjMargin() {   // (model-array entries left for the game; OBJFIX: 128 when the cap should be raised and cannot be: a crossing was 60 models short with 48)
@@ -2623,6 +2683,7 @@ bool HandoverOn() {
         if (on) std::fprintf(stderr, "albw: neighbours: PWR_ALBW_NEIGHBOUR_HANDOVER=1: the copy of the area just left is built at once and shown when the game's own old area is taken down (004EF004), LEFT_DELAY not used\n"); return on; }();
     return v;
 }
+void NobjLeft();   // H80 (objects_nb.inc)
 struct Handover { int area = -1; unsigned start = 0, built_at = 0; bool built = false; } ho;
 std::atomic<unsigned> ho_trigger_frame{0};
 int HoAreaNow() { return ho.area >= 0 ? ho.area : -1; }   // (OBJRANK1) the area of the handover being built or hidden
@@ -2643,6 +2704,7 @@ int HoSlot() { for (int i = 0; i < kSlots; i++) if (ho.area >= 0 && ReadSlot(i).
 void HoShow(const char* trigger) {
     const int slot = HoSlot();
     if (slot >= 0) HoSetHidden(slot, false);
+    NobjLeft();   // H80: and its still objects, within this frame
     if (areas_state.load() == 2 && ho.area < static_cast<int>(areas.size()))
         std::fprintf(stderr, "albw: neighbours: handover %s copy %s, shown frame %u (trigger %s; crossing frame %u)\n", areas[ho.area].archive.c_str(),
                      ho.built ? ("built frame " + std::to_string(ho.built_at)).c_str() : "not built", frame_no, trigger, ho.start);
@@ -2674,6 +2736,7 @@ void HoStep() {
 }
 
 #include "native_nb_game.inc"   // NATIVE2: the game-thread side of our own renderer of neighbour land
+#include "objects_nb.inc"       // OBJAB: the copies' story state and every area's still objects
 
 void FrameHook(CPU* c) {
     frame_no++;
@@ -2707,6 +2770,7 @@ void FrameHook(CPU* c) {
     const CPU at = *c;
     RegRaise(at);
     AnimFrame(at);   // (ANIM2: nothing unless PWR_ALBW_NEIGHBOUR_ANIM=1)
+    StoryCheck(at);  // (OBJAB)
     // how far the view reaches past the 3DS's: the camera pulled back (Camera zoom below 1) and the view wider
     const float zoom = P::world_zoom.load(std::memory_order_relaxed);
     float out = zoom > .05f && zoom < 1.f ? 1.f / zoom : 1.f;
@@ -2996,6 +3060,7 @@ void FrameHook(CPU* c) {
     ObjManage(at, lx, lz);
     HoStep();
     NnFrame();   // (NATIVE2: the land the renderer has recorded is hidden from the game's lists)
+    NobjFrame(at, lx, lz);   // (OBJAB: after the loads and the crossing's hide)
     ModelCapLog();
 }
 
@@ -3046,10 +3111,13 @@ extern "C" int albw_nn_counts(int slot, int* out, int max) {
 }
 
 #include "tree_fill_api.inc"   // TREEFILL
+#include "wall_end_api.inc"    // WALLEND
+#include "objects_nb_api.inc"  // OBJAB
 extern "C" int albw_swap_on(void) { return Swap().on ? 1 : 0; }        // pica.c (PWR_ALBW_SWAP_TEST)
 extern "C" int albw_swap_hidden(void) { return Swap().on && swap_slot >= 0 && frame_no - swap_loaded >= SwapDelay() ? 1 : 0; }   // pica.c: the game's own draws of the copy's meshes are skipped
 extern "C" int albw_swap_light_on(void) { return Swap().light ? 1 : 0; }
 extern "C" unsigned albw_neighbour_frame(void) { return frame_no; }   // pica.c: the frame count, for its log
+extern "C" unsigned albw_neighbour_xing_mark(void) { return area_change_frame * 65536u + ho_trigger_frame.load(); }   // video.c (PWR_TEST_SHOT_XING, a test)
 extern "C" unsigned albw_neighbour_area_change_frame(void) { return area_change_frame; }   // pica.c (VRAMLOG)
 // pica.c (VRAMLOG): the slot (loaded area) whose block range holds va, or -1; its area's name in name
 extern "C" int albw_neighbour_slot_info(uint32_t va, char* name, size_t n) {

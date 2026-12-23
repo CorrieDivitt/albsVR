@@ -93,6 +93,7 @@ static PFN_vkExportMetalObjectsEXT export_metal;
 #endif
 int g_vk_attachment_none;   /* pica_vk.c: VK_ATTACHMENT_LOAD_OP_NONE and STORE_OP_NONE can be used (VK_KHR/EXT_load_store_op_none) */
 int g_vk_driver_id;         /* pica_vk.c: the device's VkDriverId (0: not known) */
+int g_vk_bary;              /* pica_vk.c: fragment shader barycentrics are on (VK_KHR_fragment_shader_barycentric): its quaternion-aligning shaders can be used */
 uint32_t g_vk_driver_version;   /* pica_vk.c: the device's driverVersion (Mesa's: VK_MAKE_VERSION of its release) */
 static VkImageView sc_views[MAX_IMAGES];
 static VkDeviceMemory stage_mem;
@@ -1256,8 +1257,10 @@ static int vk_open(int win_w, int win_h, int probe) {
 #endif
     int diag_fault, diag_marks; vk_diag_wanted(dep, nde, &diag_fault, &diag_marks);   /* if the GPU is lost: where (vk_diag.c) */
     for (uint32_t i = 0; i < nde; i++) if (!strcmp(dep[i].extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) has_memory_budget = 1;
+    int has_bary = 0;
+    for (uint32_t i = 0; i < nde; i++) if (!strcmp(dep[i].extensionName, "VK_KHR_fragment_shader_barycentric")) has_bary = 1;
     free(dep);
-    if (safe_level >= 1) { has_push = 0; op_none = NULL; has_hdr_metadata = 0; has_metal_objects = 0; diag_fault = diag_marks = 0; has_memory_budget = 0; }   /* safe levels: no optional device extensions (safe_begin) */
+    if (safe_level >= 1) { has_push = 0; op_none = NULL; has_hdr_metadata = 0; has_metal_objects = 0; diag_fault = diag_marks = 0; has_memory_budget = 0; has_bary = 0; }   /* safe levels: no optional device extensions (safe_begin) */
     if (inst_version < VK_API_VERSION_1_1) has_memory_budget = 0;   /* (its query is 1.1's) */
 #ifdef VK_EXT_device_fault
     VkPhysicalDeviceFaultFeaturesEXT fault_have = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT },
@@ -1302,7 +1305,7 @@ static int vk_open(int win_w, int win_h, int probe) {
         en10.robustBufferAccess = f10.robustBufferAccess;
         if (vk13 ? f2.features.robustBufferAccess : f10.robustBufferAccess) fprintf(stderr, "video: robust buffer access on\n");
     }
-    const char *dext[10] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME }; uint32_t ndext = 1;
+    const char *dext[11] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME }; uint32_t ndext = 1;
 #ifdef VK_EXT_device_fault
     diag_fault = diag_fault && vk13 && fault_have.deviceFault;
     if (diag_fault) { dext[ndext++] = VK_EXT_DEVICE_FAULT_EXTENSION_NAME; en13.pNext = &fault_on; }
@@ -1322,6 +1325,20 @@ static int vk_open(int win_w, int win_h, int probe) {
     if (vk_hw) fprintf(stderr, "video: depth left alone by passes that don't use it: %s\n", g_vk_attachment_none ? op_none : "no (loaded and stored)");
     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = vk13 ? &en2 : NULL, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
         .enabledExtensionCount = ndext, .ppEnabledExtensionNames = dext, .pEnabledFeatures = g_vk_rp ? &en10 : NULL };
+    g_vk_bary = 0;   /* (pica_vk.c: the normals' quaternions turned alike within a triangle) */
+#ifdef VK_KHR_fragment_shader_barycentric
+    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR };
+    if (has_bary && vk_hw && features2) {
+        VkPhysicalDeviceFeatures2 q = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &bary };
+        features2(phys, &q);
+        if (bary.fragmentShaderBarycentric) {
+            g_vk_bary = 1;
+            dext[ndext++] = VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME;
+            dci.enabledExtensionCount = ndext;
+            bary.pNext = (void *)dci.pNext; dci.pNext = &bary;
+        }
+    }
+#endif
     if (g_vk_rp) fprintf(stderr, "video: Vulkan %u.%u without 1.3's dynamic rendering (%d) and demote to helper (%d): the Vulkan 1.1 mode "
                          "(render passes; push descriptors %s)\n", VK_API_VERSION_MAJOR(pp.apiVersion), VK_API_VERSION_MINOR(pp.apiVersion),
                          (int)f13.dynamicRendering, (int)f13.shaderDemoteToHelperInvocation, has_push ? "yes" : "no");
@@ -1764,6 +1781,18 @@ static int combo_event(const SDL_Event *e) {   /* 1: a combo went off, the event
         { extern void albw_pad_combo_fired(void); albw_pad_combo_fired(); }   /* (Back's press no map: albw/screen.cpp) */
         albw_overlay_toggle();
         return 1;
+    }
+    /* LIGHTTEST (PWR_ALBW_LIGHT_TEST=1): Back + D-pad up / down steps the shading mode (pica_vk.c); neither button reaches the game */
+    if (e->type == SDL_CONTROLLERBUTTONDOWN && (e->cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP || e->cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_DOWN) &&
+        (combo_held & input_combo_bit(SDL_CONTROLLER_BUTTON_BACK))) {
+        extern int pica_light_test_on(void); extern void pica_light_test_step(int dir);
+        if (pica_light_test_on()) {
+            if (select_waiting) select_spent = 1;
+            input_pad_sdl(SDL_CONTROLLER_BUTTON_BACK, 0);
+            { extern void albw_pad_combo_fired(void); albw_pad_combo_fired(); }   /* (not the map's tap) */
+            pica_light_test_step(e->cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP ? 1 : -1);
+            return 1;
+        }
     }
     for (int i = 0; i < COMBO_COUNT; i++) {
         const unsigned m = input_combo(i);
@@ -2355,7 +2384,8 @@ static double shot_t0 = -1;
 static int shot_due(void) {
     const char *list = getenv("PWR_TEST_SHOTS");
     if (shot_t0 < 0) shot_t0 = now_s();
-    const double t = now_s() - shot_t0;
+    extern double albw_test_clock(double t0);   /* (a test) PWR_TEST_FROM_LOAD=1: from the quick load, as the test pad */
+    const double t = getenv("PWR_TEST_FROM_LOAD") ? albw_test_clock(shot_t0) : now_s() - shot_t0;
     for (int i = 0; list && *list; i++) {
         char *end; const double at = strtod(list, &end);
         if (end == list) break;
@@ -2397,6 +2427,11 @@ static int eye_shot_rec(const Img *l, const Img *r, uint32_t shot, uint32_t k, i
 static int eye_shot_frame(const Img *l, const Img *r) {
     if (eye_burst < 0) { const char *e = getenv("PWR_TEST_SHOT_BURST"); eye_burst = e ? atoi(e) : 1; if (eye_burst < 1) eye_burst = 1; if (eye_burst > 64) eye_burst = 64; }
     if (!eye_left && shot_due() && eye_for != shot_n) { eye_for = shot_n; eye_left = eye_burst; eye_k = 0; }
+    {   /* (H80, a test) PWR_TEST_SHOT_XING=1: a burst also from each area change and each end of one (004EF004): eye_80.., 81.. */
+        static int on = -1, first = 1; static unsigned last, n; if (on < 0) on = getenv("PWR_TEST_SHOT_XING") != NULL;
+        if (on) { extern unsigned albw_neighbour_xing_mark(void); const unsigned m = albw_neighbour_xing_mark();
+            if (first) { first = 0; last = m; }
+            if (!eye_left && m != last) { last = m; eye_for = 80 + (int)n++; eye_left = eye_burst; eye_k = 0; } } }
     if (!eye_left) return 0;
     eye_left--;
     return eye_shot_rec(l, r, (uint32_t)eye_for, (uint32_t)eye_k++, eye_burst, getenv("PWR_TEST_SHOT_DIR"));

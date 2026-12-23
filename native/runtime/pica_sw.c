@@ -1046,6 +1046,13 @@ static void triangle(const Vtx *a, const Vtx *b, const Vtx *c) {
     static int ns; if (ns < 6 && getenv("PWR_SW_SAMPLE")) { ns++; fprintf(stderr, "sw: pos (%g %g %g %g) (%g %g %g %g)\n", a->pos.x, a->pos.y, a->pos.z, a->pos.w, b->pos.x, b->pos.y, b->pos.z, b->pos.w); }
     Vtx poly[2][12]; int n = 3, cur = 0;
     poly[0][0] = *a; poly[0][1] = *b; poly[0][2] = *c;
+    /* PWR_PICA_QUAT_ALIGN (default on): corners 1 and 2 into corner 0's hemisphere, as shaders/pica.frag QUAT_ALIGN (from world-across, MIT, 179d527,
+       src/runtime/albw_raster.c:1497-1510) */
+    static int qa = -1; if (qa < 0) { const char *e = getenv("PWR_PICA_QUAT_ALIGN"); qa = !(e && !strcmp(e, "0")); }
+    for (int k = 1; qa && k < 3; k++) {
+        V4 *q = &poly[0][k].quat;
+        if (a->quat.x * q->x + a->quat.y * q->y + a->quat.z * q->z + a->quat.w * q->w < 0) *q = (V4){ -q->x, -q->y, -q->z, -q->w };
+    }
     for (int p = 0; p < 7 && n; p++) {
         int m = 0; Vtx *in = poly[cur], *out = poly[cur ^ 1];
         for (int i = 0; i < n && m < 11; i++) {
@@ -2831,6 +2838,7 @@ void pica_sw_draw(int indexed) {
     if (indexed && !imm_active && topo != 1 && topo != 2) {   /* TREEFILL (albw/tree_fill_api.inc; nothing unless PWR_ALBW_TREE_SKIP=1) */
         extern uint32_t albw_tree_skip(uint32_t *idx, uint32_t n, uint32_t vb, uint32_t stride);
         n = albw_tree_skip(idx, n, vtx_va(R(0x203)), R(0x205) >> 16 & 0xff);
+        { extern void albw_wall_see(uint32_t vb, uint32_t stride); albw_wall_see(vtx_va(R(0x203)), R(0x205) >> 16 & 0xff); }   /* WALLEND (albw/wall_end_api.inc) */
         if (!n) return;
     }
     /* (the touch screen's replays are shaded here for their boxes, pica.c pica_overlay_skip; the course HUD's placing pass

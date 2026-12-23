@@ -3,6 +3,10 @@
 #extension GL_EXT_control_flow_attributes : require
 #define UNROLL [[unroll]]
 #endif
+// QUAT_ALIGN (Vulkan only, CMake's *_qa builds; pica_vk.c): the corners' normal quaternions read unblended, to be turned into one hemisphere
+#ifdef QUAT_ALIGN
+#extension GL_EXT_fragment_shader_barycentric : require
+#endif
 // PICA200 fragment pipeline: texture units 0-2, fragment lighting, 6 TEV stages + combiner buffer, alpha test, fog,
 // depth from the PICA depth map. Blending, depth test and color mask are fixed-function state.
 // Mirrors pica_sw.c (the reference); u.r holds PICA registers 0x040-0x1DF of this draw.
@@ -14,7 +18,11 @@
 VARYING(0) in vec4 v_col;
 VARYING(1) in vec4 v_uv01;
 VARYING(2) in vec3 v_uv2tw;
+#ifdef QUAT_ALIGN
+VARYING(3) pervertexEXT in vec4 v_quat_c[3];   // the three corners' own (gl_BaryCoordEXT weighs them, with perspective)
+#else
 VARYING(3) in vec4 v_quat;
+#endif
 VARYING(4) in vec3 v_view;
 layout(location = 0) out vec4 o_col;
 
@@ -30,6 +38,8 @@ layout(std140) uniform Draw {
     vec4 misc;         // x = depth scale, y = depth offset
 #ifdef VULKAN
     vec4 tint;         // PWR_ALBW_NEIGHBOUR_TINT (a test): rgb, w = 1 to tint (0 otherwise)
+    vec4 lt;           // LIGHTTEST (PWR_ALBW_LIGHT_TEST=1; all 0 otherwise): x = LT_* bits, y = mode letter to show (1..6 = A..E, S; 0 none), z = this eye's x from the head's middle, m
+    vec4 ldir;         // LIGHTTEST mode B: the game's own camera's way back, in this eye's view space
 #endif
 } u;
 #ifdef VULKAN
@@ -47,6 +57,16 @@ uniform sampler2D tex2;
 #endif
 
 uint R(uint i) { i -= 0x40u; return u.r[i >> 2][i & 3u]; }
+
+// LIGHTTEST (research\evidence\LIGHTTEST): B one fixed view direction, C no D0 / D1, D C without normal maps, E 4 samples of textures, lighting and combiners a pixel
+const uint LT_NOVIEW = 1u, LT_FLAT = 2u, LT_FIXED = 4u, LT_SS = 8u, LT_NOALIGN = 16u;   // (16: mode S, quaternion alignment off)
+#ifdef VULKAN
+uint lt_bits() { return uint(u.lt.x); }
+#else
+uint lt_bits() { return 0u; }
+#endif
+bool ss_on = false;                  // mode E: the units are sampled with these gradients (the pixel's, halved: 4 samples a pixel)
+vec2 ss_dx = vec2(0), ss_dy = vec2(0);
 
 // Specialization constants (pica_vk.c puts them in the pipeline key): the register words that decide control flow, masked to
 // the bits used, so each pipeline is compiled with its TEV / combiner-buffer / alpha-test / texture / lighting / fog / depth
@@ -85,6 +105,7 @@ vec4 sample_unit(int unit, vec2 uv) {
     else { uint par = R(unit == 0 ? 0x083u : unit == 1 ? 0x093u : 0x09Bu); bs = ((par >> 12) & 7u) == 1u; bt = ((par >> 8) & 7u) == 1u; }
     if ((bs && (uv.x < 0.0 || uv.x > 1.0)) || (bt && (uv.y < 0.0 || uv.y > 1.0)))
         return rgba8(R(unit == 0 ? 0x081u : unit == 1 ? 0x091u : 0x099u));
+    if (ss_on) return unit == 0 ? textureGrad(tex0, uv, ss_dx, ss_dy) : unit == 1 ? textureGrad(tex1, uv, ss_dx, ss_dy) : textureGrad(tex2, uv, ss_dx, ss_dy);
     return unit == 0 ? texture(tex0, uv) : unit == 1 ? texture(tex1, uv) : texture(tex2, uv);
 }
 
@@ -153,6 +174,8 @@ float lut_value(uint nib, uint lut_id, vec3 normal, vec3 nview, vec3 lv, vec3 ha
 void fragment_light(vec4 tex[3], out vec4 prim, out vec4 sec) {
     uint c0 = L_C0(), c1 = L_C1();
     uint cfg = (c0 >> 4) & 15u, bump = (c0 >> 28) & 3u, bsel = (c0 >> 22) & 3u;
+    uint ltb = lt_bits();
+    if ((ltb & LT_FLAT) != 0u) bump = 0u;
     vec3 surf_n = vec3(0, 0, 1), surf_t = vec3(1, 0, 0);
     if (bump != 0u && bsel < 3u) {
 #ifdef GENERIC_SELECTS
@@ -163,9 +186,23 @@ void fragment_light(vec4 tex[3], out vec4 prim, out vec4 sec) {
         if (bump == 1u) { surf_n = m; if (((c0 >> 30) & 1u) == 0u) surf_n.z = sqrt(max(1.0 - m.x * m.x - m.y * m.y, 0.0)); }
         else surf_t = m;
     }
-    vec4 q = v_quat; float ql = length(q); q = ql > 0.0 ? q / ql : vec4(0, 0, 0, 1);
+#ifdef QUAT_ALIGN
+    // q and -q are the same normal, and the game's vertex shader gives either (it depends on the view's turn): blended as they come, a triangle whose corners differ
+    // in sign gets a normal from the long way round. The 3DS turns them per triangle. The same correction as world-across (MIT, 179d527,
+    // src/runtime/albw_raster.c:1497-1510): corners 1 and 2 negated where their dot product with corner 0 is negative. Which corner is 0 only changes q's overall
+    // sign, which qrot doesn't see.
+    vec4 q1 = v_quat_c[1], q2 = v_quat_c[2];
+    if ((ltb & LT_NOALIGN) == 0u) { if (dot(v_quat_c[0], q1) < 0.0) q1 = -q1; if (dot(v_quat_c[0], q2) < 0.0) q2 = -q2; }
+    vec4 q = gl_BaryCoordEXT.x * v_quat_c[0] + gl_BaryCoordEXT.y * q1 + gl_BaryCoordEXT.z * q2;
+#else
+    vec4 q = v_quat;
+#endif
+    float ql = length(q); q = ql > 0.0 ? q / ql : vec4(0, 0, 0, 1);
     vec3 normal = qrot(q, surf_n), tangent = qrot(q, surf_t);
     vec3 view = v_view, nview = normalize(view);
+#ifdef VULKAN
+    if ((ltb & LT_FIXED) != 0u) nview = u.ldir.xyz;   // (positional lights and distance keep `view`)
+#endif
     vec3 dsum = vec3(0), ssum = vec3(0);
     float dalpha = 1.0, salpha = 1.0;
     uint nlights = L_N();
@@ -210,6 +247,7 @@ void fragment_light(vec4 tex[3], out vec4 prim, out vec4 sec) {
             if (((c0 >> 2) & 1u) != 0u) dalpha = fr;
             if (((c0 >> 3) & 1u) != 0u) salpha = fr;
         }
+        if ((ltb & (LT_NOVIEW | LT_FLAT)) != 0u) { if (HAVE(0)) d0 = 0.0; if (HAVE(1)) d1 = 0.0; }
         vec3 spec0 = light_color(R(b)) * d0;
         vec3 spec1 = light_color(R(b + 1u)) * refl * d1;
         float ndl = dot(lv, normal); ndl = two_sided ? abs(ndl) : max(ndl, 0.0);
@@ -304,20 +342,16 @@ bool cmp_func(uint f, float a, float b) {
     if (f == 4u) return a < b; if (f == 5u) return a <= b; if (f == 6u) return a > b; return a >= b;
 }
 
-void main() {
-    uint tex_en = SC_ON != 0u ? SC_TEXEN : R(0x080u);
+vec2 dFdx_uv2 = vec2(0), dFdy_uv2 = vec2(0);
+// textures, fragment lighting and the combiners of one sample: at the pixel's middle (all offsets 0), or in mode E at four places in it
+vec4 shade(uint tex_en, vec2 uv0, vec2 uv1, vec2 uv2, vec4 d0, vec4 d1, vec2 o) {
     vec4 tex[3] = vec4[3](vec4(0, 0, 0, 1), vec4(0, 0, 0, 1), vec4(0, 0, 0, 1));
-    // unit 0's projected type (0x083 bits 28-30 = 3, Projection2D): its coordinates divided by texcoord0's w first. A Link
-    // Between Worlds' fissure swirl (between Hyrule and Lorule) maps its 256x256 pattern so about the camera: sampled
-    // straight, it repeated many times over the view, a grid of small dark marks over the wall as the crossing ended
-    // (2026-12-10, the user's clip at 3 and 8 s; Azahar's shows the wall smeared smoothly)
-    if ((tex_en & 1u) != 0u) {
-        vec2 uv0 = v_uv01.xy;
-        if (((R(0x083u) >> 28) & 7u) == 3u && v_uv2tw.z != 0.0) uv0 /= v_uv2tw.z;
-        tex[0] = sample_unit(0, uv0);
+    if ((tex_en & 1u) != 0u) { if (ss_on) { ss_dx = 0.5 * d0.xy; ss_dy = 0.5 * d0.zw; uv0 += d0.xy * o.x + d0.zw * o.y; } tex[0] = sample_unit(0, uv0); }
+    if ((tex_en & 2u) != 0u) { if (ss_on) { ss_dx = 0.5 * d1.xy; ss_dy = 0.5 * d1.zw; uv1 += d1.xy * o.x + d1.zw * o.y; } tex[1] = sample_unit(1, uv1); }
+    if ((tex_en & 4u) != 0u) {
+        if (ss_on) { bool a = ((tex_en >> 13) & 1u) != 0u; vec4 d = a ? d1 : vec4(dFdx_uv2, dFdy_uv2); ss_dx = 0.5 * d.xy; ss_dy = 0.5 * d.zw; uv2 += d.xy * o.x + d.zw * o.y; }
+        tex[2] = sample_unit(2, uv2);
     }
-    if ((tex_en & 2u) != 0u) tex[1] = sample_unit(1, v_uv01.zw);
-    if ((tex_en & 4u) != 0u) tex[2] = sample_unit(2, ((tex_en >> 13) & 1u) != 0u ? v_uv01.zw : v_uv2tw.xy);
     vec4 lp = vec4(0), ls = vec4(0);
     if (SC_ON != 0u ? SC_LIGHT != 0u : (R(0x08Fu) & 1u) != 0u && (R(0x1C6u) & 1u) == 0u) fragment_light(tex, lp, ls);
 
@@ -326,7 +360,7 @@ void main() {
     // stage 0's Previous (source 15) is that stage's third source, and the output before stage 0 is 0 (as Azahar's
     // generator, from the hardware's behavior; pica_sw.c run_tev the same)
     vec4 prev = vec4(0.0), buf = vec4(0.0), next_buf = rgba8(R(0x0FDu));
-    uint bufcfg = SC_ON != 0u ? SC_BUFCFG : R(0x0E0u);
+    uint bufcfg_s = SC_ON != 0u ? SC_BUFCFG : R(0x0E0u);
     UNROLL for (uint i = 0u; i < 6u; i++) {
         uint b = tev_base[i];
         uint srcs = SC_ON != 0u ? sc6(i, SC_SRC0, SC_SRC1, SC_SRC2, SC_SRC3, SC_SRC4, SC_SRC5) : R(b);
@@ -360,15 +394,65 @@ void main() {
         }
         buf = next_buf;
         if (i < 4u) {
-            if (((bufcfg >> (8u + i)) & 1u) != 0u) next_buf.rgb = o.rgb;
-            if (((bufcfg >> (12u + i)) & 1u) != 0u) next_buf.a = o.a;
+            if (((bufcfg_s >> (8u + i)) & 1u) != 0u) next_buf.rgb = o.rgb;
+            if (((bufcfg_s >> (12u + i)) & 1u) != 0u) next_buf.a = o.a;
         }
         prev = o;
     }
+    return prev;
+}
+
+#ifdef VULKAN
+// LIGHTTEST: the mode's letter for 2 s after a change, on a panel 1.5 m ahead of the head (the same place for both eyes), painted on whatever lit world is there
+vec3 lt_letter(vec3 c) {
+    const uint glyph[42] = uint[42](
+        14u, 17u, 17u, 31u, 17u, 17u, 17u,    // A
+        30u, 17u, 17u, 30u, 17u, 17u, 30u,    // B
+        14u, 17u, 16u, 16u, 16u, 17u, 14u,    // C
+        30u, 17u, 17u, 17u, 17u, 17u, 30u,    // D
+        31u, 16u, 16u, 30u, 16u, 16u, 31u,    // E
+        15u, 16u, 16u, 14u, 1u, 1u, 30u);     // S
+    vec3 p = -v_view;                         // the fragment in this eye's view space (x right, y up, z back)
+    if (!(p.z < -1e-6)) return c;
+    vec2 at = p.xy * (-1.5 / p.z) + vec2(u.lt.z, 0.0);
+    vec2 cell = floor((at - vec2(0.0, -0.12)) / 0.028 + vec2(2.5, 3.5));   // 5 x 7 cells, the middle 4.6 deg below straight ahead
+    if (cell.x < -1.0 || cell.x > 5.0 || cell.y < -1.0 || cell.y > 7.0) return c;
+    bool ink = cell.x >= 0.0 && cell.x <= 4.0 && cell.y >= 0.0 && cell.y <= 6.0 &&
+               ((glyph[(uint(u.lt.y) - 1u) * 7u + uint(6.0 - cell.y)] >> uint(4.0 - cell.x)) & 1u) != 0u;
+    return ink ? vec3(1.0, 0.9, 0.1) : vec3(0.0);
+}
+#endif
+
+void main() {
+    uint tex_en = SC_ON != 0u ? SC_TEXEN : R(0x080u);
+    // unit 0's projected type (0x083 bits 28-30 = 3, Projection2D): its coordinates divided by texcoord0's w first. A Link
+    // Between Worlds' fissure swirl (between Hyrule and Lorule) maps its 256x256 pattern so about the camera: sampled
+    // straight, it repeated many times over the view, a grid of small dark marks over the wall as the crossing ended
+    // (2026-12-10, the user's clip at 3 and 8 s; Azahar's shows the wall smeared smoothly)
+    vec2 uv0 = v_uv01.xy;
+    if ((tex_en & 1u) != 0u && ((R(0x083u) >> 28) & 7u) == 3u && v_uv2tw.z != 0.0) uv0 /= v_uv2tw.z;
+    vec2 uv1 = v_uv01.zw, uv2 = ((tex_en >> 13) & 1u) != 0u ? v_uv01.zw : v_uv2tw.xy;
+    ss_on = (lt_bits() & LT_SS) != 0u;
+    vec4 d0 = vec4(0), d1 = vec4(0);
+    if (ss_on) { d0 = vec4(dFdx(uv0), dFdy(uv0)); d1 = vec4(dFdx(uv1), dFdy(uv1)); dFdx_uv2 = dFdx(v_uv2tw.xy); dFdy_uv2 = dFdy(v_uv2tw.xy); }
     // the reference value (bits 8-15) stays a uniform: games animate it (fades, dissolves), and every value would be a new pipeline
     uint at = SC_ON != 0u ? SC_ALPHA | (R(0x104u) & 0xFF00u) : R(0x104u);
     // on the 8-bit alpha, as integers (as Azahar; unrounded floats missed EQUAL and moved GREATER's edge)
-    if ((at & 1u) != 0u && !cmp_func((at >> 4) & 7u, floor(prev.a * 255.0 + 0.5), float((at >> 8) & 255u))) discard;
+    vec4 prev;
+    uint bufcfg = SC_ON != 0u ? SC_BUFCFG : R(0x0E0u);
+    if (!ss_on) {
+        prev = shade(tex_en, uv0, uv1, uv2, d0, d1, vec2(0));
+        if ((at & 1u) != 0u && !cmp_func((at >> 4) & 7u, floor(prev.a * 255.0 + 0.5), float((at >> 8) & 255u))) discard;
+    } else {   // mode E: a rotated grid of 4; the samples that pass the alpha test averaged, the pixel left out when fewer than 2 do
+        const vec2 at4[4] = vec2[4](vec2(-0.125, -0.375), vec2(0.375, -0.125), vec2(0.125, 0.375), vec2(-0.375, 0.125));
+        vec4 sum = vec4(0); float got = 0.0;
+        for (int k = 0; k < 4; k++) {
+            vec4 c = shade(tex_en, uv0, uv1, uv2, d0, d1, at4[k]);
+            if ((at & 1u) == 0u || cmp_func((at >> 4) & 7u, floor(c.a * 255.0 + 0.5), float((at >> 8) & 255u))) { sum += c; got += 1.0; }
+        }
+        if (got < 2.0) discard;
+        prev = sum / got;
+    }
     // depth = z/w * scale + offset (gl_FragCoord.z = -z/w, see the vertex shaders); 0x06D bit 0 clear = W-buffer: times w
     // (gl_FragCoord.w = 1/w). The world in play is W-buffered (scales like -0.0002, offset 0: depth linear in z), which
     // is not linear across the screen as the rasterizer's depth is, so only this write gives it (as in Azahar).
@@ -384,6 +468,7 @@ void main() {
         prev.rgb = f * prev.rgb + (1.0 - f) * rgba8(R(0x0E1u)).rgb;
     }
 #ifdef VULKAN
+    if (u.lt.y > 0.5) prev.rgb = lt_letter(prev.rgb);
     if (u.tint.w > 0.5) prev.rgb = u.tint.rgb * clamp(dot(prev.rgb, vec3(0.30, 0.59, 0.11)) * 1.5 + 0.25, 0.0, 1.0);   // (the shading kept, the colour the area's)
 #endif
     o_col = prev;
