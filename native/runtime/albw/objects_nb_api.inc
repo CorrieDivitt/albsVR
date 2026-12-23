@@ -20,11 +20,14 @@ extern "C" uint32_t albw_obj_gen(void) { return frame_no - nn_ran.load() <= 5 ? 
 // ... instance i: its kind, turn (rows), place, and whether the game has its area now (H80); 0 past the last
 extern "C" int albw_obj_keep_on(void) { return ObjKeepOn(); }
 extern "C" int albw_obj_seen_log(void) { return ObjSeenLog(); }
-extern "C" int albw_obj_instance(int i, int* kind, float r[9], float p[3], int* own) {
+extern "C" int albw_obj_group(int kind) { return kind >= 0 && kind < kNobjN ? kNobjKinds[kind].group : 0; }   // (OBJMORE: 0 = h82's kinds)
+extern "C" const char* albw_obj_group_name(int group) { return group >= 0 && group < kGrpN ? kGrpName[group] : "?"; }
+extern "C" int albw_obj_instance(int i, int* kind, float r[9], float p[3], int* own, int* area) {
     std::lock_guard<std::mutex> g(nobj_lock);
     if (i < 0 || i >= static_cast<int>(nobj_inst.size())) return 0;
     *kind = nobj_inst[i].kind;
     *own = nobj_inst[i].own;
+    *area = nobj_inst[i].area;
     std::memcpy(r, nobj_inst[i].r, sizeof nobj_inst[i].r);
     std::memcpy(p, nobj_inst[i].p, sizeof nobj_inst[i].p);
     return 1;

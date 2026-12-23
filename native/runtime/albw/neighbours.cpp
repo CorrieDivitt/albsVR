@@ -818,9 +818,13 @@ int CutToSquare(std::vector<uint8_t>& raw, const Area& a) {
     constexpr float kPieceMax = 8.f;
     // GEOMFIX: this area's places to keep past its square, and what was kept
     std::vector<const KeepRect*> rects;
-    if (KeepLandOn())
+    if (KeepLandOn()) {
         for (const KeepRect& r : kKeepLand)
-            if (r.area == AreaNumber(a)) rects.push_back(&r);
+            if (r.area == AreaNumber(a)) rects.push_back(r.area == kWestEnd.area && r.x0 == kWestEnd.x0 && WestEndOn() ? &kWestEnd : &r);
+        for (const KeepRect& r : kMoatRows)   // SPOTFIX
+            if (r.area == AreaNumber(a) && MoatKeepOn()) rects.push_back(&r);
+    }
+    int clouds = 0, cloud_tris = 0;   // SPOTFIX (kCloudOut)
     int kept = 0, rowed = 0;
     float kept_area = 0.f;
     for (int mi = 0; mi < bf.model_count; mi++) {
@@ -897,6 +901,12 @@ int CutToSquare(std::vector<uint8_t>& raw, const Area& a) {
                     std::copy(u, u + 4, bb);
                 }
             }
+            bool cloud_out = false;   // SPOTFIX: a painted-cloud mesh left out of our copy (its triangles collapsed, as cut ones)
+            for (const CloudOut& o : kCloudOut) {
+                const char* name = m->material < md->material_count ? md->materials[m->material].name : nullptr;
+                if (mi == 0 && o.area == AreaNumber(a) && o.mesh == k && name && std::strstr(name, "m_sp_vr_cloud")) cloud_out = CloudStripsOutOn();
+            }
+            clouds += cloud_out;
             std::vector<uint8_t> big(nv, 0), stays(nv, 0);   // (stays: GEOMFIX: a vertex not moved onto the edge)
             // GEOMFIX: nothing of a backdrop mesh (the two cloud rooms of FieldLight3 and 4 reach far past the square) or a painted cloud, no tree and no tree shadow
             bool keepable = !rects.empty();
@@ -923,8 +933,8 @@ int CutToSquare(std::vector<uint8_t>& raw, const Area& a) {
                         big[v[0]] = big[v[1]] = big[v[2]] = 1;
                         cx = cz = TriOverlaps(tx, tz, a.hx, a.hz) ? 0.f : 1e30f;
                     }
-                    if (cx >= -a.hx && cx <= a.hx && cz >= -a.hz && cz <= a.hz) continue;
-                    if (keepable) {   // GEOMFIX: by the triangle's middle (a small piece: the piece's, as the cut)
+                    if (!cloud_out && cx >= -a.hx && cx <= a.hx && cz >= -a.hz && cz <= a.hz) continue;
+                    if (keepable && !cloud_out) {   // GEOMFIX: by the triangle's middle (a small piece: the piece's, as the cut)
                         const bool small = b[1] - b[0] <= kPieceMax && b[3] - b[2] <= kPieceMax;
                         const float px = small ? (b[0] + b[1]) / 2 : (vx[v[0]] + vx[v[1]] + vx[v[2]]) / 3, pz = small ? (b[2] + b[3]) / 2 : (vz[v[0]] + vz[v[1]] + vz[v[2]]) / 3;
                         const float py = (vy[v[0]] + vy[v[1]] + vy[v[2]]) / 3;
@@ -941,7 +951,7 @@ int CutToSquare(std::vector<uint8_t>& raw, const Area& a) {
                         if (sm->index_16bit) { ix[2 * e] = static_cast<uint8_t>(v[0]); ix[2 * e + 1] = static_cast<uint8_t>(v[0] >> 8); }
                         else ix[e] = static_cast<uint8_t>(v[0]);
                     }
-                    dropped++;
+                    if (cloud_out) cloud_tris++; else dropped++;
                 }
             }
             // LEDGEFIX: past the map's side edges a point keep_land left in place is still held to the area's own rows (kOwnRows, wall_end.inc)
@@ -980,6 +990,7 @@ int CutToSquare(std::vector<uint8_t>& raw, const Area& a) {
     }
     WallEndAgain(raw, wall_edits);   // WALLEND (H82; empty with PWR_ALBW_WALL_BLOCK=0)
     bch_free(&bf);
+    if (clouds) std::fprintf(stderr, "albw: cloud strips: %s: %d mesh(es), %d triangles left out\n", a.archive.c_str(), clouds, cloud_tris);
     if (rowed) std::fprintf(stderr, "albw: own rows: %s: %d point(s) past the map's edge held to its own rows\n", a.archive.c_str(), rowed);
     if (!rects.empty()) std::fprintf(stderr, "albw: keep land: %s: %d triangles (area %.0f) kept past its square, %d cut\n", a.archive.c_str(), kept, kept_area, dropped);
     return dropped;
@@ -989,7 +1000,7 @@ int CutToSquare(std::vector<uint8_t>& raw, const Area& a) {
 // its halves, their halves and so on down to its parts' (2 x parts - 1 in all). Found by what the points say they are: where
 // the first is, and each part's. False when they are not there
 struct Boxes { size_t first = 0; std::vector<size_t> part; };
-bool FindBoxes(const std::vector<uint8_t>& raw, const BchFile& bf, const BchMesh* m, Boxes& out) {
+bool FindBoxes(const std::vector<uint8_t>& raw, const BchFile& bf, const BchMesh* m, Boxes& out, size_t from = 0) {   // (from: H83, the search's start)
     using Box = std::array<float, 6>;
     const BchAttrib* pa = bch_mesh_attr(m, BCH_ATTR_POSITION);
     const size_t parts = static_cast<size_t>(m->submesh_count);
@@ -1011,7 +1022,7 @@ bool FindBoxes(const std::vector<uint8_t>& raw, const BchFile& bf, const BchMesh
         for (int c = 0; c < 3; c++) ok = ok && std::fabs(b[c] - (w[c] + w[3 + c]) / 2) < .01f && std::fabs(b[3 + c] - (w[3 + c] - w[c]) / 2) < .01f;
         return ok;
     };
-    for (size_t at = 0; at + nodes * 24 <= raw.size(); at += 4) {
+    for (size_t at = from; at + nodes * 24 <= raw.size(); at += 4) {
         if (!is(at, want[parts])) continue;
         out.first = at;
         out.part.clear();
@@ -1225,7 +1236,7 @@ std::shared_ptr<ObjData> MakeObjData(const Area& a, const std::vector<uint8_t>& 
 struct Prepared { std::vector<uint8_t> bch; int dropped = 0; double ms = 0; uint32_t trees = 0, trees_end = 0; int parts = 0; std::vector<int> counts; };   // (trees: where their points are in it; parts: NATIVE2)
 // NATIVE2 (PWR_ALBW_NATIVE_NB, default off; native_nb_game.inc, included before FrameHook)
 bool NnArea(const std::string& archive);
-std::vector<size_t> NnFindBoxes(const std::vector<uint8_t>& raw, const Area& a, int* indices, std::vector<int>* counts);
+std::vector<size_t> NnFindBoxes(const std::vector<uint8_t>& raw, const Area& a, int* indices, std::vector<int>* counts, int model = 0);
 void NnOpenBoxes(std::vector<uint8_t>& raw, const std::vector<size_t>& at);
 void NnLoaded(int i, const Area& a, const Prepared& p);
 void FindTrees(Prepared& p) {
@@ -2385,8 +2396,10 @@ bool ObjEvictFor(const CPU& at, int w, const Area& wa, float wd, uint32_t need) 
 }
 // the neighbour copies near Link get their objects, those far lose them (areas_lock held, the areas list read). Nearest first, one slot a frame, all of an area or none:
 // the model array (512, S+0x5C) is the limit, and half an area's grass is worse than none; an area that did not fit waits until there is room (a slot freed)
+bool NobjMassOurs();   // (OBJMORE, objects_nb.inc: the Mass objects of every loaded area drawn by our renderer)
 void ObjManage(const CPU& at, float lx, float lz) {
     if (!ObjMgrOn()) return;
+    const bool mass_ours = NobjMassOurs();   // (OBJMORE: then none is attached as a model)
     g_link_x = lx; g_link_z = lz;
     if (ObjEvictOn() && !ObjLinkKnown(lx, lz)) return;   // (OBJRANK1: Link's position is not the new area's yet: nothing ranked or attached)
     static bool told;
@@ -2404,8 +2417,9 @@ void ObjManage(const CPU& at, float lx, float lz) {
         const bool has = ObjCountOf(i, nullptr, 1) > 0, has_stat = ObjCountOf(i, nullptr, 2) > 0;
         if (has || has_stat) set += a.archive + " ";
         if ((has || has_stat) && d > R * 1.25f + 8.f) { ObjDetach(at, i, "out of the radius"); obj_tried[i] = 0; wait_need[i] = 0; stat_tried[i] = 0; stat_wait[i] = 0; continue; }
+        if (mass_ours && has) { ObjDetach(at, i, "OBJMORE: our renderer draws the Mass objects"); obj_tried[i] = 0; wait_need[i] = 0; stat_tried[i] = 0; stat_wait[i] = 0; continue; }   // (a state's, or the fallback's left over)
         if (d > R) continue;
-        if (!has && !a.mass.empty() && !(obj_tried[i] == slot_stamp[i].load() && !wait_need[i])) want.push_back({d, i});
+        if (!mass_ours && !has && !a.mass.empty() && !(obj_tried[i] == slot_stamp[i].load() && !wait_need[i])) want.push_back({d, i});
         if (!has_stat && !a.stat.empty() && stat_tried[i] != slot_stamp[i].load()) wants.push_back({d, i});
     }
     std::sort(want.begin(), want.end());
@@ -2823,7 +2837,7 @@ void FrameHook(CPU* c) {
     static unsigned leaving_since = 0;
     const bool leaving = have && (course == 0 || course == 1) && pending != -1 && !batting && !original;
     if (!leaving) leaving_since = frame_no;
-    else if (pica_fade() < .95f && frame_no - leaving_since < 120) return;
+    else if (pica_fade() < .95f && frame_no - leaving_since < 120) { if (NnFadeKeep()) nn_ran.store(frame_no); return; }   // (FLASHFIX: our renderer's land stays through the fade too)
     if (!on) { FreeAll(at, "off the overworld, a scene change, Octoball Derby, or the 3DS's view"); return; }
     if (areas_state.load() == 0 && !areas_state.exchange(1)) std::thread(ReadAreas).detach();
     if (areas_state.load() != 2) return;
@@ -3101,6 +3115,7 @@ extern "C" int albw_nn_hide(int slot, uint32_t stamp) {
     return 1;
 }
 extern "C" int albw_nn_live(int slot, uint32_t stamp) { return slot >= 0 && slot < 64 && slot_stamp[slot].load() == stamp && ReadSlot(slot).area >= 0 && frame_no - nn_ran.load() <= 5; }
+extern "C" int albw_nn_held(int slot, uint32_t stamp) { return slot >= 0 && slot < 64 && slot_stamp[slot].load() == stamp && ReadSlot(slot).area >= 0; }   // (as above, looked after or not)
 // (the area Link is in is not excluded here: the renderer leaves out, list by list, what the game draws of a copy itself)
 extern "C" int albw_nn_guarded(int slot) { if (slot < 0 || slot >= 64) return 0; const SlotRec s = ReadSlot(slot); return s.area >= 0 && albw_scene_guard_land_out(s.area); }
 extern "C" int albw_nn_counts(int slot, int* out, int max) {

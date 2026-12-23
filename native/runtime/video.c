@@ -2098,7 +2098,7 @@ static void xr_pic_copy(const Img *src, VkImage dst) {
    No file I/O and no encoding on the game or XR threads. Slots are made on demand, at most the capture's pair count (<= 16); with no free slot the pair is
    skipped (logged), never waited for. Slot states: 0 free, 1 recorded (game thread, until its fence), 2 queued (writer), 3 being written. */
 typedef struct { int state; unsigned seq; uint32_t idx, serial, label, w, h; int eye, eye_n; char dir[1024]; VkBuffer buf[2]; VkDeviceMemory mem[2]; uint8_t *ptr[2]; VkDeviceSize cap; double tq; } XrCapSlot;
-static struct { XrCapSlot s[16]; int n; XrCapSlot *cur; unsigned seq; int thread; pthread_mutex_t mx; pthread_cond_t cv; } xr_cap = { .mx = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+static struct { XrCapSlot s[64]; int n; XrCapSlot *cur; unsigned seq; int thread; pthread_mutex_t mx; pthread_cond_t cv; } xr_cap = { .mx = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
 static void shot_chunk(FILE *f, const char *type, const uint8_t *d, uint32_t n);
 static void png_write_rgba8(const char *path, uint32_t w, uint32_t h, const uint8_t *px) {   /* writer thread; stored zlib blocks (level 0), RGB */
     const size_t rowb = (size_t)w * 3 + 1, raw = rowb * h;
@@ -2438,11 +2438,11 @@ static int eye_shot_frame(const Img *l, const Img *r) {
 }
 static int eye_shot_rec(const Img *l, const Img *r, uint32_t shot, uint32_t k, int burst, const char *dirp) {
     const uint32_t w = l->w, h = l->h;
-    const VkDeviceSize need = (VkDeviceSize)w * h * 4; const unsigned count = burst < 2 ? 2 : burst > 16 ? 16 : (unsigned)burst;
+    const VkDeviceSize need = (VkDeviceSize)w * h * 4; const unsigned count = burst < 2 ? 2 : burst > 16 ? (getenv("PWR_TEST_SHOT_BURST") ? (burst > 64 ? 64 : (unsigned)burst) : 16) : (unsigned)burst;   /* (H83, a test: a burst of up to 64 pictures in a row) */
     XrCapSlot *s = NULL;
     pthread_mutex_lock(&xr_cap.mx);
     for (int i = 0; i < xr_cap.n && !s; i++) if (xr_cap.s[i].state == 0) s = &xr_cap.s[i];
-    if (!s && xr_cap.n < 16 && (unsigned)xr_cap.n < count) s = &xr_cap.s[xr_cap.n++];
+    if (!s && xr_cap.n < 64 && (unsigned)xr_cap.n < count) s = &xr_cap.s[xr_cap.n++];
     if (s) s->state = 1;
     pthread_mutex_unlock(&xr_cap.mx);
     if (!s) { fprintf(stderr, "test: eye shot %u frame %u SKIPPED: the writer is behind, all %d slots busy\n", shot, k, xr_cap.n); return 0; }

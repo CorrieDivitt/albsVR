@@ -30,6 +30,7 @@
 #include <time.h>
 
 #define R(i) pica_regs[i]
+#define PICA_VSGEN_INST 32   /* OBJMORE: uniform blocks in the instanced variant (pica_vk_objects.inc NOBJ_INST) */
 
 /* ---- libshaderc C API (subset), resolved with dlsym ---- */
 typedef void *sc_compiler, *sc_options, *sc_result;
@@ -178,11 +179,20 @@ static int is_flow(uint32_t op) { return op >= 0x20 && op < 0x2e; }
 /* the GLSL before main(): uniforms, the attribute fetch, PICA arithmetic. gl_clip_z: for OpenGL (pica_vsgen_glsl), the
    body of its CLIP_Z(z, w) (pica.vert) */
 static const char *gl_clip_z;
+/* OBJMORE (2026-12-23): the instanced variant (Vulkan only): the draw's uniforms are one of PICA_VSGEN_INST blocks of 2048 bytes, the one of the instance. The
+   rest of the translation is the same text. pica_vsgen_inst_key makes it (GX thread). */
+static int gen_inst;
 static void emit_header(void) {
     if (gl_clip_z)
         emit("#version 330 core\n#define CLIP_Z(z, w) %s\n#define gl_VertexIndex gl_VertexID\n"
              "layout(std140) uniform VsDraw { vec4 c[96]; uvec4 ib; uvec4 iu; uvec4 perm; uvec4 omap[2]; uvec4 fa[12]; vec4 fdef[12]; vec4 xf; } d;\n"
              "uniform usamplerBuffer raw_buf;\n#define RAW(i) texelFetch(raw_buf, int(i) + int(d.perm.w)).r\n", gl_clip_z);
+    else if (gen_inst)
+        emit("#version 450\n"
+             "struct VsOne { vec4 c[96]; uvec4 ib; uvec4 iu; uvec4 perm; uvec4 omap[2]; uvec4 fa[12]; vec4 fdef[12]; vec4 xf; vec4 pad_[2]; };\n"
+             "layout(set = 0, binding = 5, std140) uniform VsDraw { VsOne one[%d]; } di_;\n"
+             "#define d di_.one[gl_InstanceIndex]\n"
+             "layout(set = 0, binding = 7, std430) readonly buffer Raw { uint raw[]; };\n#define RAW(i) raw[i]\n", PICA_VSGEN_INST);
     else
         emit("#version 450\n"
              "layout(set = 0, binding = 5, std140) uniform VsDraw { vec4 c[96]; uvec4 ib; uvec4 iu; uvec4 perm; uvec4 omap[2]; uvec4 fa[12]; vec4 fdef[12]; vec4 xf; } d;\n"
@@ -601,6 +611,7 @@ static void vs_enqueue(VkDevice dev, uint64_t key, const char *glsl, size_t len)
 static uint32_t prog_hash_version = UINT32_MAX; static uint64_t prog_hash;
 static uint64_t mix(uint64_t h, uint64_t v) { h ^= v; h *= 0x100000001B3ull; h ^= h >> 31; return h; }
 
+VkShaderModule pica_vsgen_module(VkDevice dev);
 /* the translation's key for the current registers: the program, swizzles, entry point, permutation and output map */
 uint64_t pica_vsgen_key(void) {
     if (prog_hash_version != pica_vs_version) {
@@ -610,7 +621,24 @@ uint64_t pica_vsgen_key(void) {
     }
     uint64_t key = mix(mix(mix(mix(mix(prog_hash, R(0x2BA) & 0xffff), R(0x2BB)), R(0x2BC)), R(0x2BD)), (uint32_t)(pica_num_attrs() - 1) | (R(0x04F) & 7) << 8);
     for (int i = 0; i < 7; i++) key = mix(key, R(0x050 + i));
+    if (gen_inst) key = mix(key, 0x494E5354u);   /* OBJMORE */
     return key;
+}
+/* OBJMORE: the instanced variant for the current registers: asked for (compiled in the background), its key returned; pica_vsgen_by_key gives the module once
+   it is ready (VK_NULL_HANDLE until then, and for good when it cannot be made) */
+uint64_t pica_vsgen_inst_key(VkDevice dev) {
+    gen_inst = 1;
+    const uint64_t key = pica_vsgen_key();
+    (void)pica_vsgen_module(dev);
+    gen_inst = 0;
+    return key;
+}
+VkShaderModule pica_vsgen_by_key(uint64_t key) {
+    VkShaderModule m = VK_NULL_HANDLE;
+    pthread_mutex_lock(&cache_lock);
+    for (int i = 0; i < ncache; i++) if (cache[i].key == key) { if (!cache[i].pending) m = cache[i].mod; break; }
+    pthread_mutex_unlock(&cache_lock);
+    return m;
 }
 
 /* OpenGL (pica_gl.c): the current registers' translation as GLSL 3.30, with CLIP_Z(z, w) defined as clip_z; 0 ok (the

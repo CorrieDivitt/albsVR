@@ -17,6 +17,7 @@
 extern int albw_nn_slot(uint32_t va, int *slot, uint32_t *stamp, uint32_t *lo, uint32_t *hi, int *parts, char *name, size_t n);
 extern int albw_nn_hide(int slot, uint32_t stamp);
 extern int albw_nn_live(int slot, uint32_t stamp);
+extern int albw_nn_held(int slot, uint32_t stamp);
 extern int albw_nn_guarded(int slot);
 extern int albw_nn_counts(int slot, int *out, int max);
 extern uint32_t pica_nb_va(void);
@@ -322,9 +323,11 @@ static void nn_log_missing(const NnSet *s) {
     }
     if (miss) fprintf(stderr, "pica_vk: native: %s (slot %d): %d of the model's %d meshes were never submitted by the game (index counts:%s)\n", s->name, s->slot, miss, n, b);
 }
+static int nn_interp_on(void);   /* FLASHFIX, below */
 static void nn_list_start(void) {
     if (nl.list == g_dd_listn) return;
     nl.list = g_dd_listn;
+    nn_interp_on();   /* (its log line, once) */
     while (nn_nold) free(nn_old[--nn_nold]);
     if (nn_seq_left > 0 && nl.lands) { nn_seq_flush(); nn_seq_left--; fprintf(stderr, "pica_vk: native seq: eye %d:%s\n", nl.eye, nl.seq); }
     for (int i = 0; i < nn_nset; i++) {
@@ -609,7 +612,7 @@ static NnBlk *nn_block(void) {
     if (nn_blk_batch[cur_set] != batch_no) { nn_blk_batch[cur_set] = batch_no; nn_blk_used[cur_set] = 0; }
     if (nn_blk_used[cur_set] >= NN_BLK) { static int told; if (!told++) fprintf(stderr, "pica_vk: native: more than %d lists in a batch: the rest without our land\n", NN_BLK); return NULL; }
     NnBlk *b = &nn_blk[cur_set][nn_blk_used[cur_set]++];
-    const VkDeviceSize need = (VkDeviceSize)nn_ndraw * VS_UBO_SIZE + (VkDeviceSize)nn_nfsu * UBO_SIZE;
+    const VkDeviceSize need = (VkDeviceSize)nn_ndraw * VS_UBO_SIZE + (VkDeviceSize)nn_nfsu * UBO_SIZE + (nobj_nrun ? NOBJ_INST * VS_UBO_SIZE : 0);   /* (OBJMORE: an instanced draw's range may reach past the last) */
     if (b->b.size < need) {
         if (b->b.buf) { vkDestroyBuffer(dev, b->b.buf, NULL); vkFreeMemory(dev, b->b.mem, NULL); }   /* (this set's: not in flight, and not yet used in this batch) */
         if (nn_buf_make(&b->b, need + need / 4, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) { fprintf(stderr, "pica_vk: native: no memory for the uniforms\n"); return NULL; }
@@ -620,12 +623,28 @@ static NnBlk *nn_block(void) {
         uint8_t *at = b->b.ptr + (size_t)i * VS_UBO_SIZE;
         const NnRec *r = nn_draw_r[i];
         if (full) {
-            memcpy(at, r->vsu, VS_UBO_SIZE);
+            static uint8_t tmp[VS_UBO_SIZE];   /* (made here and written once: the buffer is not read back) */
+            memcpy(tmp, r->vsu, VS_UBO_SIZE);
             const float k = (float)nn_draw_copy[i];
-            if (k > 0.f) for (int a = 0; a < 3; a++) { float w; memcpy(&w, r->vsu + (25 + a) * 16 + 12, 4); w += k * nn_shift[a]; memcpy(at + (25 + a) * 16 + 12, &w, 4); }
-            nobj_patch(at, i);   /* OBJAB */
+            if (k > 0.f) for (int a = 0; a < 3; a++) { float w; memcpy(&w, r->vsu + (25 + a) * 16 + 12, 4); w += k * nn_shift[a]; memcpy(tmp + (25 + a) * 16 + 12, &w, 4); }
+            nobj_patch(tmp, i);   /* OBJAB */
+            memcpy(at, tmp, VS_UBO_SIZE);
         }
+        if (nobj_nrun && i >= nobj_more_first) continue;   /* (OBJMORE: below, those in view only) */
         memcpy(at + 3 * 16, nl.cam[0], 3 * 16); memcpy(at + 86 * 16, nl.cam[3], 7 * 16);
+    }
+    if (nobj_nrun) {   /* OBJMORE */
+        const uint64_t t0 = prof_ns();
+        nobj_pipes();
+        nobj_cull((const float (*)[4])nl.cam);
+        for (int u = 0; u < nobj_nrun; u++)
+            for (int k = 0; k < nobj_run[u].n; k++) {
+                if (!nobj_vis[nobj_run[u].first + k]) continue;
+                uint8_t *at = b->b.ptr + (size_t)(nobj_run[u].head + k) * VS_UBO_SIZE;
+                memcpy(at + 3 * 16, nl.cam[0], 3 * 16); memcpy(at + 86 * 16, nl.cam[3], 7 * 16);
+            }
+        nobj_st.lists++;
+        nobj_st.block_ns += prof_ns() - t0;
     }
     for (int f = 0; f < nn_nfsu; f++) {
         static uint8_t fsu[UBO_SIZE];
@@ -637,10 +656,29 @@ static NnBlk *nn_block(void) {
     return b;
 }
 static void kick(void);
+static uint64_t nn_kick_ns;
+/* one draw of the record r, its vertex uniforms from the block's draw i on (n instances: by the pipeline ip) */
+static void nn_emit_one(const NnBlk *b, const NnRec *r, int i, int n, VkPipeline ip) {
+    if (nrec == caprec) { caprec = caprec ? caprec * 2 : 4096; recs = realloc(recs, (size_t)caprec * sizeof *recs); }
+    DrawRec *rc = &recs[nrec++];
+    memset(rc, 0, sizeof *rc);
+    rc->nat = 1; rc->c = nl.c; rc->d = nl.d; rc->p = ip ? ip : r->p; rc->gpu = 1; rc->ib = nn_fix.buf; rc->ioff = r->ioff; rc->nidx = r->nidx; rc->ninst = (uint8_t)n;
+    rc->vp = r->vp; rc->sc = r->sc; memcpy(rc->bc, r->bc, 16);
+    rc->cull = r->ds.cull; rc->dt = r->ds.dt; rc->dw = r->ds.dw; rc->dop = r->ds.dop; rc->ste = r->ds.ste; rc->sfn = r->ds.sfn; rc->sref = r->ds.sref;
+    rc->scmask = r->ds.scmask; rc->swmask = r->ds.swmask; memcpy(rc->sop, r->ds.sop, sizeof rc->sop);
+    rc->b[0] = (VkDescriptorBufferInfo){ b->b.buf, (VkDeviceSize)nn_ndraw * VS_UBO_SIZE + (VkDeviceSize)r->fsu_u * UBO_SIZE, UBO_SIZE };
+    rc->b[1] = (VkDescriptorBufferInfo){ nn_fix.buf, r->loff, sizeof light_lut + sizeof fog_lut };
+    rc->b[2] = (VkDescriptorBufferInfo){ b->b.buf, (VkDeviceSize)i * VS_UBO_SIZE, ip ? NOBJ_INST * VS_UBO_SIZE : VS_UBO_SIZE };
+    rc->b[3] = (VkDescriptorBufferInfo){ nn_fix.buf, r->poff, sizeof pica_vs_prog };
+    rc->b[4] = (VkDescriptorBufferInfo){ nn_fix.buf, r->voff, r->asize };
+    for (int u = 0; u < 3; u++) rc->ii[u] = (VkDescriptorImageInfo){ r->samp[u], r->view[u], VK_IMAGE_LAYOUT_GENERAL };
+    g_vk_draws++; g_vk_idx += r->nidx * (uint32_t)(n ? n : 1); g_vk_verts += r->nvlist * (uint32_t)(n ? n : 1); nst.replayed++;
+    const uint64_t tk = prof_ns(); kick(); nn_kick_ns += prof_ns() - tk;   /* (not of the insertion's time: kick seals and submits everything so far) */
+}
 static void nn_emit(int blended) {
     static int nodraw = -1; if (nodraw < 0) nodraw = getenv("PWR_ALBW_NATIVE_NODRAW") != NULL;   /* (a test: the land hidden and not drawn: what it covers) */
     if (nodraw) return;
-    const uint64_t t0 = prof_ns();
+    const uint64_t t0 = prof_ns(); const uint64_t k0 = nn_kick_ns;
     if (!nl.block_ok) {
         nn_plan();
         if (!nn_ndraw) return;
@@ -649,27 +687,94 @@ static void nn_emit(int blended) {
         nl.block_ok = 1; nst.rframes++;
     }
     const NnBlk *b = nn_cur_blk;
-    for (int i = 0; i < nn_ndraw; i++) {
+    for (int i = 0; i < (nobj_nrun ? nobj_more_first : nn_ndraw); i++) {
         const NnRec *r = nn_draw_r[i];
         if (r->blended != blended) continue;
         if (r->seen == nl.list) { nst.left_to_game++; continue; }
-        if (nrec == caprec) { caprec = caprec ? caprec * 2 : 4096; recs = realloc(recs, (size_t)caprec * sizeof *recs); }
-        DrawRec *rc = &recs[nrec++];
-        memset(rc, 0, sizeof *rc);
-        rc->nat = 1; rc->c = nl.c; rc->d = nl.d; rc->p = r->p; rc->gpu = 1; rc->ib = nn_fix.buf; rc->ioff = r->ioff; rc->nidx = r->nidx;
-        rc->vp = r->vp; rc->sc = r->sc; memcpy(rc->bc, r->bc, 16);
-        rc->cull = r->ds.cull; rc->dt = r->ds.dt; rc->dw = r->ds.dw; rc->dop = r->ds.dop; rc->ste = r->ds.ste; rc->sfn = r->ds.sfn; rc->sref = r->ds.sref;
-        rc->scmask = r->ds.scmask; rc->swmask = r->ds.swmask; memcpy(rc->sop, r->ds.sop, sizeof rc->sop);
-        rc->b[0] = (VkDescriptorBufferInfo){ b->b.buf, (VkDeviceSize)nn_ndraw * VS_UBO_SIZE + (VkDeviceSize)r->fsu_u * UBO_SIZE, UBO_SIZE };
-        rc->b[1] = (VkDescriptorBufferInfo){ nn_fix.buf, r->loff, sizeof light_lut + sizeof fog_lut };
-        rc->b[2] = (VkDescriptorBufferInfo){ b->b.buf, (VkDeviceSize)i * VS_UBO_SIZE, VS_UBO_SIZE };
-        rc->b[3] = (VkDescriptorBufferInfo){ nn_fix.buf, r->poff, sizeof pica_vs_prog };
-        rc->b[4] = (VkDescriptorBufferInfo){ nn_fix.buf, r->voff, r->asize };
-        for (int u = 0; u < 3; u++) rc->ii[u] = (VkDescriptorImageInfo){ r->samp[u], r->view[u], VK_IMAGE_LAYOUT_GENERAL };
-        g_vk_draws++; g_vk_idx += r->nidx; g_vk_verts += r->nvlist; nst.replayed++;
-        kick();
+        nn_emit_one(b, r, i, 0, VK_NULL_HANDLE);
     }
-    nst.insert_ns += prof_ns() - t0;
+    if (nobj_nrun) {   /* OBJMORE: each mesh's instances in view, up to NOBJ_INST neighbouring ones a draw */
+        const uint64_t t1 = prof_ns(), k1 = nn_kick_ns;
+        for (int u = 0; u < nobj_nrun; u++) {
+            const NobjRun *g = &nobj_run[u];
+            const NnRec *r = &g->rec->r;
+            if (r->blended != blended) continue;
+            nobj_st.total[g->group] += (unsigned)g->n;
+            for (int k = 0; k < g->n; ) {
+                if (!nobj_vis[g->first + k]) { k++; continue; }
+                int m = 1;
+                if (g->rec->ip) while (m < NOBJ_INST && k + m < g->n && nobj_vis[g->first + k + m]) m++;
+                nn_emit_one(b, r, g->head + k, g->rec->ip ? m : 0, g->rec->ip);
+                nobj_st.draws[g->group]++; nobj_st.shown[g->group] += (unsigned)m;
+                k += m;
+            }
+        }
+        nobj_st.emit_ns += prof_ns() - t1 - (nn_kick_ns - k1);
+        nobj_report();
+    }
+    nst.insert_ns += prof_ns() - t0 - (nn_kick_ns - k0);
+}
+
+/* a draw's place in the list's order: ours put here when it is due */
+static void nn_order(const DsState *ds) {
+    if (nn_mode_v != 1 || !nl.donor || cur_c != nl.c || cur_d != nl.d) {
+        if (nn_mode_v == 1 && nl.donor && ds->ste) nl.stencil_seen = 1;
+        return;
+    }
+    if (ds->ste) {
+        if (nl.did_a && !nl.did_b) { nn_emit(1); nl.did_b = 1; }
+        nl.stencil_seen = 1;
+        return;
+    }
+    static int early = -1; if (early < 0) early = getenv("PWR_ALBW_NATIVE_BLEND_EARLY") != NULL;   /* (a test of the order: the blended ones right after the opaque) */
+    if (!nl.did_a && (nl.stencil_seen || !ds->dt)) { nn_emit(0); nl.did_a = 1; if (early) { nn_emit(1); nl.did_b = 1; } }
+    if (nl.did_a && !nl.did_b && !ds->dt) { nn_emit(1); nl.did_b = 1; }
+}
+
+/* FLASHFIX (2026-12-23): PWR_ALBW_NATIVE_INTERP (default on; 0 = h83's way). A draw the interpreter shader makes (its translation or pipeline not ready), or one
+   skipped for want of any pipeline, gives the camera and the place in the order like any other; nothing of it is recorded or compared. Without this, a list whose
+   draws all wait for new translations (a hit's effect loads another vertex program: every key changes for a list or two) had no camera and none of our land: the
+   sky in its place for a picture (research/evidence/FLASH1). */
+static int nn_interp_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("PWR_ALBW_NATIVE_INTERP"); v = !(e && *e == '0'); fprintf(stderr, "pica_vk: native: our land also in lists drawn by the interpreter %s (PWR_ALBW_NATIVE_INTERP=0: off)\n", v ? "ON" : "off"); }
+    return v;
+}
+static void nn_draw_interp(const DsState *ds, const uint8_t *vsu) {
+    nn_list_start();
+    if (pica_overlay_replaying() || g_fi_replaying) return;
+    if (!pica_nb_va()) {   /* (as nn_draw: the land's own draws give no camera) */
+        if (nobj_nown && cur_c->w == 240 && cur_c->h == 400) nobj_own_check(vsu);
+        nn_donor(ds);
+    }
+    nn_order(ds);
+}
+
+/* FLASHFIX: the lists that drew the 3D world into an eye and, with our land ready, got none of it: counted, a line at most once a second. The world: NN_WORLD_MIN
+   draws that test and write depth (a scene list has hundreds; the game's lists for the fade sheet and the like, after it, have a few and are not counted) */
+#define NN_WORLD_MIN 30
+static uint32_t nn_world_list = ~0u; static int nn_world_eye, nn_world_n;
+static void nn_world_draw(void) {
+    if (cur_c->w != 240 || cur_c->h != 400 || pica_overlay_replaying() || g_fi_replaying) return;
+    if (nn_world_list != g_dd_listn) { nn_world_list = g_dd_listn; nn_world_n = 0; }
+    if (nn_world_n >= NN_WORLD_MIN) return;
+    DsState s; draw_ds(&s);
+    if (s.dt && s.dw) { nn_world_n++; nn_world_eye = pica_vr_draw_eye(); }
+}
+static void nn_world_check(void) {
+    if (nn_world_list != g_dd_listn || nn_world_n < NN_WORLD_MIN || (nl.list == g_dd_listn && nl.block_ok)) return;
+    int held = 0, live = 0;
+    for (int i = 0; i < nn_nset; i++) if (nn_set[i].frozen && albw_nn_held(nn_set[i].slot, nn_set[i].stamp)) { held++; live += albw_nn_live(nn_set[i].slot, nn_set[i].stamp) != 0; }
+    if (!held) return;   /* (nothing of ours stands: indoors, not taken over yet) */
+    static unsigned long long all, told; static double last;
+    all++;
+    const double now = now_ms();
+    if (now - last < 1000.0) return;
+    last = now;
+    fprintf(stderr, "pica_vk: native: list without our land: eye %c, frame %u, %s (%llu since the last line, %llu in all)\n", nn_world_eye ? 'R' : 'L', albw_neighbour_frame(),
+            !live ? "the neighbours not looked after" : nl.list != g_dd_listn ? "no draw of the list reached our renderer" : !nl.donor ? "no draw gave the camera" : "nothing planned or no room",
+            all - told, all);
+    told = all;
 }
 
 /* pica_vk_draw_, every GPU draw, before its own record is appended: records / compares it, takes the camera, and puts our draws in the list's order:
@@ -690,24 +795,16 @@ static void nn_draw(NnDraw *d) {
     if (!va && nobj_nown && cur_c->w == 240 && cur_c->h == 400) nobj_own_check(d->vsu);   /* (H80) */
     if (va) { if (!nobj_take(d, va)) nn_land(d, va); }
     else nn_donor(d->ds);
-    if (nn_mode_v != 1 || !nl.donor || cur_c != nl.c || cur_d != nl.d) {
-        if (nn_mode_v == 1 && nl.donor && d->ds->ste) nl.stencil_seen = 1;
-        return;
-    }
-    if (d->ds->ste) {
-        if (nl.did_a && !nl.did_b) { nn_emit(1); nl.did_b = 1; }
-        nl.stencil_seen = 1;
-        return;
-    }
-    static int early = -1; if (early < 0) early = getenv("PWR_ALBW_NATIVE_BLEND_EARLY") != NULL;   /* (a test of the order: the blended ones right after the opaque) */
-    if (!nl.did_a && (nl.stencil_seen || !d->ds->dt)) { nn_emit(0); nl.did_a = 1; if (early) { nn_emit(1); nl.did_b = 1; } }
-    if (nl.did_a && !nl.did_b && !d->ds->dt) { nn_emit(1); nl.did_b = 1; }
+    nn_order(d->ds);
 }
 
 /* a command list ends (pica.c): where the list had no draw to put ours before (no closing shadow pass, no 2D after the world), they go here, at its end.
    With all the neighbour land hidden the game's scene list has no closing shadow pass, and the blended draws need this */
 void pica_vk_nn_list_end(void) {
-    if (nn_mode_v != 1 || !nl.donor || nl.list != g_dd_listn || pica_overlay_replaying() || g_fi_replaying) return;
-    if (!nl.did_a) { nn_emit(0); nl.did_a = 1; }
-    if (!nl.did_b) { nn_emit(1); nl.did_b = 1; }
+    if (nn_mode_v != 1 || pica_overlay_replaying() || g_fi_replaying) return;
+    if (nl.donor && nl.list == g_dd_listn) {
+        if (!nl.did_a) { nn_emit(0); nl.did_a = 1; }
+        if (!nl.did_b) { nn_emit(1); nl.did_b = 1; }
+    }
+    nn_world_check();
 }

@@ -36,6 +36,37 @@ constexpr KeepRect kKeepLand[] = {
     {18, -36, -32, -32, 32, -6, -2},                // the castle's moat
     {18, 32, 36, -32, 32, -6, -2},
 };
+// SPOTFIX (2026-12-23): three places of run 47 (research/evidence/SPOTS47, SPOTFIX). Each has its own switch (default on; =0: as h83). Only which of the
+// game's own pieces our copies show is changed; no geometry of our own. No code taken from elsewhere.
+// PWR_ALBW_WEST_END: the west edge row above reaches z -64, and its south end kept a flat wall of FieldLight3 standing in FieldLight6's and 10's field: the row ends at z -68
+constexpr KeepRect kWestEnd = {3, -43, -32, -96, -68, -2, 11};
+// PWR_ALBW_MOAT_KEEP: the castle moat's north side. FieldLight11's and 12's water and bed reach 4 units past their squares, and FieldLight18 has none there.
+// The water only as far as x +-22 (past that FieldLight18 has its own: it would be doubled); the bed (the low rows) further, under it, where it cannot be seen twice
+constexpr KeepRect kMoatRows[] = {
+    {11, -22, 0, -32, -28, -6, -2},
+    {12, 0, 22, -32, -28, -6, -2},
+    {11, -28, 0, -32, -28, -6, -4},
+    {12, 0, 28, -32, -28, -6, -4},
+};
+// PWR_ALBW_CLOUD_STRIPS_OUT: meshes of painted cloud left out of our copies. The game shows them against its cloud room (m_sp_vr), which the square cut takes
+// away: before the blue sky they are loose strips under the bridge on Death Mountain. The game's own model of Link's area is not touched
+struct CloudOut { int area; int mesh; };
+constexpr CloudOut kCloudOut[] = {{4, 23}, {4, 25}, {4, 26}};
+bool WestEndOn() {
+    static const bool v = [] { const char* e = std::getenv("PWR_ALBW_WEST_END"); const bool on = !(e && *e == '0');
+        std::fprintf(stderr, "albw: west end: PWR_ALBW_WEST_END=%d (1: the kept land at the mountain's west edge ends at z -68)\n", on ? 1 : 0); return on; }();
+    return v;
+}
+bool MoatKeepOn() {
+    static const bool v = [] { const char* e = std::getenv("PWR_ALBW_MOAT_KEEP"); const bool on = !(e && *e == '0');
+        std::fprintf(stderr, "albw: moat keep: PWR_ALBW_MOAT_KEEP=%d (1: the water and bed of FieldLight11 and 12 reach the castle)\n", on ? 1 : 0); return on; }();
+    return v;
+}
+bool CloudStripsOutOn() {
+    static const bool v = [] { const char* e = std::getenv("PWR_ALBW_CLOUD_STRIPS_OUT"); const bool on = !(e && *e == '0');
+        std::fprintf(stderr, "albw: cloud strips: PWR_ALBW_CLOUD_STRIPS_OUT=%d (1: the listed painted-cloud meshes are left out of our copies)\n", on ? 1 : 0); return on; }();
+    return v;
+}
 // left out all the same: FieldLight5's loose rock discs far below the map's north-east corner (separate islands of skirt and floor, y -22..-7:
 // they float in the sky)
 constexpr KeepRect kLeaveOut[] = {

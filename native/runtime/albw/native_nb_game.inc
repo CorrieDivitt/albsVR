@@ -14,14 +14,19 @@ bool NnArea(const std::string& archive) {
     return want == "all" || want == archive;
 }
 // the offsets of every cull box of the terrain model's meshes (the whole mesh's and its halves' and parts'); indices: how many the model has in all
-std::vector<size_t> NnFindBoxes(const std::vector<uint8_t>& raw, const Area& a, int* indices, std::vector<int>* counts) {
+std::vector<size_t> NnFindBoxes(const std::vector<uint8_t>& raw, const Area& a, int* indices, std::vector<int>* counts, int model) {   // (model: OBJMORE)
     BchFile bf;
     std::memset(&bf, 0, sizeof bf);
     std::vector<size_t> at;
-    int meshes = 0, missed = 0, total = 0;
-    if (bch_load(&bf, raw.data(), raw.size()) == 0 && bf.model_count > 0) {
-        for (int k = 0; k < bf.models[0].mesh_count; k++) {
-            const BchMesh* m = &bf.models[0].meshes[k];
+    int meshes = 0, missed = 0, total = 0, twice = 0;
+    // H83: two meshes (or a part of one and another) can have the same bounds, and the first place found need not be this mesh's: the sand in Kakariko's chicken
+    // yard has the box of a part of the grass edge round it, so its own stayed shut, the game left it out from afar and the record never had it (a blue hole).
+    // Every place that holds these bounds is opened. PWR_ALBW_BOX_ALL=0: the first only, as before
+    static const bool every = [] { const char* e = std::getenv("PWR_ALBW_BOX_ALL"); const bool on = !(e && *e == '0');
+        std::fprintf(stderr, "albw: box all: PWR_ALBW_BOX_ALL=%d (1: every place holding a mesh's cull box is opened)\n", on ? 1 : 0); return on; }();
+    if (bch_load(&bf, raw.data(), raw.size()) == 0 && model >= 0 && model < bf.model_count) {
+        for (int k = 0; k < bf.models[model].mesh_count; k++) {
+            const BchMesh* m = &bf.models[model].meshes[k];
             if (!m->vertices || m->submesh_count <= 0 || !bch_mesh_attr(m, BCH_ATTR_POSITION)) continue;
             int p = 0;
             for (int s = 0; s < m->submesh_count; s++) p += static_cast<int>(m->submeshes[s].index_count);
@@ -29,13 +34,15 @@ std::vector<size_t> NnFindBoxes(const std::vector<uint8_t>& raw, const Area& a, 
             total += p; meshes++;
             counts->push_back(p);   // (the game draws a mesh in one piece)
             Boxes b;
-            if (FindBoxes(raw, bf, m, b)) for (size_t n = 0; n < 2 * static_cast<size_t>(m->submesh_count) - 1; n++) at.push_back(b.first + n * 24);
-            else missed++;
+            int found = 0;
+            for (size_t from = 0; found < (every ? 8 : 1) && FindBoxes(raw, bf, m, b, from); from = b.first + 4, found++)
+                for (size_t n = 0; n < 2 * static_cast<size_t>(m->submesh_count) - 1; n++) at.push_back(b.first + n * 24);
+            if (!found) missed++; else if (found > 1) twice++;
         }
     }
     bch_free(&bf);
     *indices = total;
-    std::fprintf(stderr, "albw: native: %s: %d meshes, %d indices; boxes of %d meshes not found, %zu boxes to open\n", a.archive.c_str(), meshes, total, missed, at.size());
+    std::fprintf(stderr, "albw: native: %s: %d meshes, %d indices; boxes of %d meshes not found, %d found at more than one place, %zu boxes to open\n", a.archive.c_str(), meshes, total, missed, twice, at.size());
     return at;
 }
 void NnOpenBoxes(std::vector<uint8_t>& raw, const std::vector<size_t>& at) {
@@ -45,6 +52,17 @@ void NnOpenBoxes(std::vector<uint8_t>& raw, const std::vector<size_t>& at) {
 struct NnSlotInfo { std::atomic<uint32_t> ours{0}, hide{0}; std::atomic<int> parts{0}, ncounts{0}; int counts[128] = {}; char name[40] = ""; bool hidden = false; };
 std::atomic<unsigned> nn_ran{0};   // the last frame NnFrame ran: our land is drawn only while the neighbours are being looked after
 NnSlotInfo nn_slot[64];
+// FLASHFIX (2026-12-23): PWR_ALBW_NATIVE_FADE (default on; 0 = h83's way). While the game fades out of an area the neighbours' hook returns early with the land
+// left in place; our renderer went by nn_ran, five frames old by then, and took the land away: the sky's blue through the fade.
+bool NnFadeKeep() {
+    static const bool on = [] {
+        const char* e = std::getenv("PWR_ALBW_NATIVE_FADE");
+        const bool v = !(e && *e == '0');
+        std::fprintf(stderr, "albw: native: our land kept through the fade out of an area %s (PWR_ALBW_NATIVE_FADE=0: off)\n", v ? "ON" : "off");
+        return v;
+    }();
+    return on;
+}
 void NnLoaded(int i, const Area& a, const Prepared& p) {
     if (i < 0 || i >= 64 || !NnMode()) return;
     nn_slot[i].hidden = false;
@@ -82,6 +100,7 @@ void NnGameMs() {   // PWR_ALBW_NATIVE_GAMEMS=1: this (the game's) thread's proc
 void NnFrame() {
     NnGameMs();
     if (!NnMode()) return;
+    NnFadeKeep();   // (its log line, once)
     nn_ran.store(frame_no);
     if (NnMode() != 1) return;
     int n = 0;

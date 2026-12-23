@@ -1992,6 +1992,7 @@ typedef struct {
     VkDescriptorBufferInfo b[5]; VkDescriptorImageInfo ii[3]; VkDeviceSize voff, ioff; uint32_t nidx;
     VkBuffer ib;   /* its indices' buffer: the NB cache's (H46), or NULL for the ring's */
     uint8_t nat;   /* NATIVE2: a draw of our own record (timed) */
+    uint8_t ninst; /* OBJMORE: instances (0: one, the plain draw); b[2] then covers that many uniform blocks and more */
 } DrawRec;
 static int nn_mode(void); static unsigned long long nn_replay_ns_add(uint64_t ns);   /* NATIVE2 (pica_vk_native.inc) */
 static DrawRec *recs; static uint32_t nrec, caprec, seg = 1;
@@ -2059,7 +2060,7 @@ static void replay(const DrawRec *r, VkPipeline *bound) {
     vk_push(&sets[cur_set].push, cb_draw, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 0, r->gpu ? 8 : 5, w);
     if (!r->gpu) vkCmdBindVertexBuffers(cb_draw, 0, 1, &vbuf.buf, &r->voff);
     vkCmdBindIndexBuffer(cb_draw, r->ib ? r->ib : ibuf.buf, r->ioff, VK_INDEX_TYPE_UINT32);
-    if (dbg != DBG_NODRAW) vkCmdDrawIndexed(cb_draw, r->nidx, 1, 0, 0, 0);
+    if (dbg != DBG_NODRAW) vkCmdDrawIndexed(cb_draw, r->nidx, r->ninst ? r->ninst : 1u, 0, 0, 0);
 }
 
 /* A pass whose draws neither test nor write depth or stencil (the game's full-screen effects: four in five passes, with
@@ -3455,7 +3456,11 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
         extern unsigned g_gsp_top_swaps; uint32_t fr = g_gsp_top_swaps;
         if (fr != cur_c->frame_last) { cur_c->frames = fr == cur_c->frame_last + 1 ? cur_c->frames + 1 : 1; cur_c->frame_last = fr; }
         VkPipeline p = pipeline_for(k, cur_c->frames < 8 && cur_c->w * cur_c->h < 240 * 320);
-        if (!p) return;
+        if (nn_mode()) nn_world_draw();   /* FLASHFIX (pica_vk_native.inc) */
+        if (!p) {   /* no pipeline yet: the game's draw is skipped, its place in our order is not (not before a target's first record: that one may clear) */
+            if (nn_mode() && gpu && !cur_c->shown && nn_interp_on()) { DsState s_; draw_ds(&s_); nn_draw_interp(&s_, vsu); }
+            return;
+        }
         if (seal_before_draw) { seal(); seal_before_draw = 0; kick_at_boundary(); }
         if (cur_d) {   /* two color targets sharing a depth buffer in one segment: keep their interleaving */
             if (cur_d->seg_id == seg && cur_d->seg_color != cur_c) { seal(); kick_at_boundary(); }
@@ -3463,7 +3468,7 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
         }
         if (nrec == caprec) { caprec = caprec ? caprec * 2 : 4096; recs = realloc(recs, (size_t)caprec * sizeof *recs); }
         DrawRec *rc = &recs[nrec++];
-        rc->c = cur_c; rc->d = cur_d; rc->nat = 0; rc->p = p; rc->gpu = (uint8_t)gpu; rc->voff = voff; rc->ioff = ioff; rc->nidx = nidx; rc->ib = nbhit ? nbc_chunk[nbhit->chunk].buf : VK_NULL_HANDLE;
+        rc->c = cur_c; rc->d = cur_d; rc->nat = 0; rc->ninst = 0; rc->p = p; rc->gpu = (uint8_t)gpu; rc->voff = voff; rc->ioff = ioff; rc->nidx = nidx; rc->ib = nbhit ? nbc_chunk[nbhit->chunk].buf : VK_NULL_HANDLE;
         /* The top screen's first draw since it was shown, with no fill between: the game draws over what its target held.
            A Link Between Worlds' final battle (DungeonBoss1) fills it never, the room covering the 3DS's whole view; there
            it held the touch screen's last picture (its target is the top's last 320 of 400 lines) and whatever lay before
@@ -3555,6 +3560,12 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
         cur_c->dirty_batch = batch_no;
         g_vk_draws++; g_vk_verts += nvlist; g_vk_idx += nidx;
         if (nn_mode() && !(gpu && vsm != vsi_mod)) { const uint32_t va_ = pica_nb_va(); if (va_) nn_missed(va_, nidx, NN_SHADER); }
+        if (nn_mode() && gpu && vsm == vsi_mod && nn_interp_on()) {   /* FLASHFIX: by the interpreter: not recorded, but it gives the camera and the place in the order */
+            const DrawRec own = recs[--nrec];
+            nn_draw_interp(&s, vsu);
+            if (nrec == caprec) { caprec = caprec ? caprec * 2 : 4096; recs = realloc(recs, (size_t)caprec * sizeof *recs); }
+            recs[nrec++] = own;
+        }
         if (nn_mode() && gpu && vsm != vsi_mod) {   /* NATIVE2: this draw's record taken off, ours put before it where the order asks, and it put back */
             const DrawRec own = recs[--nrec];
             static uint32_t none[1];
