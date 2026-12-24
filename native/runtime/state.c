@@ -202,6 +202,9 @@ static void *save_job(void *p) {
 }
 static void save_wait(void) { if (save_running) { pthread_join(save_thread, NULL); save_running = 0; } }
 
+/* the game is closing (main.c): a quick save still being written gets done; the main thread, after its loop */
+void albw_state_finish(void) { save_wait(); }
+
 /* the settings overlay's Quick save, on the main thread between frames */
 extern int pica_vk_starting(void);   /* (pica_vk.c: the renderer still being set up, its saved shaders being built) */
 void albw_state_quick_save(void) {

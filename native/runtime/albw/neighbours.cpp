@@ -59,6 +59,7 @@ unsigned albw_state_loads(void);   // state.c
 void albw_coop_frame(CPU* c);   // coop.cpp
 float pica_fade(void);             // pica.c: how far the game has faded the top screen to black
 extern "C" int albw_vr2_on(void);
+extern "C" int albw_vr_title_map(float p[3]);   // vr_camera.cpp (CAMERAS): the title scene runs: the whole map
 extern "C" int albw_vr2_eye(void);   // vr_camera.cpp: the eye of the draw in hand (-1 none)   // vr_camera.cpp: VR stage 2/3 is writing the headset's fields
 extern "C" int albw_vr2_tangents(int eye, float t[4], int culling);
 void albw_capture_frame(unsigned frame);   // capture.cpp (H53)
@@ -1394,6 +1395,8 @@ int32_t LightSetBaseFor(const Area& a, bool* found, uint32_t* game_model = nullp
     if (game_model) *game_model = gm;
     return gb;
 }
+int32_t AreaLightBase(const CPU& at, const Area& a);   // LIGHT3 (area_light.inc): the base of that area's own light, -1: none
+void AreaLightFrame(const CPU& at);
 void LightSetBind(const CPU& at, uint32_t model, int32_t base) { Call(at, kSetLightSet, model, static_cast<uint32_t>(base), 0, 1); }
 
 // ---- ANIM2 (see AnimMode): the game's functions (USA addresses) ----
@@ -1629,7 +1632,8 @@ bool SlotLoad(const CPU& at, int i, uint32_t base, uint32_t size, int ai, const 
             model = Call(at, kModelCreate, arg);
             if (model && LightSetOn()) {
                 bool found = false; uint32_t gm = 0;
-                const int32_t gb = LightSetBaseFor(a, &found, &gm);   // (the one binding, shared with the objects below)
+                int32_t gb = LightSetBaseFor(a, &found, &gm);   // (the one binding, shared with the objects below)
+                if (const int32_t ab = AreaLightBase(at, a); ab >= 0) { gb = ab; found = true; }   // LIGHT3
                 const int32_t before = static_cast<int32_t>(rd32(model + 0x15c));
                 const std::string w0 = LsWords(model);
                 LightSetBind(at, model, gb);
@@ -2614,7 +2618,7 @@ void LightSetRecheck(const CPU& at) {
         if (s.area < 0 || !s.model || !k_region_state(s.model + 0x160) || areas_state.load() != 2 || s.area >= static_cast<int>(areas.size())) continue;
         if (!GameTerrainBase(&gb, &gm, areas[s.area].x, areas[s.area].z)) continue;
         const int32_t cur = static_cast<int32_t>(rd32(s.model + 0x15c));
-        if (cur != gb) {
+        if (cur != gb && AreaLightBase(at, areas[s.area]) < 0) {   // (LIGHT3: else AreaLightFrame's)
             LightSetBind(at, s.model, gb);
             std::fprintf(stderr, "albw: neighbours: lightset recheck slot %d model %08x +0x15c %d -> %d (game terrain %08x +0x15c %d, frame %u)\n", i, s.model, cur, static_cast<int32_t>(rd32(s.model + 0x15c)), gm, gb, frame_no);
         }
@@ -2760,16 +2764,23 @@ void HoStep() {
 
 #include "native_nb_game.inc"   // NATIVE2: the game-thread side of our own renderer of neighbour land
 #include "objects_nb.inc"       // OBJAB: the copies' story state and every area's still objects
+#include "area_light.inc"       // LIGHT3: every next-door area in its own light
 // STRAIGHT2: our copies of a listed area, and of a listed actor's model, are made again (the game's own models are seen to as they are drawn)
 // (switched: false after a state loaded. Our models' records are ours, not the state's, so only the land copies the state brought are looked at; with the
 // option off a copy is left as it is, as without this code, unless it holds straight points from a session that had it on)
 bool StraightInSlot(const SlotRec& s) {
     if (!straight_ready.load() || !s.size) return false;
     for (const StraightMesh& m : straight_game)
-        for (size_t o = 0; o + m.now.size() <= s.size; o += 4)
+        for (size_t o = 0; o + m.now.size() <= s.size; o += 4) {
             if (!std::memcmp(g_mem + s.base + o, m.now.data(), m.now.size())) return true;
+            for (const std::vector<uint8_t>& k : m.known) if (!std::memcmp(g_mem + s.base + o, k.data(), k.size())) return true;
+        }
     return false;
 }
+}  // namespace
+static void PaintFrame();   // CASTLE3 (paint.inc)
+static void PaintInstall();
+namespace {
 void StraightReload(const CPU& at, const char* why, bool switched) {
     int slots = 0, models = 0;
     if (switched) { std::lock_guard<std::mutex> g(obj_lock); obj_cache.clear(); }   // STRAIGHT4: the copies' attached object models are read again
@@ -2790,8 +2801,32 @@ void StraightReload(const CPU& at, const char* why, bool switched) {
     if (slots || models) std::fprintf(stderr, "albw: straighten: %s: %d land copies and %d models of ours made again (frame %u)\n", why, slots, models, frame_no);
 }
 
+// GLITCH3: copies the renderer's guard refused a mesh of (pica_vk_native.inc, nn_guard): made again, each area three times at most (counted anew after a quiet
+// minute); after that the copy stays without the refused meshes. A template model is taken down and made again the same way
+std::atomic<uint32_t> nn_bad_stamp[64];
+std::atomic<int> nn_bad_template{0};
+void NnBadFrame(const CPU& at) {
+    struct Tries { int n = 0; unsigned last = 0; };
+    static std::map<int, Tries> tries;   // (by area; a template's kind: -1 - kind)
+    const auto again = [](Tries& t) { if (t.n && frame_no - t.last > 3600) t.n = 0; t.last = frame_no; return t.n < 3 ? ++t.n : 0; };
+    for (int i = 0; i < kSlots && i < 64; i++) {
+        const uint32_t ask = nn_bad_stamp[i].exchange(0);
+        const SlotRec s = ReadSlot(i);
+        if (!ask || ask != slot_stamp[i].load() || s.area < 0 || s.area >= static_cast<int>(areas.size())) continue;
+        const int n = again(tries[s.area]);
+        std::fprintf(stderr, "albw: guard: %s slot %d: %s (frame %u)\n", areas[s.area].archive.c_str(), i, n ? ("a bad mesh: the copy is made again, time " + std::to_string(n) + " of 3").c_str() : "made again 3 times already: it stays, without the bad meshes", frame_no);
+        if (n) SlotFree(at, i, "guard: a bad mesh");
+    }
+    if (nn_bad_template.exchange(0) && nobj_loaded >= 0) {
+        const int k = nobj_loaded, n = again(tries[-1 - k]);
+        std::fprintf(stderr, "albw: guard: the %s template: %s (frame %u)\n", kNobjKinds[k].name, n ? ("a bad mesh: it is made again, time " + std::to_string(n) + " of 3").c_str() : "made again 3 times already: left to its own time limit", frame_no);
+        if (n) NobjDrop(at, "guard: a bad mesh");
+    }
+}
+
 void FrameHook(CPU* c) {
     frame_no++;
+    PaintFrame();   // CASTLE3
     albw_bufdiag_point("frame start");   // (nothing unless PWR_ALBW_BUFDIAG=1)
     albw_capture_frame(frame_no);   // H53 (capture.cpp; PWR_ALBW_CAPTURE=1, otherwise one flag test)
     { float cam[6]; if (albw_world_camera(cam)) { std::memcpy(lod_head, cam, sizeof lod_head); lod_head_frame.store(static_cast<int>(frame_no)); } }
@@ -2799,6 +2834,7 @@ void FrameHook(CPU* c) {
     static const bool off = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOURS"); return e && *e == '0'; }();
     if (dbg < 0) dbg = std::getenv("PWR_ALBW_NEIGHBOUR_LOG") != nullptr;
     LeanLog();
+    AreaLightFrame(*c);   // LIGHT3
     LightSetRecheck(*c);
     ObjLeanFrame(*c);   // (OBJ2: nothing unless PWR_ALBW_NEIGHBOUR_OBJECTS=1 or PWR_ALBW_OBJ_SWAP_TEST=1)
     ObjStatLog();
@@ -2887,6 +2923,8 @@ void FrameHook(CPU* c) {
     std::memcpy(&lx, g_mem + ppos, 4);
     std::memcpy(&ly, g_mem + ppos + 4, 4);
     std::memcpy(&lz, g_mem + ppos + 8, 4);
+    float title_at[3]; const bool title = vr_on && albw_vr_title_map(title_at) != 0;   // CAMERAS
+    if (title) { lx = title_at[0]; ly = title_at[1]; lz = title_at[2]; }
     const int scene = static_cast<int32_t>(rd32(sm + SmScene));
     std::lock_guard<std::mutex> g(areas_lock);
     // A field of its own, not in its course's layout (FieldLight41-45, FieldDark38 Octoball Derby's batting, FieldDark41-43):
@@ -2969,7 +3007,8 @@ void FrameHook(CPU* c) {
     // not; the heaps are cut to the terrain's size so all fit; an area goes only when it falls well past the reach (x1.3 and
     // 8 units), or when the block is full and a nearer one wants its room. PWR_ALBW_NEIGHBOUR_REACH=all: every area of the course.
     static const bool rank_link = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_RANK"); return !(e && !std::strcmp(e, "view")); }();
-    static const bool reach_all = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_REACH"); return e && !std::strcmp(e, "all"); }();
+    static const bool reach_env = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_REACH"); return e && !std::strcmp(e, "all"); }();
+    const bool reach_all = reach_env || title;
     const bool link_mode = vr_on && rank_link;
     static bool told_mode;
     if (!told_mode && vr_on) { told_mode = true; std::fprintf(stderr, "albw: neighbours: ranking by distance from %s%s (PWR_ALBW_NEIGHBOUR_RANK=link|view, PWR_ALBW_NEIGHBOUR_REACH=all)\n", link_mode ? "Link" : "the view's middle", link_mode && reach_all ? ", reach: the whole course" : ""); }
@@ -3030,6 +3069,7 @@ void FrameHook(CPU* c) {
                          bytes_loaded / 1048576.0, (kBlockSize - (kHeaps - kBlock)) / 1048576.0, frame_no);
         }
     }
+    NnBadFrame(*c);   // GLITCH3
     {   // a slot a draw found reading outside the block: freed, tried again later (H24)
         static const unsigned retry_frames = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_RETRY"); return e ? static_cast<unsigned>(std::max(1, std::atoi(e))) : 120u; }();
         for (int i = 0; i < kSlots && i < 64; i++) {
@@ -3154,6 +3194,14 @@ extern "C" int albw_nn_hide(int slot, uint32_t stamp) {
     nn_slot[slot].hide.store(stamp);
     return 1;
 }
+extern "C" int albw_nn_bad(int slot, uint32_t stamp) {   // GLITCH3 (slot -1: the template model)
+    if (slot < 0) nn_bad_template.store(1);
+    else if (slot < 64) nn_bad_stamp[slot].store(stamp);
+    return 1;
+}
+// LIGHT3: the slot's colours are to be taken again (the renderer's question, each list); done: they were
+extern "C" uint32_t albw_nn_relight(int slot) { return slot >= 0 && slot < 64 ? al_ask[slot].load() : 0; }
+extern "C" void albw_nn_relit(int slot, uint32_t stamp) { if (slot >= 0 && slot < 64) al_ask[slot].compare_exchange_strong(stamp, 0); }
 extern "C" int albw_nn_live(int slot, uint32_t stamp) { return slot >= 0 && slot < 64 && slot_stamp[slot].load() == stamp && ReadSlot(slot).area >= 0 && frame_no - nn_ran.load() <= 5; }
 extern "C" int albw_nn_held(int slot, uint32_t stamp) { return slot >= 0 && slot < 64 && slot_stamp[slot].load() == stamp && ReadSlot(slot).area >= 0; }   // (as above, looked after or not)
 // (the area Link is in is not excluded here: the renderer leaves out, list by list, what the game draws of a copy itself)
@@ -3168,6 +3216,8 @@ extern "C" int albw_nn_counts(int slot, int* out, int max) {
 #include "tree_fill_api.inc"   // TREEFILL
 #include "wall_end_api.inc"    // WALLEND
 #include "straighten_api.inc"  // STRAIGHT2
+#include "room_open.inc"       // ROOMWALL
+#include "paint.inc"           // CASTLE3
 #include "objects_nb_api.inc"  // OBJAB
 extern "C" int albw_swap_on(void) { return Swap().on ? 1 : 0; }        // pica.c (PWR_ALBW_SWAP_TEST)
 extern "C" int albw_swap_hidden(void) { return Swap().on && swap_slot >= 0 && frame_no - swap_loaded >= SwapDelay() ? 1 : 0; }   // pica.c: the game's own draws of the copy's meshes are skipped
@@ -3430,4 +3480,5 @@ extern "C" void albw_neighbours_install(void) {
     if (rt_add_call_hook(kMainLoop, MainLoopHook)) std::fprintf(stderr, "albw: neighbours: the terrain around the area drawn where the view reaches past it\n");
     albw_bufdiag_install();   // BUFDIAG1 (nothing unless PWR_ALBW_BUFDIAG=1); after ours
     albw_scene_guard_install();   // OBJFIX; after bufdiag, so bufdiag sees an item before the guard refuses it
+    PaintInstall();   // CASTLE3
 }

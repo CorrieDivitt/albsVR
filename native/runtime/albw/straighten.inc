@@ -6,9 +6,10 @@
 // state) are recognised, so nothing is sheared twice. Only our own numbers are written here; no game data, no code from elsewhere.
 // STRAIGHT4: the things STRAIGHT3 found easy (its list A: bushes, signposts, garden walls, the two village arches, fences and the ranch gate, palms), and the
 // game's cull boxes of a moved mesh widened by what moved (the file's, and the game's own in memory).
-//   PWR_ALBW_STRAIGHTEN=1 or not set  everything; View + D-pad down / up then shows the original / the straightened shape while playing
+//   PWR_ALBW_STRAIGHTEN=1 or not set  everything but bushes and hera; View + D-pad down / up then shows the original / the straightened shape while playing
 //   PWR_ALBW_STRAIGHTEN=0             off: the game's shapes
-//   PWR_ALBW_STRAIGHTEN=<list>        only these groups: sanctuary,signs,walls,arches,fences,palms,bushes,graves,castle,statues
+//   PWR_ALBW_STRAIGHTEN=<list>        only these groups: sanctuary,signs,walls,arches,fences,palms,bushes,graves,castle,statues,gales,palace,tent,hera,outer
+//                                     (all: every group; the painted figures on straightened walls: paint.inc)
 //   PWR_ALBW_STRAIGHTEN_NORMALS=1   the normals follow the shear too (the front is then lit a shade greyer; default: the authored ones, lit as before)
 // kStraightFence: a shear for fences. A post (higher than wide) that already stands (leans under 8 degrees: the north-south runs) stays; a rail's points go with
 // the post nearest to them, so a rail stays joined at both ends; a water trough (wide both ways and high) stays. Measured per connected piece from the points.
@@ -16,8 +17,8 @@
 // at `still` and north of it not at all; between, in proportion. With h = height above the base, t = tan(degrees):
 // s = clamp((z - still) / max(full - t*h - still, 0.05), 0, 1), dz = t*h*s. (z: the world's for terrain, the model's for an actor.) The first box wins.
 enum : int { kStraightShear, kStraightFence, kStraightFront };
-enum : int { kGsSanctuary, kGsSigns, kGsWalls, kGsArches, kGsFences, kGsPalms, kGsBushes, kGsGraves, kGsCastle, kGsStatues, kGsN };
-constexpr const char* kGsName[kGsN] = {"sanctuary", "signs", "walls", "arches", "fences", "palms", "bushes", "graves", "castle", "statues"};
+enum : int { kGsSanctuary, kGsSigns, kGsWalls, kGsArches, kGsFences, kGsPalms, kGsBushes, kGsGraves, kGsCastle, kGsStatues, kGsGales, kGsPalace, kGsTent, kGsHera, kGsOuter, kGsN };
+constexpr const char* kGsName[kGsN] = {"sanctuary", "signs", "walls", "arches", "fences", "palms", "bushes", "graves", "castle", "statues", "gales", "palace", "tent", "hera", "outer"};
 // archive: the area; actor: nullptr = the area's terrain model, else World/Actor/<actor>.bch in the area's archive; material: nullptr = every mesh; place: an
 // actor's place (the terrain's is the area's middle); lo..hi: the world box the rule takes; base: the height that stays put. A point takes the first rule it is in.
 struct StraightRule { const char* archive; const char* actor; const char* material; float place[3]; float lo[3], hi[3]; float base, degrees; int mode, group; float full = 0.f, still = 0.f; };
@@ -124,7 +125,7 @@ constexpr StraightRule kStraightRules[] = {
     {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-17.0050f, 0.3500f, -42.9500f}, {-11.9950f, 0.5500f, -41.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -42.12f, -42.88f},   // low wall, front foot at z -42
     {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-8.0050f, 0.3500f, -42.9500f}, {0.0050f, 0.5500f, -41.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -42.12f, -42.88f},   // low wall, front foot at z -42
     // CASTLE2 (research/evidence/CASTLE1 rows.txt, stage A, in its order): the inner part of Hyrule Castle (FieldLight18). The first box wins, keep the order.
-    // Stage B (the outer front wall, its towers, the main gate) is left out: five painted soldiers on that wall would vanish behind it
+    // Stage B (the outer front wall, its towers, the main gate) is group outer, further down (CASTLE3)
     {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-2.1f, -0.1f, -19.7f}, {2.1f, 2.8f, -18.2f}, 0.f, 27.f, kStraightShear, kGsCastle},   // porch, panel behind the door
     {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-3.1f, -0.1f, -14.f}, {3.1f, 1.02f, -12.4f}, 0.f, 27.f, kStraightShear, kGsCastle},   // porch, plinths
     {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-3.1f, -0.1f, -19.7f}, {3.1f, 5.3f, -12.4f}, 0.5f, 33.69f, kStraightShear, kGsCastle},   // porch (base .5, as its door)
@@ -134,6 +135,8 @@ constexpr StraightRule kStraightRules[] = {
     {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-10.f, -0.1f, -19.7f}, {10.f, 5.3f, -12.4f}, 0.f, 33.69f, kStraightShear, kGsCastle},   // the four lantern towers
     {"FieldLight18", nullptr, "m_sp_casroof", {0, 0, 0}, {-3.3f, 3.2f, -19.6f}, {3.3f, 3.3f, -18.9f}, -100.f, 0.9502f, kStraightShear, kGsCastle},   // porch roof, foot at the back
     {"FieldLight18", nullptr, "m_sp_casroof", {0, 0, 0}, {-3.3f, 3.2f, -19.6f}, {3.3f, 5.1f, -16.9f}, 0.5f, 33.69f, kStraightShear, kGsCastle},   // porch roof
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-15.05f, 2.9f, -22.9f}, {15.05f, 3.05f, -21.6f}, -100.f, 0.9502f, kStraightShear, kGsCastle},   // side doors, back of the lintel: with the terrace edge that hides it (CASTLE4)
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-15.05f, 2.05f, -22.9f}, {15.05f, 2.2f, -21.6f}, -100.f, 0.9502f, kStraightShear, kGsCastle},   // and its lower corners (not the panel's top at 2.4)
     {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-15.05f, -0.1f, -22.9f}, {15.05f, 3.05f, -21.6f}, 0.f, 15.f, kStraightShear, kGsCastle},   // side doors, panel
     {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-15.05f, -0.1f, -21.5f}, {15.05f, 3.05f, -19.3f}, 0.f, 33.69f, kStraightShear, kGsCastle},   // side doors, frame
     {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-10.7f, 1.9f, -20.5f}, {10.7f, 3.1f, -18.9f}, -100.f, 0.9502f, kStraightShear, kGsCastle},   // 2 corbels beside the side doors
@@ -160,8 +163,99 @@ constexpr StraightRule kStraightRules[] = {
     // the castle doors, to follow their frames (place 0,0,0: the model's own space through its bones)
     {"FieldLight18", "DoorHyruleLarge", nullptr, {0, 0, 0}, {-9.f, -9.f, -9.f}, {9.f, 9.f, 9.f}, 0.f, 33.69f, kStraightShear, kGsCastle},   // doors
     {"FieldLight18", "DoorHyruleSmall", nullptr, {0, 0, 0}, {-9.f, -9.f, -9.f}, {9.f, 9.f, 9.f}, 0.f, 28.8f, kStraightShear, kGsCastle},   // doors
+    // CASTLE3 (research/evidence/CASTLE1 rows.txt, stage B, in its order; group outer): the outer front wall, its towers and the main gate. The painted soldiers
+    // and the merged Link follow it (paint.inc)
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-3.9f, -0.1f, 4.8f}, {3.9f, 3.7f, 8.1f}, 0.f, 33.69f, kStraightFront, kGsOuter, 8.7f, 5.f},   // main gate house
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-20.8f, 1.9f, 6.9f}, {20.8f, 3.1f, 12.f}, -100.f, 0.9502f, kStraightFront, kGsOuter, 8.1f, 4.5f},   // corbels, outer front
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-20.8f, 1.9f, 4.9f}, {20.8f, 3.1f, 6.6f}, -100.f, 0.4751f, kStraightShear, kGsOuter},   // 2 corbels, end of the side walls
+    {"FieldLight18", nullptr, "m_sp_caswall", {0, 0, 0}, {-24.f, -0.1f, 5.01f}, {24.f, 3.1f, 13.1f}, 0.f, 33.69f, kStraightFront, kGsOuter, 8.75f, 5.f},   // outer wall and its towers
+    {"FieldLight18", nullptr, "m_sp_casedge", {0, 0, 0}, {-24.f, 1.7f, 4.5f}, {24.f, 3.3f, 11.7f}, -100.f, 0.9502f, kStraightFront, kGsOuter, 8.1f, 4.5f},   // terrace over it
+    {"FieldLight18", nullptr, "m_sp_casfioor", {0, 0, 0}, {-24.f, 1.7f, 4.5f}, {24.f, 3.3f, 11.7f}, -100.f, 0.9502f, kStraightFront, kGsOuter, 8.1f, 4.5f},   // terrace over it
+    {"FieldLight18", nullptr, "m_o_grassAalp", {0, 0, 0}, {-21.2f, 0.2f, 8.5f}, {21.2f, 0.4f, 13.1f}, 0.f, 33.69f, kStraightShear, kGsOuter},   // grass fringe
+    {"FieldLight18", "DoorHyruleGate", nullptr, {0, 0, 0}, {-9.f, -9.f, -9.f}, {9.f, 9.f, 9.f}, 0.f, 33.f, kStraightShear, kGsOuter},   // the main gate
     // the hint statues (one model in every archive)
     {"FieldLight20", "StatueHint", nullptr, {0, 0, 0}, {-9.f, -9.f, -9.f}, {9.f, 9.f, 9.f}, 0.f, 15.f, kStraightFront, kGsStatues, 1.03f, -0.45f},   // hint statues
+    // STRAIGHT6 (research/evidence/STRAIGHT5 rows.txt, in its order): the lion statues (group statues), the House of Gales, the Eastern Palace, the fortune
+    // teller's two stone posts and the Tower of Hera's doorway
+    // lion statues, FieldLight33
+    {"FieldLight33", nullptr, "m_sp_statue_A", {0, 0, 0}, {-33.f, -3.1f, 100.f}, {33.f, -0.9f, 115.f}, -3.f, 25.f, kStraightShear, kGsStatues},   // lion statues in the hollow (2)
+    {"FieldLight33", nullptr, "m_sp_statue_A", {0, 0, 0}, {12.8f, -0.1f, 82.9f}, {15.2f, 2.f, 86.1f}, 0.f, 25.f, kStraightFront, kGsStatues, 85.8f, 83.1f},   // the lion statue with a Maiamai on its head: its back stays
+    {"FieldLight33", nullptr, "m_o_grassAalp", {0, 0, 0}, {12.8f, 0.1f, 82.9f}, {15.2f, 0.4f, 86.1f}, 0.f, 25.f, kStraightFront, kGsStatues, 85.8f, 83.1f},   // the lion statue with a Maiamai on its head: its back stays
+    {"FieldLight33", nullptr, "m_sp_statue_A", {0, 0, 0}, {-33.f, -0.1f, 63.f}, {33.f, 2.f, 127.f}, 0.f, 25.f, kStraightShear, kGsStatues},   // lion statues (24)
+    // lion statues, FieldLight28
+    {"FieldLight28", nullptr, "m_sp_statue_A", {0, 0, 0}, {31.f, -0.1f, 31.f}, {65.f, 2.f, 65.f}, 0.f, 25.f, kStraightShear, kGsStatues},   // lion statues (6)
+    // House of Gales, FieldLight35
+    {"FieldLight35", nullptr, "m_sp_wind_wall00", {0, 0, 0}, {76.05f, -0.1f, 89.3f}, {77.95f, 0.96f, 92.5f}, 0.f, 0.f, kStraightShear, kGsGales},   // steps and floor of the entrance: stay
+    {"FieldLight35", nullptr, "m_sp_wind_wall00", {0, 0, 0}, {75.8f, 4.4f, 85.1f}, {78.2f, 9.f, 88.65f}, 0.f, 22.f, kStraightShear, kGsGales},   // tower on the roof
+    {"FieldLight35", nullptr, "m_sp_wind_walledge", {0, 0, 0}, {75.8f, 4.4f, 85.1f}, {78.2f, 9.f, 88.65f}, 0.f, 22.f, kStraightShear, kGsGales},   // tower on the roof
+    {"FieldLight35", nullptr, "m_sp_wind_Fan", {0, 0, 0}, {75.8f, 4.4f, 85.1f}, {78.2f, 9.f, 88.65f}, 0.f, 22.f, kStraightShear, kGsGales},   // tower on the roof
+    {"FieldLight35", nullptr, "m_sp_wind_wall00", {0, 0, 0}, {75.8f, 3.5f, 87.05f}, {78.2f, 4.4f, 88.75f}, 0.f, 22.f, kStraightShear, kGsGales},   // tower on the roof, foot
+    {"FieldLight35", nullptr, "m_sp_wind_wall00", {0, 0, 0}, {70.8f, -0.1f, 90.42f}, {71.4f, 2.3f, 92.6f}, 0.f, 30.f, kStraightFront, kGsGales, 92.f, 85.4f},   // house front, west corner
+    {"FieldLight35", nullptr, "m_sp_wind_wall00", {0, 0, 0}, {70.8f, -0.1f, 85.2f}, {71.4f, 2.3f, 86.1f}, 0.f, 30.f, kStraightFront, kGsGales, 92.f, 85.4f},   // house back, west corner
+    {"FieldLight35", nullptr, "m_o_grassAalp", {0, 0, 0}, {70.8f, -0.1f, 90.6f}, {71.4f, 0.4f, 92.6f}, 0.f, 30.f, kStraightFront, kGsGales, 92.f, 85.4f},   // house front, west corner
+    {"FieldLight35", nullptr, "m_o_grassAalp", {0, 0, 0}, {70.8f, -0.1f, 85.2f}, {71.4f, 0.4f, 86.1f}, 0.f, 30.f, kStraightFront, kGsGales, 92.f, 85.4f},   // house back, west corner
+    {"FieldLight35", nullptr, "m_sp_wind_wall00", {0, 0, 0}, {67.5f, -0.1f, 85.2f}, {71.4f, 7.f, 91.7f}, 0.f, 19.f, kStraightShear, kGsGales},   // west turret
+    {"FieldLight35", nullptr, "m_sp_wind_wall00", {0, 0, 0}, {79.55f, -0.1f, 86.8f}, {82.8f, 7.f, 90.6f}, 0.f, 27.f, kStraightFront, kGsGales, 90.3f, 87.3f},   // wing on the east
+    {"FieldLight35", nullptr, "m_sp_wind_walledge", {0, 0, 0}, {67.5f, -0.1f, 85.2f}, {71.4f, 7.f, 91.7f}, 0.f, 19.f, kStraightShear, kGsGales},   // west turret
+    {"FieldLight35", nullptr, "m_sp_wind_walledge", {0, 0, 0}, {79.55f, -0.1f, 86.8f}, {82.8f, 7.f, 90.6f}, 0.f, 27.f, kStraightFront, kGsGales, 90.3f, 87.3f},   // wing on the east
+    {"FieldLight35", nullptr, "m_o_grassAalp", {0, 0, 0}, {67.5f, -0.1f, 85.2f}, {71.4f, 0.4f, 91.7f}, 0.f, 19.f, kStraightShear, kGsGales},   // west turret
+    {"FieldLight35", nullptr, "m_o_grassAalp", {0, 0, 0}, {79.55f, -0.1f, 86.8f}, {82.8f, 0.4f, 90.6f}, 0.f, 27.f, kStraightFront, kGsGales, 90.3f, 87.3f},   // wing on the east
+    {"FieldLight35", nullptr, "m_sp_wind_wall00", {0, 0, 0}, {71.4f, 4.88f, 85.2f}, {75.5f, 7.f, 89.f}, -100.f, 1.4475f, kStraightFront, kGsGales, 90.85f, 85.4f},   // battlement (an even shift)
+    {"FieldLight35", nullptr, "m_sp_wind_walledge", {0, 0, 0}, {71.4f, 4.88f, 85.2f}, {75.5f, 7.f, 89.f}, -100.f, 1.4475f, kStraightFront, kGsGales, 90.85f, 85.4f},   // battlement (an even shift)
+    {"FieldLight35", nullptr, "m_sp_wind_wall00", {0, 0, 0}, {76.05f, 2.9f, 88.9f}, {77.95f, 3.1f, 89.1f}, -100.f, 1.2235f, kStraightShear, kGsGales},   // wall behind the door, top (2.2 south)
+    {"FieldLight35", nullptr, "m_sp_wind_wall00", {0, 0, 0}, {67.5f, -0.1f, 85.2f}, {79.55f, 7.f, 92.6f}, 0.f, 30.f, kStraightFront, kGsGales, 92.f, 85.4f},   // house front, arch, windows
+    {"FieldLight35", nullptr, "m_sp_wind_walledge", {0, 0, 0}, {67.5f, -0.1f, 85.2f}, {79.55f, 7.f, 92.6f}, 0.f, 30.f, kStraightFront, kGsGales, 92.f, 85.4f},   // house front, arch, windows
+    {"FieldLight35", nullptr, "m_sp_wind_Fan", {0, 0, 0}, {67.5f, -0.1f, 85.2f}, {79.55f, 7.f, 92.6f}, 0.f, 30.f, kStraightFront, kGsGales, 92.f, 85.4f},   // house front, arch, windows
+    {"FieldLight35", nullptr, "m_o_grassAalp", {0, 0, 0}, {67.5f, -0.1f, 85.2f}, {79.55f, 0.4f, 92.6f}, 0.f, 30.f, kStraightFront, kGsGales, 92.f, 85.4f},   // house front, arch, windows
+    {"FieldLight35", "DoorSwitchWind", nullptr, {0, 0, 0}, {-9.f, -9.f, -9.f}, {9.f, 9.f, 9.f}, 1.f, 40.f, kStraightShear, kGsGales},   // door
+    // Eastern Palace, FieldLight20
+    {"FieldLight20", nullptr, "m_sp_east_pillar_gray", {0, 0, 0}, {75.f, 4.4f, -1.6f}, {79.f, 6.9f, 0.7f}, 4.5f, 32.7f, kStraightShear, kGsPalace},   // lower gate, pillars
+    {"FieldLight20", nullptr, "m_sp_east_tile01", {0, 0, 0}, {74.4f, 3.9f, -1.2f}, {79.6f, 6.51f, 0.3f}, 4.f, 29.f, kStraightShear, kGsPalace},   // lower gate, wall
+    {"FieldLight20", nullptr, "m_sp_east_tile01", {0, 0, 0}, {74.4f, 6.49f, -3.4f}, {79.6f, 7.3f, -0.5f}, 4.5f, 32.7f, kStraightFront, kGsPalace, 0.5f, -2.9f},   // lower gate, lintel
+    {"FieldLight20", nullptr, "m_sp_east_pillar_gray", {0, 0, 0}, {76.9f, 1.4f, -13.2f}, {82.1f, 3.9f, -10.1f}, 1.5f, 32.7f, kStraightShear, kGsPalace},   // upper gate, pillars
+    {"FieldLight20", nullptr, "m_sp_east_tile01", {0, 0, 0}, {76.9f, 3.45f, -13.5f}, {82.1f, 3.51f, -13.3f}, 1.f, 29.f, kStraightShear, kGsPalace},   // upper gate, wall
+    {"FieldLight20", nullptr, "m_sp_east_tile04", {0, 0, 0}, {76.9f, 3.6f, -13.5f}, {82.1f, 3.8f, -13.2f}, 1.f, 27.f, kStraightShear, kGsPalace},   // upper gate, wall
+    {"FieldLight20", nullptr, "m_sp_east_tile01", {0, 0, 0}, {76.9f, 3.45f, -15.1f}, {82.1f, 4.3f, -11.2f}, 1.5f, 32.7f, kStraightFront, kGsPalace, -11.25f, -14.6f},   // upper gate, lintel
+    {"FieldLight20", nullptr, "m_sp_east_pillar", {0, 0, 0}, {71.3f, 4.9f, 4.7f}, {82.7f, 5.9f, 6.3f}, 5.f, 34.f, kStraightFront, kGsPalace, 6.2f, 4.9f},   // stands of the two lamps
+    {"FieldLight20", nullptr, "m_sp_east_tile01", {0, 0, 0}, {71.3f, 5.7f, 4.7f}, {82.7f, 6.1f, 6.f}, 5.f, 34.f, kStraightFront, kGsPalace, 6.2f, 4.9f},   // stands of the two lamps, slab
+    {"FieldLight20", nullptr, "m_sp_east_pillar", {0, 0, 0}, {109.5f, 14.45f, -31.6f}, {125.5f, 17.8f, -26.9f}, 14.5f, 32.7f, kStraightShear, kGsPalace},   // palace front, pillars
+    {"FieldLight20", nullptr, "m_sp_east_statue", {0, 0, 0}, {109.5f, 14.45f, -31.6f}, {125.5f, 17.8f, -26.9f}, 14.5f, 31.f, kStraightShear, kGsPalace},   // palace front, four owls
+    {"FieldLight20", nullptr, "m_sp_east_tile01", {0, 0, 0}, {109.5f, 17.4f, -31.f}, {125.5f, 17.51f, -29.6f}, 14.5f, 31.f, kStraightShear, kGsPalace},   // palace front, wall
+    {"FieldLight20", nullptr, "m_sp_east_tile04", {0, 0, 0}, {109.5f, 17.4f, -31.f}, {125.5f, 17.51f, -29.6f}, 14.5f, 31.f, kStraightShear, kGsPalace},   // palace front, wall
+    {"FieldLight20", nullptr, "m_sp_east_tile01", {0, 0, 0}, {109.5f, 17.4f, -30.5f}, {125.5f, 18.1f, -28.6f}, 14.5f, 31.f, kStraightShear, kGsPalace},   // palace front, lintel
+    {"FieldLight20", "DoorSwitchEast", nullptr, {0, 0, 0}, {-9.f, -9.f, -9.f}, {9.f, 9.f, 9.f}, 0.f, 24.5f, kStraightShear, kGsPalace},   // door
+    {"FieldLight20", nullptr, "m_sp_arch", {0, 0, 0}, {70.f, 0.3f, 19.3f}, {77.f, 3.1f, 27.1f}, 0.45f, 27.f, kStraightFront, kGsPalace, -200.f, -200.f},   // two urn gates
+    // fortune teller's tent (its two stone posts), FieldLight9
+    {"FieldLight9", nullptr, "m_sp_fortune_roof", {0, 0, 0}, {-79.4f, -0.1f, -43.52f}, {-78.2f, 1.75f, -41.9f}, 0.f, 15.f, kStraightShear, kGsTent},   // stone post by the tent
+    {"FieldLight9", nullptr, "m_sp_fortune_roof", {0, 0, 0}, {-75.76f, -0.1f, -43.52f}, {-74.6f, 1.75f, -41.9f}, 0.f, 15.f, kStraightShear, kGsTent},   // stone post by the tent
+    // Tower of Hera, the doorway, FieldLight3
+    {"FieldLight3", nullptr, "m_sp_hera_ent", {0, 0, 0}, {22.f, 22.9f, -128.3f}, {28.f, 25.01f, -125.3f}, 23.f, 17.f, kStraightFront, kGsHera, -125.5f, -127.6f},   // doorway, uprights
+    {"FieldLight3", nullptr, "m_sp_hera_ent", {0, 0, 0}, {22.f, 25.01f, -128.3f}, {28.f, 27.6f, -125.3f}, 23.94f, 30.f, kStraightShear, kGsHera},   // doorway, gable
+    // lion statues, FieldLight33
+    {"FieldLight33", nullptr, "m_o_grassAalp", {0, 0, 0}, {-13.13f, 0.1f, 71.95f}, {-6.87f, 0.4f, 75.1f}, 0.f, 25.f, kStraightShear, kGsStatues},   // grass at the feet of the statues
+    {"FieldLight33", nullptr, "m_o_grassAalp", {0, 0, 0}, {-15.13f, 0.1f, 73.95f}, {-12.87f, 0.4f, 77.1f}, 0.f, 25.f, kStraightShear, kGsStatues},   // grass at the feet of the statues
+    {"FieldLight33", nullptr, "m_o_grassAalp", {0, 0, 0}, {-7.13f, 0.1f, 73.95f}, {-4.87f, 0.4f, 77.1f}, 0.f, 25.f, kStraightShear, kGsStatues},   // grass at the feet of the statues
+    {"FieldLight33", nullptr, "m_o_grassAalp", {0, 0, 0}, {3.87f, 0.1f, 75.95f}, {6.13f, 0.4f, 79.1f}, 0.f, 25.f, kStraightShear, kGsStatues},   // grass at the feet of the statues
+    {"FieldLight33", nullptr, "m_o_grassAalp", {0, 0, 0}, {21.87f, 0.1f, 75.95f}, {24.13f, 0.4f, 79.1f}, 0.f, 25.f, kStraightShear, kGsStatues},   // grass at the feet of the statues
+    {"FieldLight33", nullptr, "m_o_grassAalp", {0, 0, 0}, {7.87f, 0.1f, 77.95f}, {20.13f, 0.4f, 81.1f}, 0.f, 25.f, kStraightShear, kGsStatues},   // grass at the feet of the statues
+    {"FieldLight33", nullptr, "m_o_grassAalp", {0, 0, 0}, {7.87f, 0.1f, 82.95f}, {20.13f, 0.4f, 86.1f}, 0.f, 25.f, kStraightShear, kGsStatues},   // grass at the feet of the statues
+    {"FieldLight33", nullptr, "m_o_grassAalp", {0, 0, 0}, {7.87f, 0.1f, 87.95f}, {20.13f, 0.4f, 91.1f}, 0.f, 25.f, kStraightShear, kGsStatues},   // grass at the feet of the statues
+    {"FieldLight33", nullptr, "m_o_grassAalp", {0, 0, 0}, {3.87f, 0.1f, 89.95f}, {6.13f, 0.4f, 93.1f}, 0.f, 25.f, kStraightShear, kGsStatues},   // grass at the feet of the statues
+    {"FieldLight33", nullptr, "m_o_grassAalp", {0, 0, 0}, {21.87f, 0.1f, 89.95f}, {24.13f, 0.4f, 93.1f}, 0.f, 25.f, kStraightShear, kGsStatues},   // grass at the feet of the statues
+    {"FieldLight33", nullptr, "m_o_grassAalp", {0, 0, 0}, {10.87f, 0.1f, 97.45f}, {13.13f, 0.4f, 100.6f}, 0.f, 25.f, kStraightShear, kGsStatues},   // grass at the feet of the statues
+    {"FieldLight33", nullptr, "m_o_grassAalp", {0, 0, 0}, {16.87f, 0.1f, 97.45f}, {19.13f, 0.4f, 100.6f}, 0.f, 25.f, kStraightShear, kGsStatues},   // grass at the feet of the statues
+    {"FieldLight33", nullptr, "m_o_grassAalp", {0, 0, 0}, {11.87f, 0.1f, 99.45f}, {14.13f, 0.4f, 102.6f}, 0.f, 25.f, kStraightShear, kGsStatues},   // grass at the feet of the statues
+    {"FieldLight33", nullptr, "m_o_grassAalp", {0, 0, 0}, {15.87f, 0.1f, 99.45f}, {18.13f, 0.4f, 102.6f}, 0.f, 25.f, kStraightShear, kGsStatues},   // grass at the feet of the statues
+    {"FieldLight33", nullptr, "m_o_grassAalp", {0, 0, 0}, {13.87f, 0.1f, 100.95f}, {16.13f, 0.4f, 104.1f}, 0.f, 25.f, kStraightShear, kGsStatues},   // grass at the feet of the statues
+    {"FieldLight33", nullptr, "m_o_grassAalp", {0, 0, 0}, {20.07f, -2.9f, 108.7f}, {26.38f, -2.6f, 111.85f}, -3.f, 25.f, kStraightShear, kGsStatues},   // grass at the feet of the statues
+    {"FieldLight33", nullptr, "m_o_grassAalp", {0, 0, 0}, {-12.13f, 0.1f, 114.95f}, {-9.87f, 0.4f, 118.1f}, 0.f, 25.f, kStraightShear, kGsStatues},   // grass at the feet of the statues
+    {"FieldLight33", nullptr, "m_o_grassAalp", {0, 0, 0}, {-6.13f, 0.1f, 114.95f}, {-3.87f, 0.4f, 118.1f}, 0.f, 25.f, kStraightShear, kGsStatues},   // grass at the feet of the statues
+    // lion statues, FieldLight28
+    {"FieldLight28", nullptr, "m_o_grassAalp", {0, 0, 0}, {51.87f, 0.1f, 36.05f}, {57.13f, 0.4f, 39.2f}, 0.f, 25.f, kStraightShear, kGsStatues},   // grass at the feet of the statues
+    {"FieldLight28", nullptr, "m_o_grassAalp", {0, 0, 0}, {44.87f, 0.1f, 41.05f}, {60.13f, 0.4f, 44.2f}, 0.f, 25.f, kStraightShear, kGsStatues},   // grass at the feet of the statues
+    // fortune teller's tent (its two stone posts), FieldLight9
+    {"FieldLight9", nullptr, "m_o_grassAalp", {0, 0, 0}, {-79.48f, 0.1f, -43.67f}, {-78.15f, 0.4f, -41.77f}, 0.f, 15.f, kStraightShear, kGsTent},   // grass at the feet of the posts
+    {"FieldLight9", nullptr, "m_o_grassAalp", {0, 0, 0}, {-75.85f, 0.1f, -43.67f}, {-74.52f, 0.4f, -41.77f}, 0.f, 15.f, kStraightShear, kGsTent},   // grass at the feet of the posts
 };
 std::atomic<int> straight_want{-1};   // -1: not read yet
 std::atomic<unsigned> straight_switches{0};
@@ -171,8 +265,8 @@ unsigned StraightGroups() {
         const char* e = std::getenv("PWR_ALBW_STRAIGHTEN");
         unsigned m = 0;
         if (!e || !*e || !std::strcmp(e, "1") || !std::strcmp(e, "all")) {
-            m = (1u << kGsN) - 1u;   // (1 leaves out "bushes", the tall grass: upright its flat blades look thin; all takes it too)
-            if (!e || std::strcmp(e, "all")) for (int g = 0; g < kGsN; g++) if (!std::strcmp(kGsName[g], "bushes")) m &= ~(1u << g);
+            m = (1u << kGsN) - 1u;   // (1 leaves out "bushes", the tall grass: upright its flat blades look thin, and "hera": its arch leaves a dark gap; all takes them too)
+            if (!e || std::strcmp(e, "all")) m &= ~(1u << kGsBushes | 1u << kGsHera);
         }
         else if (std::strcmp(e, "0")) {
             const std::string list = std::string(",") + e + ",";
@@ -193,9 +287,12 @@ bool StraightArea(const std::string& archive) {
     for (const StraightRule& r : kStraightRules) if (archive == r.archive) return true;
     return false;
 }
-struct StraightBox { int64_t off; std::array<float, 6> was, now; };   // (a cull box: middle and half size; off: from the start of its mesh's vertices in the file)
-struct StraightMesh { std::string name; uint32_t stride = 0; std::vector<uint8_t> was, now, other; bool told = false;   // (other: straight with the other choice of normals)
-                      int group = 0; std::vector<StraightBox> boxes; };
+struct StraightBox { int64_t off; std::array<float, 6> was, now; std::vector<std::array<float, 6>> known; };   // (a cull box: middle and half size; off: from the start of its mesh's vertices in the file)
+// (now: straight by the groups that are on, of those that move this mesh (groups, bit 1 << group); known: straight by any other choice of them, or with the other
+// choice of normals, as a saved state may hold)
+struct StraightMesh { std::string name; uint32_t stride = 0; std::vector<uint8_t> was, now; std::vector<std::vector<uint8_t>> known; bool told = false;
+                      unsigned groups = 0; std::vector<StraightBox> boxes;
+                      std::vector<float> rest; float slope = 0.f, base = 0.f; };   // (DOOR2: a door's bones, their heights in the file's pose; its shear. straighten_api.inc)
 std::vector<StraightMesh> straight_game;    // built once by ReadAreas, then read on the GX thread
 std::atomic<bool> straight_ready{false};
 // kStraightFence: which of a fence mesh's points stay (stays[i] = 1). at: their world places; tri: the triangles, three indices each
@@ -287,7 +384,7 @@ int StraightBytes(std::vector<uint8_t>& raw, const char* archive, const char* ac
             std::vector<int> bone(nv, -1);   // (rigid sub-meshes: their points are in their bone's space)
             // CASTLE2: which of the sub-mesh's bones, per point (the castle doors and the church door: 4 in one). Every other model has been checked
             // with the first one and is kept that way (research/evidence/CASTLE2)
-            const BchAttrib* ba = rules[0]->group == kGsCastle || (rules[0]->actor && !std::strcmp(rules[0]->actor, "DoorChurch")) ? bch_mesh_attr(m, BCH_ATTR_BONE_INDEX) : nullptr;
+            const BchAttrib* ba = rules[0]->group == kGsCastle || rules[0]->group == kGsOuter || (rules[0]->actor && !std::strcmp(rules[0]->actor, "DoorChurch")) ? bch_mesh_attr(m, BCH_ATTR_BONE_INDEX) : nullptr;
             for (int si = 0; si < m->submesh_count; si++) {
                 const BchSubMesh* sm = &m->submeshes[si];
                 if (sm->skinning != 2 || !sm->bone_count || (!ba && sm->bones[0] >= md->bone_count)) continue;
@@ -396,8 +493,14 @@ int StraightBytes(std::vector<uint8_t>& raw, const char* archive, const char* ac
                 }
             if (out && std::memcmp(was.data(), vb, bytes)) {
                 StraightMesh s;
-                s.group = rules[0]->group;
+                for (const StraightRule* r : rules) s.groups |= 1u << r->group;   // (StraightBuild narrows it to those that move points)
                 s.boxes = std::move(boxes);
+                if (ba && rules[0]->actor && m->submesh_count == 1 && m->submeshes[0].skinning == 2)   // DOOR2: one sub-mesh, all its points by one rule
+                    for (int b = 0; b < m->submeshes[0].bone_count && b < 4; b++) {
+                        s.rest.push_back(bones[static_cast<size_t>(std::min<int>(m->submeshes[0].bones[b], md->bone_count - 1)) * 12 + 7]);
+                        s.slope = std::tan(rules[0]->degrees * 0.01745329252f);
+                        s.base = rules[0]->base;
+                    }
                 s.name = std::string(actor ? actor : archive) + " " + (material ? material : "?");
                 s.stride = m->stride;
                 s.was = std::move(was);
@@ -425,19 +528,48 @@ void StraightBuild(const std::vector<Area>& list) {
             if (a.archive != r.archive || !done.insert(r.actor ? r.actor : "").second) continue;
             const auto f = files.find(SarcHash(r.actor ? std::string("World/Actor/") + r.actor + ".bch" : "World/MapActor/" + a.model + ".bch", key));
             if (f == files.end()) { std::fprintf(stderr, "albw: straighten: %s: no model %s in its archive\n", a.archive.c_str(), r.actor ? r.actor : a.model.c_str()); continue; }
-            std::vector<uint8_t> one(arc.begin() + f->second.first, arc.begin() + f->second.second), two = one;
-            std::vector<StraightMesh> got, alt;
-            // (every group, whatever is on: a saved state may hold a straight one that has to be put back)
-            const int moved = StraightBytes(one, r.archive, r.actor, a.x, a.z, StraightNormals(), &got, ~0u);
-            StraightBytes(two, r.archive, r.actor, a.x, a.z, !StraightNormals(), &alt, ~0u);
-            size_t boxes = 0;
-            for (const StraightMesh& s : got) boxes += s.boxes.size();
-            std::fprintf(stderr, "albw: straighten: %s %s: %d points to move in %zu meshes, %zu cull boxes widened (normals %s)\n", a.archive.c_str(), r.actor ? r.actor : "terrain", moved, got.size(), boxes,
-                         StraightNormals() ? "sheared" : "as authored");
-            for (size_t k = 0; k < got.size(); k++) {
-                if (k < alt.size()) got[k].other = std::move(alt[k].now);
-                straight_game.push_back(std::move(got[k]));
+            const std::vector<uint8_t> file(arc.begin() + f->second.first, arc.begin() + f->second.second);
+            // every group and every choice of them, whatever is on: a saved state may hold any of them, and it has to be put back or made what is on.
+            // (A mesh can be moved by two groups, as the castle's outer wall and courtyard wall are one: castle, outer)
+            unsigned present = 0;
+            for (const StraightRule& q : kStraightRules)
+                if (a.archive == q.archive && (r.actor ? q.actor && !std::strcmp(q.actor, r.actor) : !q.actor)) present |= 1u << q.group;
+            struct Choice { unsigned set; bool normals; StraightMesh s; };
+            std::vector<std::vector<Choice>> meshes;
+            int moved = 0;
+            for (unsigned set = present; set; set = (set - 1) & present)
+                for (const bool normals : {StraightNormals(), !StraightNormals()}) {
+                    std::vector<uint8_t> one = file;
+                    std::vector<StraightMesh> got;
+                    const int n = StraightBytes(one, r.archive, r.actor, a.x, a.z, normals, &got, set);
+                    if (set == present && normals == StraightNormals()) moved = n;
+                    for (StraightMesh& s : got) {
+                        auto m = std::find_if(meshes.begin(), meshes.end(), [&](const std::vector<Choice>& c) { return c[0].s.stride == s.stride && c[0].s.was == s.was; });
+                        if (m == meshes.end()) m = meshes.insert(meshes.end(), std::vector<Choice>());
+                        m->push_back({set, normals, std::move(s)});
+                    }
+                }
+            size_t boxes = 0, count = 0;
+            for (std::vector<Choice>& m : meshes) {
+                unsigned mine = 0;   // the groups that move it: those that do so alone
+                for (const Choice& c : m) if (!(c.set & (c.set - 1u))) mine |= c.set;
+                const unsigned pick = StraightGroups() & mine ? StraightGroups() & mine : mine;
+                const auto is = std::find_if(m.begin(), m.end(), [&](const Choice& c) { return c.set == pick && c.normals == StraightNormals(); });
+                if (is == m.end()) continue;
+                StraightMesh s = is->s;
+                s.groups = mine;
+                for (const Choice& c : m) {
+                    if (c.s.now != s.now && std::find(s.known.begin(), s.known.end(), c.s.now) == s.known.end()) s.known.push_back(c.s.now);
+                    for (StraightBox& b : s.boxes)
+                        for (const StraightBox& o : c.s.boxes)
+                            if (o.off == b.off && o.now != b.now && o.now != b.was && std::find(b.known.begin(), b.known.end(), o.now) == b.known.end()) b.known.push_back(o.now);
+                }
+                boxes += s.boxes.size();
+                count++;
+                straight_game.push_back(std::move(s));
             }
+            std::fprintf(stderr, "albw: straighten: %s %s: %d points to move in %zu meshes, %zu cull boxes widened (normals %s)\n", a.archive.c_str(), r.actor ? r.actor : "terrain", moved, count, boxes,
+                         StraightNormals() ? "sheared" : "as authored");
         }
     }
     straight_ready = !straight_game.empty();

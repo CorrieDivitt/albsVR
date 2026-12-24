@@ -179,9 +179,17 @@ static int dequeue(Src *s, int cont) {
     return 1;
 }
 
+/* PWR_DSP_SRCLOG=1 (a test): the updates that start or change a source, and those that went missing */
+static int src_log = -1; static uint16_t tick_c0, tick_c1; static int tick_reg;
+static int coef_zero(uint32_t a) { for (uint32_t k = 0; k < 32; k += 4) if (rd32(a + k)) return 0; return 1; }
 static void src_parse(Src *s, uint32_t c, uint32_t coef) {
     uint32_t dirty = rd32(c);
     if (!dirty) return;
+    if (src_log > 0 && (dirty & (1u << 29 | 1u << 2 | 1u << 30 | 3u)))
+        fprintf(stderr, "srclog: frame %u src %d region %d (app %u/%u) dirty %08x%s%s%s format %u new coefs %s (here %d %d, other region %s), had %s, enabled %d->%d sync %u\n",
+                frame, (int)(s - src), tick_reg, tick_c0, tick_c1, dirty, dirty & (1u << 29) ? " RESET" : "", dirty & (1u << 2) ? " COEF" : "", dirty & (1u << 30) ? " BUFFER" : "",
+                (rd16(c + 0xB4) >> 2) & 3, coef_zero(coef) ? "ZERO" : "ok", (int16_t)rd16(coef), (int16_t)rd16(coef + 2), coef_zero(coef ^ 0x60000u) ? "ZERO" : "ok",
+                (s->coef[0] | s->coef[1] | s->coef[2] | s->coef[3]) ? "some" : "none", s->enabled, dirty & (1u << 16) ? g_mem[c + 0xA0] : s->enabled, rd16(c + 0xA2));
     if (dirty & (1u << 29)) { memset(s, 0, sizeof *s); s->rate = 1.0f; s->stereo = 1; dry_debt[s - src] = 0; }
     if (dirty & (1u << 4)) s->nq = 0;
     if (dirty & (1u << 16)) s->enabled = g_mem[c + 0xA0] != 0;
@@ -228,9 +236,11 @@ static void src_parse(Src *s, uint32_t c, uint32_t coef) {
         }
         wr16(c + 0x4A, 0);
     }
+    if (src_log > 0) { const uint32_t now = rd32(c); if (now != dirty) fprintf(stderr, "srclog: frame %u src %d RACE dirty %08x became %08x while read\n", frame, (int)(s - src), dirty, now); }
     wr32(c, 0);                          /* the DSP clears the dirty flags it handled */
 }
 
+static unsigned n_commits;
 static int32_t mixq[3][160][4];          /* this tick's intermediate mixes (main, aux A, aux B), 4 channels each */
 
 static int biquad(Filt *f, int c, int x) {
@@ -519,21 +529,7 @@ void dsp_stats(void) {
     if (adev) fprintf(stderr, "pwr: audio ring fill %u frames, underruns %u, dropped %u in %u skips; the output %u ms short in all\n", rhead - rtail, a_underruns, a_dropped, a_skips, (unsigned)(a_short / 32.728));
 }
 
-/* host tick, called every 160 / 32728 s by the audio thread (below) */
-static void dsp_tick(void) {
-    pthread_mutex_lock(&D);
-    if (dsp_dbg < 0) dsp_dbg = getenv("PWR_DSP_TRACE") != NULL;
-    /* The DSP runs in real time whatever the guest does: sources keep playing and the mix keeps coming. Only the frame interrupt is paced:
-     * the guest's audio threads run slower than the 200 Hz clock at times (single run token, heavy scenes), and a message queue between
-     * them overflows when frames are signaled faster than they are picked up, so an interrupt is raised only when the previous one
-     * has been taken (PWR_DSP_NOPACE=1: always). The "buffer finished" flag stays set until an interrupt has carried it. */
-    static int nopace = -1; if (nopace < 0) nopace = getenv("PWR_DSP_NOPACE") != NULL;
-    int notify = nopace || !pipe_irq[2] || !pipe_irq[2]->signaled;
-    if (running) {
-        uint16_t c0 = (uint16_t)rd16(DSP_REGION0 + CNT_OFF), c1 = (uint16_t)rd16(DSP_REGION1 + CNT_OFF);
-        int cur = (c0 == 0xFFFF && c1 != 0xFFFE) ? 1 : (c1 == 0xFFFF && c0 != 0xFFFE) ? 0 : (c0 > c1 ? 0 : 1);
-        uint32_t rd = cur ? DSP_REGION1 : DSP_REGION0, wr = cur ? DSP_REGION0 : DSP_REGION1;
-        static int nosrc = -1; if (nosrc < 0) nosrc = getenv("PWR_DSP_NOSRC") != NULL;   /* A/B: statuses stay all zero */
+static void mixer_parse(uint32_t rd) {
         /* DSP configuration: master volume (bit 16), aux return volumes (24/25), aux bus enables (8/9). An enabled aux bus hands its mix to
          * the application through the intermediate-mix area (written to the other region, read back from this one next frame, where the
          * application may have processed it); on a disabled one the DSP's own effects run (fx_run). Not done: surround/mono output */
@@ -560,11 +556,91 @@ static void dsp_tick(void) {
                   for (uint32_t w = 4; w < 0xBC; w += 2) fprintf(stderr, "%s%04x", w == 0x2C || w == 0x40 || w == 0x54 || w == 0x88 ? " | " : " ", (unsigned)rd16(dc + w) & 0xFFFFu);
                   fputc('\n', stderr); } }
           wr32(dc, 0); }
+}
+
+/* The application's updates, read as it finishes each of its frames (2026-12-24). It writes the two regions in turn, marks
+ * what is new in them, sets the region's frame counter and signals the DSP's semaphore event. Here its sound thread can be
+ * late and then finish two frames between two ticks; a tick reads the newest region only, so the older one's marks stayed
+ * unread until some later tick, after newer ones of the other region. A source's reset (region A) then came after its next
+ * sound's ADPCM coefficients (region B) and cleared them: that sound, started later without sending them again (the streams:
+ * the music), was decoded with zeros, tinny and crackling to its end. So each region is read once, in order, at that signal
+ * (kernel.c, SignalEvent), on the application's own thread: nothing of the game writes meanwhile, and no mark is lost.
+ * PWR_DSP_COMMIT=0: as before (the ticks read them). */
+static int committed;                    /* the application's frames are read at its signal (0: none seen since the start or a state's load) */
+static int newest_region(void) {
+    const uint16_t c0 = (uint16_t)rd16(DSP_REGION0 + CNT_OFF), c1 = (uint16_t)rd16(DSP_REGION1 + CNT_OFF);
+    return (c0 == 0xFFFF && c1 != 0xFFFE) ? 1 : (c1 == 0xFFFF && c0 != 0xFFFE) ? 0 : (c0 > c1 ? 0 : 1);
+}
+static void sources_parse(uint32_t rd) {
+    for (int i = 0; i < N_SRC; i++) {
+        if (!src[i].rate) src[i].rate = 1.0f;
+        src_parse(&src[i], rd + CFG_OFF + 192u * (uint32_t)i, rd + COEF_OFF + 32u * (uint32_t)i);
+    }
+}
+void dsp_app_signal(const KObject *o) {  /* a guest thread signals an event (not under the kernel's lock: D comes before it) */
+    if (!o || o != sem_event) return;
+    static int on = -1; if (on < 0) { const char *e = getenv("PWR_DSP_COMMIT"); on = !(e && e[0] == '0') && !getenv("PWR_DSP_NOSRC"); }
+    if (!on) return;
+    pthread_mutex_lock(&D);
+    if (running) {
+        const int cur = newest_region();
+        /* (first after the start or a state: what the other region still holds is older) */
+        if (!committed) { fprintf(stderr, "dsp: the game's sound updates are read as it finishes them (PWR_DSP_COMMIT=0: by the clock)\n");
+                          mixer_parse(cur ? DSP_REGION0 : DSP_REGION1); sources_parse(cur ? DSP_REGION0 : DSP_REGION1); }
+        committed = 1; n_commits++; tick_reg = cur;
+        mixer_parse(cur ? DSP_REGION1 : DSP_REGION0); sources_parse(cur ? DSP_REGION1 : DSP_REGION0);
+    }
+    pthread_mutex_unlock(&D);
+}
+/* PWR_DSP_TEST_HOLD=<region>:<ticks> (a test): the ticks meet that region's updates that much later, as when the game's
+   sound thread finishes its frames in pairs and the clock always comes after the other region's */
+static int test_held(int cur) {
+    static int reg = -2, n, held; if (reg == -2) { const char *e = getenv("PWR_DSP_TEST_HOLD"); reg = -1; if (e && sscanf(e, "%d:%d", &reg, &n) != 2) reg = -1; }
+    if (reg < 0 || cur != reg) return 0;
+    if (held < n) { held++; return 1; }
+    held = 0; return 0;
+}
+
+/* host tick, called every 160 / 32728 s by the audio thread (below) */
+static void dsp_tick(void) {
+    pthread_mutex_lock(&D);
+    if (dsp_dbg < 0) dsp_dbg = getenv("PWR_DSP_TRACE") != NULL;
+    /* The DSP runs in real time whatever the guest does: sources keep playing and the mix keeps coming. Only the frame interrupt is paced:
+     * the guest's audio threads run slower than the 200 Hz clock at times (single run token, heavy scenes), and a message queue between
+     * them overflows when frames are signaled faster than they are picked up, so an interrupt is raised only when the previous one
+     * has been taken (PWR_DSP_NOPACE=1: always). The "buffer finished" flag stays set until an interrupt has carried it. */
+    static int nopace = -1; if (nopace < 0) nopace = getenv("PWR_DSP_NOPACE") != NULL;
+    int notify = nopace || !pipe_irq[2] || !pipe_irq[2]->signaled;
+    if (running) {
+        uint16_t c0 = (uint16_t)rd16(DSP_REGION0 + CNT_OFF), c1 = (uint16_t)rd16(DSP_REGION1 + CNT_OFF);
+        int cur = newest_region();
+        uint32_t rd = cur ? DSP_REGION1 : DSP_REGION0, wr = cur ? DSP_REGION0 : DSP_REGION1;
+        static int nosrc = -1; if (nosrc < 0) nosrc = getenv("PWR_DSP_NOSRC") != NULL;   /* A/B: statuses stay all zero */
+        if (src_log < 0) src_log = getenv("PWR_DSP_SRCLOG") != NULL;
+        if (src_log > 0) {
+            static uint16_t last; static int have; static unsigned lost, slow; const uint16_t now = cur ? c1 : c0;
+            tick_c0 = c0; tick_c1 = c1; tick_reg = cur;
+            if (have && (uint16_t)(now - last) >= 2) {
+                lost++; char b[600]; int n = 0; b[0] = 0;
+                for (int i = 0; i < N_SRC; i++) { const uint32_t d = rd32(wr + CFG_OFF + 192u * (uint32_t)i); if (d && n < 560) n += snprintf(b + n, sizeof b - (size_t)n, " %d:%08x", i, d); }
+                fprintf(stderr, "srclog: frame %u SKIPPED %d app frames (%u -> %u), unread in the other region:%s\n", frame, (uint16_t)(now - last) - 1, last, now, b);
+            } else if (have && now == last) slow++;
+            last = now; have = 1;
+            if (frame % 1024 == 0) {
+                fprintf(stderr, "srclog: t %.2f frame %u wav %u app %u: %u skips, %u ticks with nothing new, %u read at the signal; playing:", albw_test_clock(0), frame, wav_frames, now, lost, slow, n_commits);
+                for (int i = 0; i < N_SRC; i++) if (src[i].enabled) { int z = 1; for (int k = 0; k < 16; k++) z &= !src[i].coef[k];
+                    fprintf(stderr, " %d(f%d %.2f%s)", i, src[i].fmt, src[i].rate, src[i].fmt == 2 && z ? " NO COEFS" : ""); }
+                fputc('\n', stderr);
+            }
+        }
+        float *vol = dsp_vol; int *aux_on = dsp_aux_on;
+        const int by_tick = !committed && !test_held(cur);   /* (no commit seen yet: read them here) */
+        if (by_tick) mixer_parse(rd);
         audio_open(); memset(mixq, 0, sizeof mixq);
         for (int i = 0; i < N_SRC && !nosrc; i++) {
             Src *s = &src[i];
             if (!s->rate) s->rate = 1.0f;
-            src_parse(s, rd + CFG_OFF + 192u * (uint32_t)i, rd + COEF_OFF + 32u * (uint32_t)i);
+            if (by_tick) src_parse(s, rd + CFG_OFF + 192u * (uint32_t)i, rd + COEF_OFF + 32u * (uint32_t)i);
             /* PWR_DSP_LAG=<source>@<s>:<frames> (a test): that source stands still that many frames from that time on the
                test clock, as if fed late: one channel of a stream behind the other (albw/sound_fixes.cpp) */
             static int lag_src = -2; static double lag_at; static unsigned lag_n;
@@ -574,7 +650,14 @@ static void dsp_tick(void) {
                 static int told; if (!told++) fprintf(stderr, "dsp: PWR_DSP_LAG: source %d stands still from frame %u\n", i, frame);
                 lag_n--;
             } else
-            if (s->enabled) src_frame(s);
+            if (s->enabled) {
+                src_frame(s);
+                if (src_log > 0) {   /* and an ADPCM sound decoded without coefficients */
+                    static uint8_t bad[N_SRC]; int z = s->fmt == 2 && s->have_cur && s->cur.fmt == 2; for (int k = 0; k < 16 && z; k++) z = !s->coef[k];
+                    if (z != bad[i]) { bad[i] = (uint8_t)z; fprintf(stderr, "srclog: frame %u src %d %s sync %u rate %.3f, unread marks %08x %08x\n", frame, i, z ? "NOISE STARTS (no coefficients)" : "noise ends",
+                                                                    s->sync, s->rate, rd32(DSP_REGION0 + CFG_OFF + 192u * (uint32_t)i), rd32(DSP_REGION1 + CFG_OFF + 192u * (uint32_t)i)); }
+                }
+            }
             else for (int m = 0; m < 3; m++) { s->ramp[m] = 0; memcpy(s->gstart[m], s->gain[m], 16); }
             {   /* PWR_DSP_DC=1 (a test): each second, the sources whose samples sat far from zero on average */
                 static int dc = -1; if (dc < 0) dc = getenv("PWR_DSP_DC") != NULL;
@@ -703,6 +786,7 @@ void dsp_state_load(SRd *r) {
         for (int i = 0; i < 2; i++) if (memcmp(was[i], fx_cfg[i], sizeof was[i])) { fx_set_delay(&fx[i], fx_cfg[i]); fx_set_reverb(&fx[i], fx_cfg[i] + 10); }
     } else memset(filt, 0, sizeof filt);
     fx_quiet();
+    committed = 0;
     memset(upd_sent, 0, sizeof upd_sent); memset(dry_debt, 0, sizeof dry_debt);
     rtail = rhead;   /* what was queued for the speakers belongs to the other timeline */
 }

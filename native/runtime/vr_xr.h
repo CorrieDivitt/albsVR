@@ -61,5 +61,6 @@ void vr_xr_pic_skip(int reason);   /* count a skipped frame (VR_SKIP_*) */
 int vr_xr_pic_acquire(uint32_t w, uint32_t h, VkImage out[2]);
 /* PWR_ALBW_VR_CAPTURE (a test, off unless set): 1 when the pair just copied is to be read back too (its capture number, its number in the capture, its pose label, the folder) */
 int vr_xr_capture_begin(uint32_t *idx, uint32_t *serial, uint32_t *label, const char **dir, uint32_t *count);
+int vr_xr_lower_acquire(uint32_t w, uint32_t h, VkImage *out); void vr_xr_lower_release(void); void vr_xr_lower_show(int on, uint32_t uh, const float size[2], const float pos[3], const float q[4]);   /* LOWER1 */
 void vr_xr_pic_release(void);  /* after the vkQueueSubmit that recorded the copies and the fence wait: xrReleaseSwapchainImage for each image */
 #endif

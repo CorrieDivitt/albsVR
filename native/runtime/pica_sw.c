@@ -2838,6 +2838,7 @@ void pica_sw_draw(int indexed) {
     if (indexed && !imm_active && topo != 1 && topo != 2) {   /* TREEFILL (albw/tree_fill_api.inc; nothing unless PWR_ALBW_TREE_SKIP=1) */
         extern uint32_t albw_tree_skip(uint32_t *idx, uint32_t n, uint32_t vb, uint32_t stride);
         n = albw_tree_skip(idx, n, vtx_va(R(0x203)), R(0x205) >> 16 & 0xff);
+        { extern uint32_t albw_room_open(uint32_t *idx, uint32_t n, uint32_t vb, uint32_t stride); n = albw_room_open(idx, n, vtx_va(R(0x203)), R(0x205) >> 16 & 0xff); }   /* ROOMWALL (albw/room_open.inc) */
         { extern void albw_wall_see(uint32_t vb, uint32_t stride); albw_wall_see(vtx_va(R(0x203)), R(0x205) >> 16 & 0xff); }   /* WALLEND (albw/wall_end_api.inc) */
         { extern void albw_straight_see(uint32_t vb, uint32_t stride); albw_straight_see(vtx_va(R(0x203)), R(0x205) >> 16 & 0xff); }   /* STRAIGHT2 (albw/straighten_api.inc) */
         if (!n) return;

@@ -1357,6 +1357,11 @@ static void svc_body(CPU *c, uint32_t num, uint32_t pc) {
     case 0x17: { KObject *o = k_alloc(KO_EVENT); o->reset_type = (int)c->r[1];
         k_lock(); c->r[1] = k_new_handle(o); pthread_mutex_unlock(&K); c->r[0] = RES_OK; return; }
     case 0x18: case 0x19: { /* SignalEvent / ClearEvent */
+        if (num == 0x18) {   /* the DSP's semaphore event: the game finished a sound frame (dsp.c) */
+            extern void dsp_app_signal(const KObject *o);
+            k_lock(); KObject *d = k_obj(c->r[0]); pthread_mutex_unlock(&K);
+            dsp_app_signal(d);
+        }
         k_lock(); KObject *o = k_obj(c->r[0]);
         if (o) o->signaled = num == 0x18;
         if (o && num == 0x18) wake_obj(o);

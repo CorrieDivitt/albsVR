@@ -1993,7 +1993,7 @@ static void next_layout(void) {
     fprintf(stderr, "pwr: layout %s\n", layout_names[opt_layout]);
 }
 
-extern int albw_capture_pending(void); extern int albw_capture_eye_take(unsigned *n, unsigned *k, char *dir, size_t dn); extern void albw_capture_request(void); extern int albw_capture_enabled(void); extern int albw_vr2_tilt_reset_request(void);   /* albw/capture.cpp */
+extern int albw_capture_pending(void); extern int albw_capture_eye_take(unsigned *n, unsigned *k, char *dir, size_t dn); extern void albw_capture_request(void); extern int albw_capture_enabled(void); extern int albw_vr2_tilt_reset_request(int down);   /* albw/capture.cpp */
 /* hotkeys (never passed to the game): F11 / Alt+Enter fullscreen, F9 next layout. Returns 1 when the key was a hotkey. */
 static int hotkey(const SDL_KeyboardEvent *k) {
     if (k->type != SDL_KEYDOWN || k->repeat) return k->keysym.sym == SDLK_F11 || k->keysym.sym == SDLK_F9 || k->keysym.sym == SDLK_F5 || k->keysym.sym == SDLK_F8 || (k->keysym.sym == SDLK_RETURN && (k->keysym.mod & KMOD_ALT));
@@ -2238,6 +2238,83 @@ static int xr_pic_frame(const ScreenSource *top, const Img *l, const Img *r) {
     xr_pic_copy(l, out[0]); xr_pic_copy(r, out[1]);
     { uint32_t ci, cs, cl, cn = 8; const char *cd; if (vr_xr_capture_begin(&ci, &cs, &cl, &cd, &cn)) xr_cap_record(ci, cs, cl, cd, cn, l->w, l->h, out); }   /* (PWR_ALBW_VR_CAPTURE) */
     return 1;
+}
+
+/* LOWER1, PWR_ALBW_VR_LOWER=1|0|2 (default 1 in VR: the title and the file menu; 2: always; 0: off): the touch screen's picture on a panel in the headset, one OpenXR
+   quad layer (vr_xr.c); without a headset (FAKEPOSE) drawn into the eye pictures where that layer would be for a level head. At the title card only its "Press A" (a
+   128x40 piece) under the card; from the file list on the whole screen in the card's place; while the name box (overlay.cpp) is up, that box alone on a backing that
+   covers the game's HUD panel (its "type on the Touch Screen" card). Anything that fails drops the panel and logs it; the game and the eye pictures go on. */
+#define LOW_W 1280
+#define LOW_H 960
+#define LOW_NAME_H 768   /* the backing's rows: the HUD panel's 400:240 */
+int video_vr_lower(void) {
+    static int cfg, mode;
+    if (!cfg && vr_xr_stage() >= 2) {
+        cfg = 1; const char *e = getenv("PWR_ALBW_VR_LOWER"); mode = e && *e ? atoi(e) : 1; if (mode < 0 || mode > 2) mode = 1;
+        fprintf(stderr, "vr lower: %s (PWR_ALBW_VR_LOWER=1|0|2)\n", mode == 0 ? "off" : mode == 1 ? "on at the title and the file menu" : "on always");
+    }
+    return mode;
+}
+extern int albw_vr_title_state(void), albw_vr_title_live(void), albw_vr_title_card(float *, float *, float *), albw_name_box_rect(float r[4]);
+extern int albw_vr2_lower_place(float, float, float, float, float rect[2][4], float pos[3], float q[4]);
+extern void pica_vk_vr_hud(float *, float *, float *);
+extern float pica_fade(void);
+int video_vr_lower_wanted(void) { const int m = video_vr_lower(); return m == 2 || (m == 1 && albw_vr_title_live()); }
+static Img low_img;
+/* 1: low_img holds this frame's panel (its first *uh rows). sb: the touch screen at the internal resolution, or NULL */
+static int lower_frame(const ScreenSource *bs, const Img *sb, uint32_t *uh, float size[2], float rect[2][4], float pos[3], float q[4]) {
+    static int was = -9, dead; float box[4] = { 0, 0, 0, 0 };
+    if (dead) return 0;
+    const int name = albw_name_box_rect(box) && ui_layer.img && box[2] > 1 && box[3] > 1, st = albw_vr_title_state(), mode = video_vr_lower();
+    int show = name ? 3 : st == 2 ? 1 : st > 2 ? 2 : mode == 2 ? 4 : 0;
+    if (show && !name && pica_fade() > 0.5f) show = 0;   /* (the game's own fade to black: the panel goes with it) */
+    const Img *src = NULL;
+    if (show && !name) {
+        src = sb;
+        if (!src && bs->valid) src = video_bottom_shown() ? &tex_bot : hi_screen(1, bs, BOT_W);
+        if (!src) { static int told; if (!told++) fprintf(stderr, "vr lower: no picture of the lower screen yet: no panel meanwhile\n"); return 0; }
+    }
+    if (show != was) { fprintf(stderr, "vr lower: panel %s (title state %d, lower screen %ux%u)\n", show == 0 ? "off" : show == 1 ? "Press A" : show == 2 ? "files" : show == 3 ? "name box" : "always", st, src ? src->w : 0, src ? src->h : 0); was = show; }
+    if (!show) return 0;
+    if (!low_img.img && img_make(&low_img, LOW_W, LOW_H, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+        fprintf(stderr, "vr lower: FAILED to make the panel's image: no panel, the rest goes on\n"); dead = 1; return 0;
+    }
+    /* the places: the list 1.6 m wide 9 deg up at 3 m (clear of the file-info strip below it and of the map); Press A under the card; both move with a lifted card */
+    float cd = 3.f, cw = 3.2f, cdn = -5.f; const int card = albw_vr_title_card(&cd, &cw, &cdn);
+    const float lift = card ? cdn + 5.f : 0.f;
+    float dist = 3.f, width = 1.6f, down = -9.f + lift;
+    *uh = LOW_H;
+    if (show == 1) { *uh = 400; width = .6f; down = 13.3f + lift; }
+    if (show == 3) {
+        pica_vk_vr_hud(&cd, &cw, &cdn); albw_vr_title_card(&cd, &cw, &cdn);   /* the HUD panel's own place, or the title's */
+        *uh = LOW_NAME_H; dist = cd; width = cw * 1.03f; down = cdn;
+    }
+    size[0] = width; size[1] = width * (float)*uh / LOW_W;
+    if (!albw_vr2_lower_place(dist, size[0], size[1], down, rect, pos, q)) return 0;
+    begin_pass(&low_img, VK_ATTACHMENT_LOAD_OP_CLEAR);
+    if (name) {
+        const VkClearAttachment ca = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0, .clearValue.color.float32 = { .10f, .055f, .035f, 1.f } };
+        const VkClearRect cr = { { { 0, 0 }, { LOW_W, LOW_H } }, 0, 1 };
+        vkCmdClearAttachments(cmdbuf, 1, &ca, 1, &cr);
+        const float bw = LOW_W * .7f, k = bw / box[2], bh = box[3] * k, x = (LOW_W - bw) * .5f, y = (LOW_NAME_H - bh) * .5f;
+        const VkRect2D sc = { { (int)x, y > 0 ? (int)y : 0 }, { (uint32_t)bw, (uint32_t)bh } }; vkCmdSetScissor(cmdbuf, 0, 1, &sc);
+        gpu_quad(pipe_rgba, &ui_layer, (Rect){ x - box[0] * k, y - box[1] * k, (float)ui_layer.w * k, (float)ui_layer.h * k, 1 }, LOW_W, LOW_H, 1, 1, NULL);
+    } else gpu_quad(pipe_rgba, src, show == 1 ? (Rect){ -96 * 10.f, -100 * 10.f, 3200, 2400, 1 } : (Rect){ 0, 0, LOW_W, LOW_H, 1 }, LOW_W, LOW_H, 1, 0, NULL);
+    end_pass();
+    barrier_img(low_img.img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    return 1;
+}
+static void lower_preview(const Img *eye, const float r[4], uint32_t uh) {
+    const float W = (float)eye->w, H = (float)eye->h;
+    const Rect to = { r[0] * W, r[1] * H, r[2] * W, r[3] * H * LOW_H / (float)uh, 1 };
+    const int x0 = to.x > 0 ? (int)to.x : 0, y0 = to.y > 0 ? (int)to.y : 0, x1 = to.x + to.w < W ? (int)(to.x + to.w) : (int)W, y1 = to.y + r[3] * H < H ? (int)(to.y + r[3] * H) : (int)H;
+    if (x1 <= x0 || y1 <= y0) return;
+    barrier_img(eye->img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    begin_pass_view(eye->view, eye->fmt, (VkExtent2D){ eye->w, eye->h }, VK_ATTACHMENT_LOAD_OP_LOAD, 1);
+    const VkRect2D sc = { { x0, y0 }, { (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) } }; vkCmdSetScissor(cmdbuf, 0, 1, &sc);
+    gpu_quad(pipe_rgba, &low_img, to, W, H, 1, 0, NULL);
+    end_pass();
+    barrier_img(eye->img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
 }
 
 /* Samus Returns: copies of the bottom screen for the compositor's quads that show it as it was (AlbwQuad.source), at
@@ -2925,7 +3002,7 @@ int video_frame(void) {
             }
             if (e.cbutton.button == SDL_CONTROLLER_BUTTON_LEFTSTICK && albw_capture_enabled()) {   /* INPUT1 PWR_ALBW_CAPTURE=1: the left stick's click (L3) is "capture this frame", before its ZR touch binding (the touch stays on the C key meanwhile); with it off L3 is as before */
                 if (e.type == SDL_CONTROLLERBUTTONDOWN) albw_capture_request(); break; }
-            if (e.cbutton.button == SDL_CONTROLLER_BUTTON_RIGHTSTICK && input_pad_control_now(e.cbutton.button) < 0 && albw_vr2_tilt_reset_request()) {   /* INPUT1: with the VR stick tilt on, R3 resets the view tilt (vr_camera.cpp StickTilt); off: fast-forward as before */
+            if (e.cbutton.button == SDL_CONTROLLER_BUTTON_RIGHTSTICK && input_pad_control_now(e.cbutton.button) < 0 && albw_vr2_tilt_reset_request(e.type == SDL_CONTROLLERBUTTONDOWN)) {   /* INPUT1: with the VR stick tilt on, R3 resets the view tilt (vr_camera.cpp StickTilt); off: fast-forward as before */
                 break; }
             if (e.cbutton.button == SDL_CONTROLLER_BUTTON_RIGHTSTICK && input_pad_control_now(e.cbutton.button) < 0) {
                 ff_pad = e.type == SDL_CONTROLLERBUTTONDOWN; break; }   /* fast-forward (video_fast_forward) */
@@ -3227,6 +3304,7 @@ int video_frame(void) {
     static uint32_t frame_mark; frame_mark++;
     vk_mark(cmdbuf, VKM_FRAME, frame_mark);   /* (vk_diag.h: where the GPU was, if it is lost) */
     int xr_eye_cap = 0;   /* PWR_TEST_SHOTS in FAKEPOSE: the eyes' copies recorded, handed to the writer after the fence */
+    int xr_low = 0;   /* LOWER1: the panel's swapchain image acquired, its copy recorded */
     int xr_pic = 0;   /* PWR_ALBW_VR: swapchain images acquired for this frame, their copies recorded */
     if (gpu_ok && vk_hw) pica_vk_scan_lock(1);   /* until submitted: a 3D resolution change must not free a scan-out image in use */
     if (gpu_ok) {
@@ -3250,6 +3328,14 @@ int video_frame(void) {
         if (stereo_mode && top.right) { ScreenSource r = top; r.addr = top.right; sr = hi_screen(2, &r, TOP_W); }
         if (vr_xr_pic_enabled()) xr_pic = xr_pic_frame(&top, st, stereo_mode && top.right ? sr : NULL);   /* before the stand-ins below: only real per-eye images */
         else if (vr_xr_live() && vr_xr_fake() && stereo_mode && top.right) vr_xr_label_pair(top.addr, top.right);   /* PWR_ALBW_VR_FAKEPOSE: no swapchains; the pair's labels are checked and counted all the same */
+        if (video_vr_lower()) {   /* LOWER1 */
+            uint32_t uh = 0; float size[2] = { 0, 0 }, rc[2][4], pos[3] = { 0, 0, 0 }, q[4] = { 0, 0, 0, 1 }; const int on = lower_frame(&bottom, sb, &uh, size, rc, pos, q);
+            if (!on) vr_xr_lower_show(0, 0, size, pos, q);
+            else if (xr_pic) {
+                VkImage o;
+                if (!vr_xr_lower_acquire(LOW_W, LOW_H, &o)) { xr_pic_copy(&low_img, o); xr_low = 1; vr_xr_lower_show(1, uh, size, pos, q); }
+            } else if (vr_xr_fake() && st && sr) { lower_preview(st, rc[0], uh); lower_preview(sr, rc[1], uh); }
+        }
         if (test_shots_on() && vr_xr_fake() && !xr_pic && stereo_mode && top.right && st && sr && st->w == sr->w && st->h == sr->h) xr_eye_cap = eye_shot_frame(st, sr);   /* PWR_TEST_SHOTS in FAKEPOSE: both eyes at render size */
         if (!xr_eye_cap && albw_capture_pending() && stereo_mode && top.right && st && sr && st->w == sr->w && st->h == sr->h && !xr_cap.cur) {   /* H53 PWR_ALBW_CAPTURE: the next 3 pictures after the button, both eyes at render size (once the capture is on, one cheap flag per frame) */
             unsigned cn, ck; char cd[1024];
@@ -3423,6 +3509,7 @@ int video_frame(void) {
         double tf = now_s(); VkResult wr = vkWaitForFences(dev, 1, &fence, VK_TRUE, 100000000ull);
         if (xr_pic) vr_xr_note_fence_wait((now_s() - tf) * 1000.0, wr != VK_SUCCESS);
         xr_cap_write(wr == VK_SUCCESS);   /* (PWR_ALBW_VR_CAPTURE, or the eye shots: nothing pending unless a capture is on) */
+        if (xr_low) vr_xr_lower_release();
         if (xr_pic) vr_xr_pic_release();
     }
     if (dump_peak >= 0) { dump_write(dump_paper, dump_peak, dump_knee, dump_desat); dump_peak = -1; }   /* PWR_HDR_DUMP */
@@ -3520,6 +3607,7 @@ VkResult video_queue_submit(uint32_t n, const VkCommandBuffer *cbs, VkFence f) {
 
 void video_shutdown(void) {
     vr_xr_shutdown();   /* PWR_ALBW_VR: the XR thread, session and instance go before the device does (no-op when it is off) */
+    fflush(stderr);
     safe_end();
 #ifdef __ANDROID__
     if (dev) bottom_release();

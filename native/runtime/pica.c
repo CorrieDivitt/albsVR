@@ -574,8 +574,8 @@ static int sky_far_on(void) {
    scaled and moved, so the sky looks from the head as it did at the start value. The game's registers are put back after the draw. */
 static void sky_dome_draw(int indexed) {
     extern int albw_vr_zoom_sky(float *s, float off[3]);
-    float s, off[3];
-    if (!indexed || regs[0x228] != 168 || !albw_vr_zoom_sky(&s, off) || !sky_dome()) { pica_sw_draw(indexed); return; }
+    float s, off[3]; int how;
+    if (!indexed || regs[0x228] != 168 || !(how = albw_vr_zoom_sky(&s, off)) || !sky_dome()) { pica_sw_draw(indexed); return; }
     V4 *m = &pica_vs_cf[25];
     if (m[0].x != 1.f || m[1].y != 1.f || m[2].z != 1.f || m[0].y != 0.f || m[0].z != 0.f || m[1].x != 0.f || m[1].z != 0.f || m[2].x != 0.f || m[2].y != 0.f) {
         static int told; if (!told++) fprintf(stderr, "vr zoom: the sky dome's matrix is not a plain translation: left as it is\n");
@@ -583,7 +583,7 @@ static void sky_dome_draw(int indexed) {
     }
     V4 keep[3]; memcpy(keep, m, sizeof keep);
     m[0].x = s; m[1].y = s; m[2].z = s;
-    for (int i = 0; i < 3; i++) m[i].w = off[i] + s * keep[i].w;
+    for (int i = 0; i < 3; i++) m[i].w = how == 2 ? off[i] : off[i] + s * keep[i].w;   /* (2: the title's still sky) */
     { static int told; if (!told++) fprintf(stderr, "vr zoom: sky dome mapped (scale %.2f, was at %.2f %.2f %.2f)\n", s, keep[0].w, keep[1].w, keep[2].w); }
     pica_sw_draw(indexed);
     memcpy(m, keep, sizeof keep);
@@ -1373,7 +1373,9 @@ static void overlay_replay(void) {
     if (ov_report) albw_overlay_frame_begin();
     static const uint16_t fbr[5] = { 0x116, 0x117, 0x11C, 0x11D, 0x11E };
     for (int i = 0; i < 5; i++) if (regs[fbr[i]] != top_fb[i]) write_reg(fbr[i], top_fb[i], 0xf);
-    {   /* the game behind dimmed */
+    extern int albw_vr_story(void);
+    const int vr_story = albw_vr_story();   /* CAMERAS: the paintings' text alone, on the HUD panel (pica_vk.c): full viewport, its place in the draw's map */
+    if (!vr_story) {   /* the game behind dimmed */
         const float all[4] = { 0.f, 0.f, 240.f, 400.f }, c[4] = { 0.f, 0.f, 0.f, dim };
         overlay_card_drawing = 1;
         overlay_card(all, c);
@@ -1414,6 +1416,13 @@ static void overlay_replay(void) {
             write_reg(0x043, overlay_reg(0x043, L043), 0xf);
             write_reg(0x068, ov_068 = overlay_reg(0x068, L068), 0xf);
             overlay_scissor(L065, L066, L067, 0);
+            if (vr_story) {
+                extern float g_vr_ov_base[4];
+                const float w2 = f24(regs[0x041]), h2 = f24(regs[0x043]); int x = (int)(regs[0x068] & 0x3ff), y = (int)(regs[0x068] >> 16 & 0x3ff);
+                if (x & 0x200) x -= 0x400; if (y & 0x200) y -= 0x400;
+                g_vr_ov_base[0] = w2 / 120.f; g_vr_ov_base[1] = h2 / 200.f; g_vr_ov_base[2] = ((float)x + w2) / 120.f - 1.f; g_vr_ov_base[3] = ((float)y + h2) / 200.f - 1.f;
+                write_reg(0x041, 0x45e000, 0xf); write_reg(0x043, 0x469000, 0xf); write_reg(0x068, ov_068 = 0, 0xf); write_reg(0x065, 0, 0xf);
+            }
             {   int ox = (int)(L068 & 0x3ff), oy = (int)(L068 >> 16 & 0x3ff);
                 if (ox & 0x200) ox -= 0x400; if (oy & 0x200) oy -= 0x400;
                 ov_vp[0] = f24(L041); ov_vp[1] = f24(L043); ov_vp[2] = (float)ox; ov_vp[3] = (float)oy; }

@@ -273,7 +273,8 @@ constexpr uint32_t kNobjBase = kBlock + kBlockSize - kModelTailSize - kNobjSize;
 constexpr uint32_t kNobjKeep = kBlock + 0xC00u, kNobjMagic = 0x4A424F4Eu;                    // {magic, model, resource, heap}: in the block, so a save state brings it
 uint32_t NobjReserve() { return ObjAllOn() ? kNobjSize + kModelTailSize : 0u; }              // (BlockEnd: the slots' heaps stay below)
 
-struct NobjState { int state = 0, got = 0, meshes = 0; unsigned tries = 0; int32_t base = -1; bool had = false; };   // (had: recorded before)   // state: 0 wanted, 1 recorded, 2 given up
+struct NobjState { int state = 0, got = 0, meshes = 0; unsigned tries = 0; int32_t base = -1; bool had = false; uint32_t lights = 0; };
+bool AreaLightOn(); uint32_t AlHash(int32_t base);   // LIGHT3 (area_light.inc)   // (had: recorded before)   // state: 0 wanted, 1 recorded, 2 given up
 NobjState nobj_state[kNobjN];
 int nobj_loaded = -1;                  // the kind whose template model is up
 unsigned nobj_since = 0, nobj_free_at = 0;
@@ -297,8 +298,20 @@ void NobjLeft() {
         if (i.own == 2) { i.own = 0; changed = true; }
     if (changed) nobj_gen++;
 }
+// DOORREC (2026-12-24): PWR_ALBW_OBJ_UNJAM=1 (default; 0 = off): a state loaded while a template was up takes its model and its marker (kNobjKeep) away. The template
+//   is then let go here too, and its kind made again; before, nobj_loaded kept it for good, and no other kind was recorded for the rest of the run.
+// PWR_ALBW_OBJ_TEST_HOLD=<kind's name>: a test: that kind's template stays up until a state is loaded.
+bool ObjUnjamOn() { static const bool v = [] { const char* e = std::getenv("PWR_ALBW_OBJ_UNJAM"); const bool on = !(e && *e == '0');
+    std::fprintf(stderr, "albw: obj all: PWR_ALBW_OBJ_UNJAM=%d (1: a model kind whose recording a loaded state cut off is recorded again)\n", on ? 1 : 0); return on; }(); return v; }
 void NobjDrop(const CPU& at, const char* why) {
-    if (rd32(kNobjKeep) != kNobjMagic) return;
+    if (rd32(kNobjKeep) != kNobjMagic) {
+        if (nobj_loaded < 0 || !ObjUnjamOn()) return;
+        std::fprintf(stderr, "albw: obj all: %s: its model went while it was being recorded (%s): it is made again (frame %u)\n", kNobjKinds[nobj_loaded].name, why, frame_no);
+        { std::lock_guard<std::mutex> g(nobj_lock); nobj_tmpl.lo = nobj_tmpl.hi = 0; }
+        nobj_loaded = -1;
+        nobj_free_at = frame_no;
+        return;
+    }
     { std::lock_guard<std::mutex> g(nobj_lock); nobj_tmpl.lo = nobj_tmpl.hi = 0; }
     const uint32_t model = rd32(kNobjKeep + 4), res = rd32(kNobjKeep + 8), heap = rd32(kNobjKeep + 12), model2 = rd32(kNobjKeep + 16);
     wr32(kNobjKeep + 16, 0);
@@ -431,6 +444,7 @@ bool NobjLoad(const CPU& at, int k, int32_t light, float lx, float lz) {
     nobj_loaded = k;
     nobj_since = frame_no;
     st.base = light;
+    st.lights = AreaLightOn() ? AlHash(light) : 0;   // LIGHT3
     return true;
 }
 
@@ -513,6 +527,7 @@ void NobjTurn(const Nobj& o, float r[9]) {
 void NobjFrame(const CPU& at, float lx, float lz) {
     if (!ObjAllOn()) return;
     ObjOpened();   // (its log line)
+    ObjUnjamOn();
     if (frame_no % 30 == 0) flag_cache.clear();
     {   static unsigned loads = albw_state_loads();   // a state loaded: what it brought of a template is taken down; the records are our own and stay
         if (loads != albw_state_loads()) { loads = albw_state_loads(); NobjDrop(at, "a state loaded"); flag_cache.clear(); nobj_shown.clear(); nobj_entered.clear(); } }   // (the state's story and places, not the ones before)
@@ -654,12 +669,27 @@ void NobjFrame(const CPU& at, float lx, float lz) {
             st.state = 0; st.had = true;
         }
     }
+    // LIGHT3: and a record made with other lights than the base's present ones, once those have stood still for 30 frames (the game fades them)
+    if (AreaLightOn() && tfound && nobj_loaded < 0 && frame_no % 30 == 11) {
+        static std::map<int32_t, uint32_t> before; std::map<int32_t, uint32_t> now; int again = 0;
+        for (int k = 0; k < kNobjN; k++) {
+            NobjState& st = nobj_state[k]; if (st.state != 1) continue;
+            const int32_t b = NobjWantBase(k, terrain);
+            if (!now.count(b)) now[b] = AlHash(b);
+            if (!now[b] || now[b] == st.lights || !before.count(b) || before[b] != now[b]) continue;
+            st.state = 0; st.had = true; again++;
+        }
+        before.swap(now);
+        if (again) std::fprintf(stderr, "albw: area light: %d kinds of objects recorded again: the scene's lights are others (frame %u)\n", again, frame_no);
+    }
     // the template
     if (nobj_loaded >= 0) {
         NobjState& st = nobj_state[nobj_loaded];
         int got;
         { std::lock_guard<std::mutex> g(nobj_lock); got = nobj_tmpl.got; }
         const unsigned age = frame_no - nobj_since;
+        static const char* const hold = std::getenv("PWR_ALBW_OBJ_TEST_HOLD");
+        if (hold && !albw_state_loads() && !std::strcmp(hold, kNobjKinds[nobj_loaded].name)) return;
         if (got >= st.meshes || age > 240) {
             const NobjKind& kd = kNobjKinds[nobj_loaded];
             if (got > 0) {

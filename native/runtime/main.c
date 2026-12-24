@@ -1340,6 +1340,8 @@ int main(int argc, char **argv) {
                                     : g_exit == ALBW_EXIT_LAUNCHER ? "quit to the launcher" : lost ? "the picture lost" : "window closed");
     const char *how = *done ? "the game's main returned" : g_exit == ALBW_EXIT_RESTART ? "Restart: the game starts again"
                       : g_exit == ALBW_EXIT_LAUNCHER ? "Quit to the launcher" : lost ? lost_how : "the window was closed";
+    fflush(stderr);   /* (the log is not flushed by itself any more once the loop has ended: what follows says where it stopped) */
+    { extern void albw_state_finish(void); albw_state_finish(); }     /* a quick save still being written lands first */
     { extern void pica_vk_saves_wait(void); pica_vk_saves_wait(); }   /* a shader cache save under way lands first */
     if (vk_diag_lost_where()) gpu_lost_end(how, 1);   /* (no shutdown: the driver may never let go of it) */
     video_shutdown();
@@ -1363,6 +1365,16 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     log_finish(how);   /* the log's last line (log.c) */
     g_teardown = 1;   /* (log_flush_on_crash) */
+    /* Windows too: end here, without exit()'s static destructors. The game's threads still run, and the destructors freed
+       dispatch.cpp's function and page tables under them: an access violation in Lookup or in the game's code after about half the
+       closings (CLOSE1). TerminateProcess and not _exit: no library's detach code runs either, with the threads it might
+       wait for already gone. The log, the quick save, the shader cache and save sync are done by here.
+       PWR_EXIT_OLD=1: the old way, main returns. */
+    if (!getenv("PWR_EXIT_OLD")) {
+        extern void dsp_close_wav(void); dsp_close_wav();   /* PWR_DSP_WAV's header (atexit) */
+        fflush(NULL);
+        TerminateProcess(GetCurrentProcess(), (UINT)(g_exit > 0 ? g_exit : 0));
+    }
 #else
     (void)how;
 #endif

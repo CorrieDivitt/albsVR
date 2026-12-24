@@ -788,6 +788,18 @@ void vr_xr_pic_note_source(int eye, uint32_t addr, uint32_t w, uint32_t h) {   /
          eye && last[0].init && addr == last[0].addr ? " (same address as the left eye)" : "");
 }
 
+/* LOWER1 (PWR_ALBW_VR_LOWER): the lower screen's panel: one swapchain, one quad layer for both eyes over the projection layer. State under xr_queue_lock.
+   Anything that fails sets dead: the layer is left out from then on; the swapchain goes with the eye swapchains. npose..: what the image being copied wants, taken
+   over at its release, so a layer never pairs a new shape with the picture before it. */
+static struct { XrSwapchain sc; XrSwapchainImageVulkan2KHR *imgs; uint32_t n, idx, w, h; int st, dead, released, on, slow; double made_t;
+    XrPosef pose, npose; XrExtent2Df size, nsize; uint32_t uh, nuh; } LW;
+static void lower_destroy_locked(void) {
+    if (!LW.sc) return;
+    if (LW.st == 1) { XrSwapchainImageWaitInfo wi = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO }; wi.timeout = 100000000; if (xrWaitSwapchainImage(LW.sc, &wi) == XR_SUCCESS) LW.st = 2; }
+    if (LW.st == 2) { XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO }; xrReleaseSwapchainImage(LW.sc, &ri); }
+    vlog("lower: xrDestroySwapchain: %s", rs(xrDestroySwapchain(LW.sc)));
+    free(LW.imgs); LW.imgs = NULL; LW.sc = XR_NULL_HANDLE; LW.st = LW.released = LW.on = 0;
+}
 /* xr_queue_lock held (and the game's queue lock when called from the main thread outside the dance's reach) */
 static void pic_destroy_locked(void) {
     int dance = !g_gv, had = g_xh;   /* no game queue lock yet: take it first (lock order video, xr); xr_queue_lock may or may not be held */
@@ -800,6 +812,7 @@ static void pic_destroy_locked(void) {
         XrResult r = xrDestroySwapchain(P.sc[e]); vlog("swapchain: xrDestroySwapchain(%d): %s", e, rs(r));
         P.sc[e] = XR_NULL_HANDLE; free(P.imgs[e]); P.imgs[e] = NULL; P.nimg[e] = 0;
     }
+    lower_destroy_locked();
     P.made = 0; P.released_once[0] = P.released_once[1] = 0; P.pose_ok = 0;
     if (dance) { if (!had) xq_unlock(); video_xr_unlock(); }
 }
@@ -910,6 +923,64 @@ void vr_xr_pic_release(void) {   /* main thread, after the submit and the fence 
     }
     if (nrel == 2) P.label_id = g_pair_id;   /* the label travels with the images: the XR thread builds its layer under this same lock, from the last pair released */
     xqh_unlock();
+}
+
+static void lower_fail(const char *call, XrResult r) { vlog("lower: FAILED %s: %s; no panel from here on, the eye pictures go on", call, rs(r)); LW.dead = 1; LW.on = 0; }
+int vr_xr_lower_acquire(uint32_t w, uint32_t h, VkImage *out) {   /* main thread, after vr_xr_pic_acquire succeeded this frame; 0 = an image to copy into */
+    if (LW.dead) return -1;
+    const int make = !LW.sc; int ok = 0;
+    if (make) { video_xr_lock(); g_gv = 1; }   /* (lock order: video, then xr) */
+    xq_lock_timed();
+    XrResult r = XR_SUCCESS;
+    if (make && g_sess && P.made) {
+        XrSwapchainCreateInfo ci = { XR_TYPE_SWAPCHAIN_CREATE_INFO };
+        ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT; ci.format = P.fmt; ci.sampleCount = 1; ci.width = w; ci.height = h; ci.faceCount = 1; ci.arraySize = 1; ci.mipCount = 1;
+        r = xrCreateSwapchain(g_sess, &ci, &LW.sc);
+        if (r != XR_SUCCESS) { LW.sc = XR_NULL_HANDLE; lower_fail("xrCreateSwapchain", r); }
+        else {
+            uint32_t n = 0; r = xrEnumerateSwapchainImages(LW.sc, 0, &n, NULL);
+            LW.imgs = r == XR_SUCCESS && n ? calloc(n, sizeof *LW.imgs) : NULL;
+            if (LW.imgs) { for (uint32_t i = 0; i < n; i++) LW.imgs[i].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR; r = xrEnumerateSwapchainImages(LW.sc, n, &n, (XrSwapchainImageBaseHeader *)LW.imgs); }
+            if (r != XR_SUCCESS || !LW.imgs) lower_fail("xrEnumerateSwapchainImages", r);
+            LW.n = n; LW.w = w; LW.h = h; LW.made_t = now_s(); LW.st = LW.released = 0;
+            vlog("lower: swapchain %ux%u: %s, %u images", w, h, rs(r), n);
+        }
+    }
+    if (!LW.dead && LW.sc && LW.st == 0) { XrSwapchainImageAcquireInfo ai = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO }; r = xrAcquireSwapchainImage(LW.sc, &ai, &LW.idx); if (r == XR_SUCCESS) LW.st = 1; else lower_fail("xrAcquireSwapchainImage", r); }
+    if (!LW.dead && LW.st == 1) {
+        XrSwapchainImageWaitInfo wi = { XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO }; wi.timeout = 5000000;   /* 5 ms: the game's frame is not held for the panel */
+        r = xrWaitSwapchainImage(LW.sc, &wi);
+        if (r == XR_SUCCESS) { LW.st = 2; LW.slow = 0; }
+        else if (r != XR_TIMEOUT_EXPIRED || ++LW.slow >= 60) lower_fail("xrWaitSwapchainImage", r);
+    }
+    if (!LW.dead && LW.st == 2 && LW.idx < LW.n) { *out = LW.imgs[LW.idx].image; ok = 1; }
+    xqh_unlock();
+    if (make) { g_gv = 0; video_xr_unlock(); }
+    return ok ? 0 : -1;
+}
+void vr_xr_lower_release(void) {   /* main thread, after the submit and the fence wait */
+    xq_lock_timed();
+    if (LW.st == 2) {
+        XrSwapchainImageReleaseInfo ri = { XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO }; XrResult r = xrReleaseSwapchainImage(LW.sc, &ri); LW.st = 0;
+        if (r == XR_SUCCESS) { LW.pose = LW.npose; LW.size = LW.nsize; LW.uh = LW.nuh; LW.released = LW.on = 1; } else lower_fail("xrReleaseSwapchainImage", r);
+    }
+    xqh_unlock();
+}
+void vr_xr_lower_show(int on, uint32_t uh, const float size[2], const float pos[3], const float q[4]) {   /* on: what the image acquired now is to look like; off: at once */
+    if (!LW.sc) return;
+    xq_lock_timed();
+    if (!on) LW.on = 0;
+    else { LW.nuh = uh; LW.nsize.width = size[0]; LW.nsize.height = size[1]; LW.npose.position.x = pos[0]; LW.npose.position.y = pos[1]; LW.npose.position.z = pos[2];
+           LW.npose.orientation.x = q[0]; LW.npose.orientation.y = q[1]; LW.npose.orientation.z = q[2]; LW.npose.orientation.w = q[3]; }
+    xqh_unlock();
+}
+static int lower_layer(XrCompositionLayerQuad *l) {   /* XR thread, xr_queue_lock held */
+    if (LW.dead || !LW.sc || !LW.on || !LW.released || now_s() - LW.made_t < 1.0) return 0;
+    memset(l, 0, sizeof *l);   /* (layerFlags 0: opaque, the picture's alpha is not used) */
+    l->type = XR_TYPE_COMPOSITION_LAYER_QUAD; l->space = g_space; l->pose = LW.pose; l->size = LW.size; l->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    l->subImage.swapchain = LW.sc; l->subImage.imageRect.extent.width = (int32_t)LW.w; l->subImage.imageRect.extent.height = (int32_t)LW.uh;
+    static int told; if (!told++) vlog("lower: first quad layer: %.2f x %.2f m at (%.2f, %.2f, %.2f)", l->size.width, l->size.height, l->pose.position.x, l->pose.position.y, l->pose.position.z);
+    return 1;
 }
 
 /* main thread, in xr_pic_frame after the two copies were recorded: 1 when this pair is to be read back too (PWR_ALBW_VR_CAPTURE); *idx the capture's number,
@@ -1145,9 +1216,9 @@ static void *xr_thread(void *arg) {
             tm_add(1, (tb2 - tb1) * 1000.0);
             if (XR_SUCCEEDED(r)) {
                 XrFrameEndInfo ei = { XR_TYPE_FRAME_END_INFO }; ei.displayTime = fs.predictedDisplayTime; ei.environmentBlendMode = g_blend; ei.layerCount = 0; ei.layers = NULL;
-                XrCompositionLayerQuad quads[2]; const XrCompositionLayerBaseHeader *lp[2];
+                XrCompositionLayerQuad quads[2], lowq; const XrCompositionLayerBaseHeader *lp[3];
                 XrCompositionLayerProjection proj; XrCompositionLayerProjectionView pv[2];
-                int nl = 0, is_proj = 0;
+                int nl = 0, is_proj = 0, has_low = 0;
                 if (vr_xr_stage() >= 2 && focused && !g_fx_ready && !g_fx_failed) {   /* the fixed head pose: once, the first valid views after FOCUSED */
                     XrViewLocateInfo vli = { XR_TYPE_VIEW_LOCATE_INFO }; vli.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                     vli.displayTime = fs.predictedDisplayTime; vli.space = g_space;
@@ -1174,8 +1245,10 @@ static void *xr_thread(void *arg) {
                 xq_lock();   /* the swapchains change only under this lock */
                 if (P.made && !P.dead && P.released_once[0] && P.released_once[1]) pic_latch_pose(fs.predictedDisplayTime);
                 if (pic_build_proj(&proj, pv, lp, fs.predictedDisplayTime)) { nl = 1; is_proj = 1; } else nl = pic_build_layers(quads, lp);
+                if (is_proj && lower_layer(&lowq)) { lp[nl++] = (const XrCompositionLayerBaseHeader *)&lowq; has_low = 1; }
                 if (nl) { ei.layerCount = (uint32_t)nl; ei.layers = lp; }
                 double te1 = now_s(); r = xrEndFrame(g_sess, &ei); double te2 = now_s();
+                if (has_low && !XR_SUCCEEDED(r)) lower_fail("xrEndFrame with the panel's layer", r);
                 if (nl && XR_SUCCEEDED(r)) {
                     pthread_mutex_lock(&P.mx); P.layer_frames++; P.layer_total++; if (is_proj) { P.proj_frames++; P.proj_total++; } pthread_mutex_unlock(&P.mx);
                     if (is_proj && CAP.on) {

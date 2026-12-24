@@ -49,6 +49,7 @@ void NnOpenBoxes(std::vector<uint8_t>& raw, const std::vector<size_t>& at) {
     const float big[3] = {1e5f, 1e5f, 1e5f};
     for (size_t o : at) if (o + 24 <= raw.size()) std::memcpy(&raw[o + 12], big, sizeof big);
 }
+extern std::atomic<uint32_t> al_ask[64];   // LIGHT3 (area_light.inc)
 struct NnSlotInfo { std::atomic<uint32_t> ours{0}, hide{0}; std::atomic<int> parts{0}, ncounts{0}; int counts[128] = {}; char name[40] = ""; bool hidden = false; };
 std::atomic<unsigned> nn_ran{0};   // the last frame NnFrame ran: our land is drawn only while the neighbours are being looked after
 NnSlotInfo nn_slot[64];
@@ -108,7 +109,7 @@ void NnFrame() {
         const SlotRec s = ReadSlot(i);
         if (s.area < 0 || !s.model) { nn_slot[i].hidden = false; continue; }
         const uint32_t want = nn_slot[i].hide.load();
-        const bool hide = want && want == nn_slot[i].ours.load() && s.area != g_game_area && s.area != HoAreaNow();
+        const bool hide = want && want == nn_slot[i].ours.load() && s.area != g_game_area && s.area != HoAreaNow() && !(al_ask[i].load() && al_ask[i].load() == slot_stamp[i].load());   // (LIGHT3: shown while its colours are taken again)
         if (hide) { nn_out[n++] = s.model; if (!nn_slot[i].hidden) std::fprintf(stderr, "albw: native: %s slot %d: the items of its land model %08x kept out of the game's scene list from frame %u\n", nn_slot[i].name, i, s.model, frame_no); }
         nn_slot[i].hidden = hide;
     }

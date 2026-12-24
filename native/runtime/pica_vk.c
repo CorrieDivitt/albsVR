@@ -2349,7 +2349,7 @@ static void rb_harvest(int sc) {   /* a slot's read-back finished (its fence sig
     int k = rb_last_addr[0] == rb_addr[sc] ? 0 : rb_last_addr[1] == rb_addr[sc] ? 1 : rb_last_seq[0] <= rb_last_seq[1] ? 0 : 1;
     memcpy(rb_last[k], rb_buf[sc].ptr, sizeof rb_last[k]); rb_last_addr[k] = rb_addr[sc]; rb_last_seq[k] = ++rb_seq;
 }
-#define MAX_SCAN 8
+#define MAX_SCAN 12   /* (LOWER1: ALBW has 3 framebuffers for each eye and 3 for the touch screen: 9) */
 static struct { uint32_t addr, end, w, h; int valid; Img im; } scans[MAX_SCAN];
 static pthread_mutex_t scan_lock = PTHREAD_MUTEX_INITIALIZER;
 static void scanouts_drop(void) {   /* rescale; video.c may have submitted a use of these after the queue went idle: wait again under the lock */
@@ -2402,7 +2402,10 @@ int pica_vk_display_transfer(uint32_t in, uint32_t out, uint32_t in_dim, uint32_
     const uint32_t ofmt = (flags >> 12) & 7, ifmt = (flags >> 8) & 7;
     static const int target_fmt[8] = { 0, 1, 3, 2, 4, -1, -1, -1 };   /* (a transfer's format -> the PICA color buffer's) */
     static int no565 = -1; if (no565 < 0) no565 = getenv("PWR_VK_NO_565_SCAN") != NULL;   /* (A/B: as before) */
-    if ((ifmt != 0 && !(ifmt == 2 && ofmt == 2 && oh == ih && !no565)) || (ofmt != 1 && !(ofmt == 2 && oh == ih)) || (flags & 0x0300000Bu) || iw != ow || !oh || oh > ih) return 0;
+    extern int video_vr_lower_wanted(void);   /* LOWER1: the touch screen's copy (lines 80 to 399 of the 240x400 target, at an address inside it), only while the headset's panel wants it */
+    const int low = ifmt == 2 && ofmt == 2 && iw == 240 && ow == 240 && oh == 320 && !(flags & 0x0300000Bu) && video_vr_lower_wanted();
+    uint32_t low_line = 0;
+    if (!low && ((ifmt != 0 && !(ifmt == 2 && ofmt == 2 && oh == ih && !no565)) || (ofmt != 1 && !(ofmt == 2 && oh == ih)) || (flags & 0x0300000Bu) || iw != ow || !oh || oh > ih)) return 0;
     /* the target drawn last at that address that holds those lines: Samus Returns draws its bottom screen as a 240x320
        target at the address of its 240x400 scene (already shown on the top screen) and copies the first 320 of 400 lines.
        Memory line y is image row h - 1 - y (fb_off): the lines are the image's last oh rows. Until 2026-11-02 the bottom
@@ -2413,6 +2416,12 @@ int pica_vk_display_transfer(uint32_t in, uint32_t out, uint32_t in_dim, uint32_
         if (c->depth || c->addr != in || c->w != iw || c->fmt != target_fmt[ifmt] || !c->synced || c->h < oh || c->h > ih) continue;
         if (!src || c->use_seq > src->use_seq) src = c;
     }
+    for (int i = 0; low && i < nsurf; i++) {
+        Surf *c = &surfs[i]; const uint32_t line = c->addr <= in ? (in - c->addr) / 480u : ~0u;
+        if (c->depth || c->w != 240 || c->fmt != target_fmt[2] || !c->synced || line > 400 || line * 480u != in - c->addr || line + 320 > c->h) continue;
+        if (!src || c->use_seq > src->use_seq) { src = c; low_line = line; }
+    }
+    if (low) { static int told; if (told < 3) { told++; fprintf(stderr, "vr lower: transfer %08x -> %08x in %ux%u: %s, line %u of a %ux%u target, scale %d\n", in, out, iw, ih, src ? "copied on the GPU" : "NOT found", low_line, src ? src->w : 0, src ? src->h : 0, cur_scale); } }
     {   /* PWR_FI_TRACE=1: frame interpolation's pictures, copied here or not (the first 200) */
         extern int g_fi_replaying; extern int fi_trace(int *count, int cap); static int n;
         if (g_fi_replaying && fi_trace(&n, 200)) {
@@ -2443,11 +2452,11 @@ int pica_vk_display_transfer(uint32_t in, uint32_t out, uint32_t in_dim, uint32_
         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,   /* fully overwritten */
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = scans[k].im.img, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
     vkCmdPipelineBarrier(cb_scan, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);   /* after earlier reads of it (video.c) */
-    VkImageCopy ic = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .srcOffset = { 0, (int32_t)((src->h - oh) * (uint32_t)cur_scale), 0 },
+    VkImageCopy ic = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .srcOffset = { 0, (int32_t)((src->h - oh - low_line) * (uint32_t)cur_scale), 0 },
                        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .extent = { W, H, 1 } };
     vkCmdCopyImage(cb_scan, src->im.img, VK_IMAGE_LAYOUT_GENERAL, scans[k].im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
     rb_pending[sc] = 0;
-    if (oh < ih && ow == 240 && oh == 320) {   /* the bottom screen: also filtered to 1x and read back (pica_vk_bottom_pixels) */
+    if (!low && oh < ih && ow == 240 && oh == 320) {   /* the bottom screen: also filtered to 1x and read back (pica_vk_bottom_pixels) */
         int ok = rb_img.img != VK_NULL_HANDLE;
         if (!ok && !img_create(&rb_img, 240, 320, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) {
             to_general(cb_scan, rb_img.img, VK_IMAGE_ASPECT_COLOR_BIT); ok = 1;
@@ -3028,6 +3037,8 @@ static void vrh_log(void) {
             vrhc[0].tex, vrhc[1].tex, vrhc[0].notready, vrhc[1].notready, vrhc[0].eyemis + vrhc[1].eyemis, vrhc[0].behind, vrhc[1].behind, vrhc[0].outv, vrhc[1].outv, vrhc[0].posemiss, vrhc[1].posemiss);
     memset(vrhc, 0, sizeof vrhc);
 }
+float g_vr_ov_base[4] = { 1.f, 1.f, 0.f, 0.f };   /* CAMERAS: the touch screen's place on the top screen (clip scale, offset) */
+void pica_vk_vr_hud(float *d, float *w, float *dn) { *d = vrh.d; *w = vrh.w; *dn = vrh.dn; }   /* video.c: the name box's panel covers the HUD panel's place */
 static float vrh_M[9];   /* the map of the draw just decided: (x, y, w) -> (x', y', w') of the clip position, row-major, the base placement (msx.. mox..) included */
 /* a draw's decision: 1 = mapped (vrh_M), 0 = left as it is, -1 = a world-panel draw behind the eye / wholly out of the image: dropped (counted). base: msx, msy, mox, moy so far */
 static int vrh_decide(const Vtx *vcache, const uint32_t *vlist_slot, uint32_t nvlist, const float base[4]) {
@@ -3048,7 +3059,10 @@ static int vrh_decide(const Vtx *vcache, const uint32_t *vlist_slot, uint32_t nv
     float L[9];
     if (vrh.mode) {
         int ring = 1;
-        if (!albw_vr2_hud_world(eye, vrh.d, vrh.w, vrh.dn, vrh.sx, vrh.sy, L, &ring)) { vrhc[eye].notready++; return 0; }
+        extern int albw_vr_title_card(float *, float *, float *);   /* CAMERAS: the title card higher and larger, only at the title */
+        float d = vrh.d, w = vrh.w, dn = vrh.dn;
+        albw_vr_title_card(&d, &w, &dn);
+        if (!albw_vr2_hud_world(eye, d, w, dn, vrh.sx, vrh.sy, L, &ring)) { vrhc[eye].notready++; return 0; }
         if (!ring) vrhc[eye].posemiss++;
     } else {
         float sc, across, down, ipd;
@@ -3069,6 +3083,47 @@ static int vrh_decide(const Vtx *vcache, const uint32_t *vlist_slot, uint32_t nv
     vrhc[eye].mapped++; if (pica_overlay_replaying()) vrhc[eye].replays++;
     { static uint32_t seen[24]; static int ns; const uint32_t en = R(0x2BA) & 0xffff; int k = 0; for (int i = 0; i < ns; i++) k |= seen[i] == en; if (!k && ns < 24) { seen[ns++] = en; fprintf(stderr, "vr hud: mapped shader entry %x first seen: w %.2f, %u vertices, blend %08x, texture %08x\n", en, vcache[vlist_slot[0]].pos.w, nvlist, R(0x101), R(0x085) << 3); } }
     static int told; if (told < 2) { told++; fprintf(stderr, "vr hud: first mapped draw, eye %d (%s): map (x', y', w') = [%.4f %.4f %.4f; %.4f %.4f %.4f; %.4f %.4f %.4f] (x, y, w), %u vertices, box x %.3f..%.3f y %.3f..%.3f\n", eye, vrh.mode ? "world" : "head", vrh_M[0], vrh_M[1], vrh_M[2], vrh_M[3], vrh_M[4], vrh_M[5], vrh_M[6], vrh_M[7], vrh_M[8], nvlist, x0, x1, y0, y1); }
+    return 1;
+}
+/* PANEL2, PWR_ALBW_VR_HUD_CLIP=1|0 (default 1): a mapped draw cut at the game's own scissor before it goes on the panel. The scissor put through the map (further down) is an upright box
+   round the turned rectangle: exact for a level head only, so with the head rolled or turned it let through what the game parks beside its screen (the file menu's info strip, below
+   it). The draw's w is one (vrh_decide), so everything is linear in x, y. 0: nothing to cut, 1: *slots.. now the cut triangles, -1: nothing left of it */
+static int vrh_clip(const Vtx **vc, const uint32_t **vidx, const uint32_t **vslot, uint32_t *nv, const uint32_t **slots, uint32_t *n, int *topo) {
+    enum { MAXV = 6144, NF = sizeof(Vtx) / sizeof(float) };
+    _Static_assert(sizeof(Vtx) == NF * sizeof(float), "Vtx is floats only");
+    static Vtx out[MAXV]; static uint32_t ident[MAXV]; static int on = -1;
+    if (on < 0) { const char *e = getenv("PWR_ALBW_VR_HUD_CLIP"); on = !(e && *e == '0'); for (uint32_t i = 0; i < MAXV; i++) ident[i] = i; fprintf(stderr, "vr hud: draws cut at the game's own scissor: %s (PWR_ALBW_VR_HUD_CLIP=1|0)\n", on ? "on" : "off"); }
+    if (!on || !(R(0x065) & 3) || !*nv || *n < 3) return 0;
+    int vx = (int)(R(0x068) & 0x3ff), vy = (int)(R(0x068) >> 16 & 0x3ff); if (vx & 0x200) vx -= 0x400; if (vy & 0x200) vy -= 0x400;
+    const float vw = f24(R(0x041)), vh = f24(R(0x043));
+    int ax = (int)(R(0x066) & 0x3ff), ay = (int)(R(0x066) >> 16 & 0x3ff), bx = (int)(R(0x067) & 0x3ff), by = (int)(R(0x067) >> 16 & 0x3ff);
+    if (bx > 239) bx = 239; if (by > 399) by = 399;   /* (vrh_state: the target is 240 x 400) */
+    if (bx < ax || by < ay) return 0;   /* (empty: the scissor itself draws nothing) */
+    const float lim[4] = { ((float)ax - (float)vx) / vw - 1.f, ((float)bx + 1.f - (float)vx) / vw - 1.f, ((float)ay - (float)vy) / vh - 1.f, ((float)by + 1.f - (float)vy) / vh - 1.f };
+    int inside = 1;
+    for (uint32_t i = 0; i < *nv && inside; i++) { const V4 *q = &(*vc)[(*vslot)[i]].pos; inside = q->x >= (lim[0] - 1e-4f) * q->w && q->x <= (lim[1] + 1e-4f) * q->w && q->y >= (lim[2] - 1e-4f) * q->w && q->y <= (lim[3] + 1e-4f) * q->w; }
+    if (inside) return 0;
+    const int strip = *topo == 1, fan = *topo == 2; const uint32_t nt = strip || fan ? *n - 2 : *n / 3; uint32_t no = 0;
+    for (uint32_t t = 0; t < nt; t++) {
+        const uint32_t a = strip ? (t & 1 ? t + 1 : t) : fan ? 0 : 3 * t, b = strip ? (t & 1 ? t : t + 1) : fan ? t + 1 : 3 * t + 1, c = strip || fan ? t + 2 : 3 * t + 2;
+        Vtx poly[2][8]; int np = 3, cur = 0;
+        poly[0][0] = (*vc)[(*slots)[a]]; poly[0][1] = (*vc)[(*slots)[b]]; poly[0][2] = (*vc)[(*slots)[c]];
+        for (int e = 0; e < 4 && np; e++, cur ^= 1) {   /* one side after another (at most 7 corners) */
+            int m = 0;
+            for (int i = 0; i < np; i++) {
+                const Vtx *p = &poly[cur][i], *q = &poly[cur][(i + 1) % np]; const float s = e & 1 ? -1.f : 1.f;
+                const float dp = s * ((e < 2 ? p->pos.x : p->pos.y) - lim[e] * p->pos.w), dq = s * ((e < 2 ? q->pos.x : q->pos.y) - lim[e] * q->pos.w);
+                if (dp >= 0) poly[cur ^ 1][m++] = *p;
+                if ((dp >= 0) != (dq >= 0)) { const float k = dp / (dp - dq); const float *f = (const float *)p, *g = (const float *)q; float *o = (float *)&poly[cur ^ 1][m++]; for (int j = 0; j < NF; j++) o[j] = f[j] + k * (g[j] - f[j]); }
+            }
+            np = m;
+        }
+        if (np < 3) continue;
+        if (no + 3 * (uint32_t)(np - 2) > MAXV) { static int told; if (!told++) fprintf(stderr, "vr hud: a draw of %u triangles is too large to cut: left whole\n", nt); return 0; }
+        for (int i = 2; i < np; i++) { out[no++] = poly[cur][0]; out[no++] = poly[cur][i - 1]; out[no++] = poly[cur][i]; }
+    }
+    if (!no) return -1;
+    *vc = out; *vidx = *vslot = *slots = ident; *nv = *n = no; *topo = 0;
     return 1;
 }
 #include "pica_vk_native.inc"   /* NATIVE2: PWR_ALBW_NATIVE_NB, next-door land from our own record (default off) */
@@ -3249,6 +3304,8 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
       if (pica_overlay_skip(vcache, vlist_slot, nvlist)) return; }   /* the touch screen's backdrop (pica.c) */
     { extern int g_overlay_mirror; extern float g_overlay_mirror_mox;   /* a bar mirrored below its middle (pica.c) */
       if (g_overlay_mirror) { msx = -1.f; msy = 1.f; mox = g_overlay_mirror_mox; moy = 0.f; } }
+    { extern int albw_vr_story(void), pica_overlay_replaying(void);   /* CAMERAS: the paintings' text (pica.c overlay_replay) */
+      if (pica_overlay_replaying() && albw_vr_story()) { msx = g_vr_ov_base[0]; msy = g_vr_ov_base[1]; mox = g_vr_ov_base[2]; moy = g_vr_ov_base[3]; } }
     int vrh_map = 0;   /* H57/H58: this draw is placed on the HUD panel (above): its map is vrh_M, applied to the shaded vertices below */
     if (vrh_active()) {
         vrh_log();
@@ -3257,6 +3314,7 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
         if (vrh_r < 0) return;   /* (a world-panel draw behind the eye or out of the image) */
         if (vrh_r > 0) { extern int albw_hud_panes_on(void); if (albw_hud_panes_on()) { extern void albw_hud_pane_draw(int); extern int pica_overlay_replaying(void); albw_hud_pane_draw(pica_overlay_replaying()); } }   /* (PWR_ALBW_VR_HUD_PANES: counted per pane, nothing changes) */
         vrh_map = vrh_r;
+        if (vrh_map && vrh_clip(&vcache, &vlist_index, &vlist_slot, &nvlist, &slots, &n, &topo) < 0) return;   /* PANEL2 */
     } else { static unsigned tick; if (vrh.on == 0 && !(++tick & 127)) vrh_log(); }
     if (!nbhit) { extern void pica_neighbour_check(const uint32_t *index, uint32_t count); pica_neighbour_check(vlist_index, nvlist); }   /* (PWR_ALBW_NEIGHBOUR_CHECK, a test) */
     PH(4);
@@ -3342,6 +3400,7 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
         }
         if (gpu) {
             memcpy(vsu, pica_vs_cf, 96 * 16);
+            { extern void albw_straight_turned(uint8_t *vsu); albw_straight_turned(vsu); }   /* DOOR2 (albw/straighten_api.inc) */
             uint32_t *w = (uint32_t *)(vsu + 96 * 16);
             w[0] = R(0x2B0); w[1] = R(0x2BA) & 0xffff; w[2] = R(0x2BD); w[3] = R(0x04F);
             w[4] = R(0x2B1); w[5] = R(0x2B2); w[6] = R(0x2B3); w[7] = R(0x2B4);
@@ -3409,7 +3468,8 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
         if (gpu) {
             if (nbhit) { /* (its bytes are in the cache's buffer) */ }
             else if (raw) { for (int l = 0; l < 12; l++) if (ld[l].used) { memcpy(abuf.ptr + aoff + ld[l].roff, g_mem + ld[l].src, ld[l].len);
-                                extern void albw_wall_patch(uint8_t *, uint32_t, uint32_t); albw_wall_patch(abuf.ptr + aoff + ld[l].roff, ld[l].src, ld[l].len); } }   /* WALLEND */
+                                extern void albw_wall_patch(uint8_t *, uint32_t, uint32_t); albw_wall_patch(abuf.ptr + aoff + ld[l].roff, ld[l].src, ld[l].len);
+                                extern void albw_paint_patch(uint8_t *, uint32_t, uint32_t); albw_paint_patch(abuf.ptr + aoff + ld[l].roff, ld[l].src, ld[l].len); } }   /* WALLEND, CASTLE3 */
             else {   /* built in cached memory, then one copy into the (write-combined) ring */
                 static V4 *stage; static size_t cap_stage;
                 if (cap_stage < (size_t)nvlist * nattr) { cap_stage = (size_t)nvlist * nattr; stage = realloc(stage, cap_stage * sizeof(V4)); }
@@ -3573,7 +3633,9 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
             NnDraw nd = { &k, p, vsu, fsu, &own.vp, &own.sc, own.bc, &s, ld, (uint32_t)asize, nidx, nvlist, slots, whole ? fastmap : none, vlist_index, ii };
             const uint32_t va_ = pica_nb_va();
             if (va_ && !whole) { int a_, d_; uint32_t b_, c_, e_; char n_[40]; if (albw_nn_slot(va_, &a_, &b_, &c_, &e_, &d_, n_, sizeof n_)) { nn_missed(va_, nidx, NN_FORM); if (nrec == caprec) { caprec = caprec ? caprec * 2 : 4096; recs = realloc(recs, (size_t)caprec * sizeof *recs); } recs[nrec++] = own; goto nn_done; } }
+            nn_drop = 0;
             nn_draw(&nd);
+            if (nn_drop && !own.clear) goto nn_done;   /* GLITCH3: a mesh the guard refused */
             if (nrec == caprec) { caprec = caprec ? caprec * 2 : 4096; recs = realloc(recs, (size_t)caprec * sizeof *recs); }
             recs[nrec++] = own;
         }

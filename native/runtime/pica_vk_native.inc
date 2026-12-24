@@ -20,10 +20,12 @@ extern int albw_nn_live(int slot, uint32_t stamp);
 extern int albw_nn_held(int slot, uint32_t stamp);
 extern int albw_nn_guarded(int slot);
 extern int albw_nn_counts(int slot, int *out, int max);
+extern uint32_t albw_nn_relight(int slot); extern void albw_nn_relit(int slot, uint32_t stamp);   /* LIGHT3 */
 extern uint32_t pica_nb_va(void);
 extern uint32_t g_dd_listn;   /* pica.c: the command list in hand */
 extern int pica_vr_draw_eye(void), pica_overlay_replaying(void);
 extern int g_fi_replaying;
+extern unsigned albw_neighbour_frame(void);
 
 #define NN_SETS 64
 #define NN_BLK 4
@@ -43,14 +45,16 @@ typedef struct {
     int own;                         /* its draw uploaded light tables of its own (else: what an earlier draw left) */
     uint32_t seen;                   /* the last list the game drew this mesh itself: ours is left out of that list */
     uint32_t tree_vb;                /* TREEFILL: a tree mesh's vertex start, else 0 */
+    int bad;                         /* GLITCH3: refused by the guard: never drawn */
+    int relit;                       /* LIGHT3: its colours were taken again in this round */
 } NnRec;
 /* why a land draw the game submitted has no record (the area is not taken over while any has none) */
-enum { NN_OK, NN_PIPE, NN_TEX, NN_POS, NN_TABLES, NN_ROOM, NN_CAMERA, NN_SHADER, NN_FORM, NN_WHYS };
+enum { NN_OK, NN_PIPE, NN_TEX, NN_POS, NN_TABLES, NN_ROOM, NN_CAMERA, NN_SHADER, NN_FORM, NN_BAD, NN_WHYS };
 static const char *const nn_why_name[NN_WHYS] = { "", "pipeline not ready", "texture not copied", "positional light", "too many programs or tables", "no room in our buffer",
-    "no camera yet in the list", "interpreter shader", "vertex or index form" };
+    "no camera yet in the list", "interpreter shader", "vertex or index form", "refused by the guard" };
 #define NN_PEND 64
 typedef struct { int slot, parts, frozen, quiet, n, cap; uint32_t stamp; NnRec *r; char name[40];
-    struct { uint32_t key[4], nidx; int why; } pend[NN_PEND]; int npend, pover; } NnSet;
+    struct { uint32_t key[4], nidx; int why; } pend[NN_PEND]; int npend, pover; int relight, relists; } NnSet;
 
 static int nn_mode_v = -1, nn_repeat = 1, nn_seq_left;
 static float nn_shift[3] = { 0.f, 0.02f, 0.f };
@@ -324,6 +328,7 @@ static void nn_log_missing(const NnSet *s) {
     if (miss) fprintf(stderr, "pica_vk: native: %s (slot %d): %d of the model's %d meshes were never submitted by the game (index counts:%s)\n", s->name, s->slot, miss, n, b);
 }
 static int nn_interp_on(void);   /* FLASHFIX, below */
+static void nn_relight_list(void);   /* LIGHT3, below */
 static void nn_list_start(void) {
     if (nl.list == g_dd_listn) return;
     nl.list = g_dd_listn;
@@ -350,6 +355,7 @@ static void nn_list_start(void) {
     }
     nl.donor = nl.stencil_seen = nl.did_a = nl.did_b = nl.block_ok = nl.lands = 0; nl.seqn = 0; nl.run = 0; nl.last = 0; nl.seq[0] = 0;
     nn_nocc = 0;
+    nn_relight_list();
     nst.lists++;
     nn_report();
 }
@@ -367,6 +373,102 @@ static uint32_t nn_lights(void) {
     return m;
 }
 
+/* GLITCH3 (2026-12-24): PWR_ALBW_LAND_GUARD (default on; 0 = off). A copy's mesh is looked at once, as it is recorded (land, or a template model of objects_nb.inc):
+   its indices against its vertex bytes, every float attribute of the vertices used, every uniform row the program reads. A bad one is logged, its bytes saved
+   (PWR_ALBW_GUARD_DIR, else PWR_TEST_SHOT_DIR, else the working folder), never drawn, and the game's side asked for the copy again (neighbours.cpp, three times at most).
+   Met once in about 36 visits: huge triangles to the picture's middle (research/evidence/GLITCH1, GLITCH3). No code taken from elsewhere. */
+extern int albw_nn_bad(int slot, uint32_t stamp);
+static int nn_drop;                                   /* the game's draw in hand is a refused mesh's: not drawn either (pica_vk.c) */
+static struct { unsigned long long n, bad, ns; } nn_gst;
+static int nn_guard_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("PWR_ALBW_LAND_GUARD"); v = !(e && *e == '0'); fprintf(stderr, "pica_vk: guard: recorded meshes are checked %s (PWR_ALBW_LAND_GUARD=0: off)\n", v ? "ON" : "off"); }
+    return v;
+}
+#define NN_GUARD_POS 5000.f    /* no place in a course is this far out */
+#define NN_GUARD_ANY 1e6f
+/* 1: bad; what: a line about it; src: where in the game's memory the bad bytes came from (0: not from there) */
+static int nn_guard_look(const NnRec *r, char *what, size_t wn, uint32_t *src) {
+    const uint32_t *w = (const uint32_t *)(r->vsu + 96 * 16), *fa = (const uint32_t *)(r->vsu + 101 * 16);
+    const uint64_t perm = (uint64_t)w[8] | (uint64_t)w[9] << 32;
+    static uint32_t used[2048]; uint32_t top = 0;     /* (vertices of a draw: 16-bit indices) */
+    *src = 0;
+    if (!r->nidx) return 0;
+    for (uint32_t i = 0; i < r->nidx; i++) if (r->ishadow[i] > top) top = r->ishadow[i];
+    for (uint32_t a = 0; a < 12; a++) {
+        const uint32_t t = fa[4 * a + 2];
+        if (!(t & 0x100u)) continue;
+        const uint32_t size = (t >> 4 & 7) * ((t & 3) == 3 ? 4 : (t & 3) == 2 ? 2 : 1);
+        uint64_t end = r->asize;
+        for (int l = 0; l < 12; l++) if (r->ld[l].used && fa[4 * a] >= r->ld[l].roff && fa[4 * a] < r->ld[l].roff + r->ld[l].len) end = r->ld[l].roff + r->ld[l].len;
+        if (top > 65535 || (uint64_t)fa[4 * a] + (uint64_t)top * fa[4 * a + 1] + size > end) {
+            uint32_t i = 0; while (r->ishadow[i] != top) i++;
+            snprintf(what, wn, "index %u of %u is vertex %u: attribute %u ends before it", i, r->nidx, top, a);
+            return 1;
+        }
+    }
+    memset(used, 0, (top / 32 + 1) * 4);
+    for (uint32_t i = 0; i < r->nidx; i++) used[r->ishadow[i] >> 5] |= 1u << (r->ishadow[i] & 31);
+    for (uint32_t a = 0; a < 12; a++) {
+        const uint32_t t = fa[4 * a + 2], cnt = t >> 4 & 7;
+        if ((t & 0x103u) != 0x103u) continue;
+        const int pos = (perm >> (4 * a) & 15) == 0;
+        const float most = pos ? NN_GUARD_POS : NN_GUARD_ANY;
+        uint32_t bad = 0, first = 0, all = 0, nought = 0; float f[4] = { 0, 0, 0, 0 };
+        for (uint32_t v = 0; v <= top; v++) {
+            if (!(used[v >> 5] >> (v & 31) & 1)) continue;
+            float g[4] = { 0, 0, 0, 0 }; memcpy(g, r->vshadow + fa[4 * a] + (size_t)v * fa[4 * a + 1], cnt * 4 > 16 ? 16 : cnt * 4);
+            all++; nought += pos && g[0] == 0.f && g[1] == 0.f && g[2] == 0.f;
+            if (fabsf(g[0]) < most && fabsf(g[1]) < most && fabsf(g[2]) < most && fabsf(g[3]) < most) continue;   /* (false for NaN) */
+            if (!bad++) { first = v; memcpy(f, g, 16); }
+        }
+        if (nought > 8 && nought > all / 10) { snprintf(what, wn, "positions: %u of %u vertices are 0 0 0", nought, all); return 1; }
+        if (!bad) continue;
+        for (int l = 0; l < 12; l++) if (r->ld[l].used && fa[4 * a] >= r->ld[l].roff && fa[4 * a] < r->ld[l].roff + r->ld[l].len) *src = r->ld[l].src + (fa[4 * a] - r->ld[l].roff) + first * fa[4 * a + 1];
+        snprintf(what, wn, "%s (attribute %u): %u vertices of up to %u, the first %u: %g %g %g %g", pos ? "positions" : "vertex values", a, bad, top + 1, first, f[0], f[1], f[2], f[3]);
+        return 1;
+    }
+    for (int c = 0; c < 96; c++) {
+        if (!NN_READS(r->rows, c)) continue;
+        float f[4]; memcpy(f, r->vsu + c * 16, 16);
+        const float most = c >= 25 && c < 28 ? NN_GUARD_POS : NN_GUARD_ANY;
+        const int ok = fabsf(f[0]) < most && fabsf(f[1]) < most && fabsf(f[2]) < most && fabsf(f[3]) < most;
+        const int flat = c >= 25 && c < 28 && f[0] == 0.f && f[1] == 0.f && f[2] == 0.f;   /* (the model's own matrix) */
+        if (ok && !flat) continue;
+        snprintf(what, wn, "matrix row c%d: %g %g %g %g", c, f[0], f[1], f[2], f[3]);
+        return 1;
+    }
+    return 0;
+}
+/* a text header, then the vertex uniforms, the vertex bytes and the indices as recorded, and the vertex bytes' source as it is now */
+static void nn_guard_save(const NnRec *r, const char *name, int slot, int mesh, const char *what) {
+    static int n; if (n >= 24) return;
+    const char *d = getenv("PWR_ALBW_GUARD_DIR"); if (!d || !*d) d = getenv("PWR_TEST_SHOT_DIR"); if (!d || !*d) d = ".";
+    char p[700]; snprintf(p, sizeof p, "%s/guard_%02d_%s_s%d_m%d.bin", d, n++, name, slot, mesh);
+    FILE *f = fopen(p, "wb"); if (!f) { fprintf(stderr, "pica_vk: guard: %s could not be written\n", p); return; }
+    fprintf(f, "%s slot %d mesh %d frame %u: %s\nuniforms %u, vertices %u, indices %u (4 bytes each), source now %u\n", name, slot, mesh, albw_neighbour_frame(), what, VS_UBO_SIZE, r->asize, r->nidx, r->asize);
+    for (int l = 0; l < 12; l++) if (r->ld[l].used) fprintf(f, "loader %d from %08x, %u bytes at %u\n", l, r->ld[l].src, r->ld[l].len, r->ld[l].roff);
+    fprintf(f, "DATA\n");
+    fwrite(r->vsu, 1, VS_UBO_SIZE, f); fwrite(r->vshadow, 1, r->asize, f); fwrite(r->ishadow, 4, r->nidx, f);
+    for (int l = 0; l < 12; l++) if (r->ld[l].used) fwrite(g_mem + r->ld[l].src, 1, r->ld[l].len, f);
+    fclose(f);
+}
+/* 1: the mesh is not to be drawn */
+static int nn_guard(const NnRec *r, const NnSet *s, int mesh) {
+    if (!nn_guard_on()) return 0;
+    const uint64_t t0 = prof_ns();
+    char what[256]; uint32_t src;
+    const int bad = nn_guard_look(r, what, sizeof what, &src);
+    nn_gst.ns += prof_ns() - t0; nn_gst.n++; nn_gst.bad += (unsigned)bad;
+    if (nn_gst.n % 1000 == 0) fprintf(stderr, "pica_vk: guard: %llu meshes checked, %llu bad, %.1f us each\n", nn_gst.n, nn_gst.bad, (double)nn_gst.ns / 1e3 / (double)nn_gst.n);
+    if (!bad) return 0;
+    int same = 1; for (int l = 0; l < 12; l++) if (r->ld[l].used && memcmp(r->vshadow + r->ld[l].roff, g_mem + r->ld[l].src, r->ld[l].len)) same = 0;
+    static unsigned told;
+    if (told++ < 200) fprintf(stderr, "pica_vk: guard: BAD MESH REFUSED: %s slot %d mesh %d (%u indices, key %08x %08x): %s; from %08x (the game's memory %s now), stamp %u, list %u, frame %u\n",
+                              s->name, s->slot, mesh, r->nidx, r->key[0], r->key[1], what, src, same ? "holds the same" : "holds something else", s->stamp, nl.list, albw_neighbour_frame());
+    nn_guard_save(r, s->name, s->slot, mesh, what);
+    return 1;
+}
 static uint32_t nn_fill_tree_vb(int slot, const NbLd *ld);   /* TREEFILL */
 static int nn_record(NnRec *r, const NnSet *s, const uint32_t key[4], const NnDraw *d) {
     Pipe *e = pipe_get(d->k, 0, 0);
@@ -403,6 +505,10 @@ static int nn_record(NnRec *r, const NnSet *s, const uint32_t key[4], const NnDr
     r->vshadow = malloc(d->asize); r->ishadow = malloc((size_t)d->nidx * 4);
     for (int l = 0; l < 12; l++) if (d->ld[l].used) memcpy(r->vshadow + d->ld[l].roff, g_mem + d->ld[l].src, d->ld[l].len);
     for (uint32_t i = 0; i < d->nidx; i++) r->ishadow[i] = d->fastmap[d->slots[i]];
+    if (nn_guard(r, s, s->n)) {   /* GLITCH3 (a template model's: not recorded, asked for again) */
+        r->bad = 1; r->tree_vb = 0;
+        if (s->slot < 0) { free(r->vshadow); free(r->ishadow); nn_drop = 1; albw_nn_bad(-1, 0); return NN_BAD; }
+    }
     r->voff = nn_put(r->vshadow, d->asize); r->ioff = nn_put(r->ishadow, (VkDeviceSize)d->nidx * 4);
     r->phash = nn_prog_hash(); r->lmask = nn_lut_mask(); r->lhash = nn_lut_hash(r->lmask);
     {   static uint64_t ph[NN_PROGS]; static VkDeviceSize po[NN_PROGS]; int i = 0; while (i < nn_nprog && ph[i] != r->phash) i++;
@@ -516,6 +622,35 @@ static void nn_compare(const NnSet *s, const NnRec *r, const NnDraw *d) {
     }
 }
 
+/* LIGHT3: the record's colours and light directions, from the draw the game makes of the same mesh now (its light sets are others, or changed) */
+static void nn_relight(NnRec *r, const NnDraw *d) {
+    const uint32_t lights = nn_lights();
+    for (int l = 0; l < 8; l++) if ((lights >> l & 1) && !(R(0x140 + 0x10 * l + 9) & 1)) return;   /* (positional: as when recorded, not taken) */
+    memcpy(r->fsu, d->fsu, UBO_SIZE); r->lights = lights;
+    memset(r->ldir, 0, sizeof r->ldir); memset(r->sdir, 0, sizeof r->sdir);
+    for (int l = 0; l < 8; l++) {
+        if (!(lights >> l & 1)) continue;
+        const int b = 0x140 + 0x10 * l;
+        const float v[3] = { pica_f16(R(b + 4)), pica_f16(R(b + 4) >> 16), pica_f16(R(b + 5)) };
+        const float sp[3] = { nn_s11(R(b + 6)), nn_s11(R(b + 6) >> 16), nn_s11(R(b + 7)) };
+        nn_to_world((const float (*)[4])nl.cam, v, r->ldir[l]); nn_to_world((const float (*)[4])nl.cam, sp, r->sdir[l]);
+    }
+    r->relit = 1;
+}
+/* each list: a round begins when asked for, ends when every record had its draw, or after 60 lists with land of it (what the game does not submit keeps its colours) */
+static void nn_relight_list(void) {
+    for (int i = 0; i < nn_nset; i++) {
+        NnSet *s = &nn_set[i];
+        const uint32_t ask = s->slot >= 0 ? albw_nn_relight(s->slot) : 0;
+        if (!ask || ask != s->stamp) { s->relight = 0; continue; }
+        if (!s->frozen) continue;                                     /* (its first record is still being made: afterwards) */
+        if (!s->relight) { s->relight = 1; s->relists = 0; for (int j = 0; j < s->n; j++) s->r[j].relit = 0; continue; }
+        int left = 0; for (int j = 0; j < s->n; j++) left += !s->r[j].relit && !s->r[j].bad;
+        if (left && ++s->relists < 60) continue;
+        fprintf(stderr, "pica_vk: native: %s (slot %d): colours taken again: %d of %d draws, %d lists\n", s->name, s->slot, s->n - left, s->n, s->relists);
+        s->relight = 0; nn_gen++; albw_nn_relit(s->slot, ask);
+    }
+}
 /* a land draw of a selected area: recorded if new, else (check) compared */
 static void nn_land(const NnDraw *d, uint32_t va) {
     if (cur_c->w != 240 || cur_c->h != 400) return;
@@ -526,6 +661,8 @@ static void nn_land(const NnDraw *d, uint32_t va) {
     NnRec *r = NULL;
     for (int i = 0; i < s->n; i++) if (!memcmp(s->r[i].key, key, 16)) { r = &s->r[i]; break; }
     if (r) r->seen = nl.list;   /* the game draws this mesh in this list: ours stays out of it */
+    if (r && s->relight && !r->relit && nl.donor && !r->bad && d->nidx == r->nidx) nn_relight(r, d);   /* LIGHT3 */
+    if (r && r->bad) nn_drop = 1;   /* GLITCH3 */
     if (nn_mode_v == 1 && s->frozen) nst.still++;
     if (!nl.donor) { nst.nodonor++; if (!r && !s->frozen) nn_pend(s, key, d->nidx, NN_CAMERA); return; }
     /* a record made from a draw that uploaded no light tables of its own gives way to the same mesh with its own upload */
@@ -535,6 +672,7 @@ static void nn_land(const NnDraw *d, uint32_t va) {
         static NnRec tmp;
         const int why = nn_record(&tmp, s, key, d);
         if (why) { if (!r) nn_pend(s, key, d->nidx, why); return; }
+        if (tmp.bad) { nn_drop = 1; albw_nn_bad(s->slot, s->stamp); }   /* GLITCH3 */
         if (r) { free(r->vshadow); free(r->ishadow); tmp.seen = nl.list; *r = tmp; nn_gen++; return; }
         if (s->n == s->cap) {
             const int cap = s->cap ? s->cap * 2 : 64;
@@ -594,6 +732,7 @@ static void nn_plan(void) {
             if (!(live[i >> 5] >> (i & 31) & 1)) continue;
             for (int j = 0; j < nn_set[i].n; j++) {
                 NnRec *r = &nn_set[i].r[j];
+                if (r->bad) continue;   /* GLITCH3 */
                 if (nn_ndraw == nn_cdraw) { nn_cdraw = nn_cdraw ? nn_cdraw * 2 : 4096; nn_draw_r = realloc(nn_draw_r, (size_t)nn_cdraw * sizeof *nn_draw_r); nn_draw_copy = realloc(nn_draw_copy, (size_t)nn_cdraw * 4); }
                 nn_draw_r[nn_ndraw] = r; nn_draw_copy[nn_ndraw++] = (uint32_t)k;
                 if (k) continue;
@@ -744,7 +883,7 @@ static void nn_draw_interp(const DsState *ds, const uint8_t *vsu) {
     nn_list_start();
     if (pica_overlay_replaying() || g_fi_replaying) return;
     if (!pica_nb_va()) {   /* (as nn_draw: the land's own draws give no camera) */
-        if (nobj_nown && cur_c->w == 240 && cur_c->h == 400) nobj_own_check(vsu);
+        if (nobj_nown && cur_c->w == 240 && cur_c->h == 400) nobj_own_check((const uint8_t *)pica_vs_cf);   /* (as the game has them: DOOR2 moves a door's in vsu) */
         nn_donor(ds);
     }
     nn_order(ds);
@@ -792,7 +931,7 @@ static void nn_draw(NnDraw *d) {
         const uint32_t bl = R(0x101); const int blended = d->k->blend_on && !((bl >> 16 & 15) == 1 && (bl >> 20 & 15) == 0);
         nn_seq(!d->ds->dt ? (d->ds->ste ? 'T' : 'D') : d->ds->ste ? 'S' : land ? (blended ? 'n' : 'N') : va ? (blended ? 'o' : 'O') : (blended ? 'g' : 'G'));
     }
-    if (!va && nobj_nown && cur_c->w == 240 && cur_c->h == 400) nobj_own_check(d->vsu);   /* (H80) */
+    if (!va && nobj_nown && cur_c->w == 240 && cur_c->h == 400) nobj_own_check((const uint8_t *)pica_vs_cf);   /* (H80) */
     if (va) { if (!nobj_take(d, va)) nn_land(d, va); }
     else nn_donor(d->ds);
     nn_order(d->ds);

@@ -26,6 +26,7 @@ struct {
     unsigned reshown;
 } g_fp;
 std::atomic<bool> g_fpv_on{false};      // switched on (video.c's thread flips it)
+std::atomic<bool> g_fpv_susp{false};    // CAMERAS: a title or scene view has the frame: as if off (Link shown, sticks the game's), on again after
 std::atomic<bool> g_fpv_live{false};    // the hooks are in: the button, R3 and input.c listen
 std::atomic<float> g_fpv_stick{0.f};    // input.c: turn the left stick by this (radians, + = left)
 std::atomic<bool> g_fpv_rstick{false};  // input.c: the right stick is not the game's
@@ -80,13 +81,13 @@ void FpvFrame(const float V[12], const float head_rot[9], const float head_pos[3
     const auto now = std::chrono::steady_clock::now();
     double dt = have ? std::chrono::duration<double>(now - last).count() : 0.0; last = now; have = true;
     if (!(dt >= 0.0)) dt = 0.0; if (dt > 0.1) dt = 0.1;
-    const bool on = g_fpv_on.load();
+    const bool on = g_fpv_on.load() && !g_fpv_susp.load();
     const bool play = albw_play_sticks() != 0;
     const unsigned loads = albw_state_loads();
     if (loads != g_fp.loads) { g_fp.loads = loads; g_fp.latched = false; }   // a loaded state: Link is somewhere else
     if (!on || reset) g_fp.latched = false;
     double p[3] = {0, 0, 0};
-    const char* why = on ? FpvPlace(p) : "switched off";
+    const char* why = on ? FpvPlace(p) : g_fpv_on.load() ? "suspended for a scene" : "switched off";
     const bool was = g_fp.view;
     g_fp.view = why == nullptr;
     g_fpv_rstick.store(on && play);
@@ -174,7 +175,7 @@ void FpvLinkHook(CPU* c) {
     if (!l || c->r[0] != l) return;
     FpvHandsLook(l);
     double p[3];
-    const bool want = g_fpv_on.load() && FpvPlace(p) == nullptr;
+    const bool want = g_fpv_on.load() && !g_fpv_susp.load() && FpvPlace(p) == nullptr;
     if (!want && !g_fp.body && !g_fp.hand[0] && !g_fp.hand[1]) return;
     const u32 body = rd32(l + 0x600);
     if (!body || !Mapped(body + 0x144) || rd32(body) != FpvBodyVt) return;
@@ -209,7 +210,7 @@ void FpvLinkHook(CPU* c) {
 }
 // the game's own show of the body while we hold it hidden: kept hidden, what it wanted remembered
 void FpvShowHook(CPU* c) {
-    if (g_fp.ours || !g_fp.body || c->r[0] != g_fp.body || !g_fpv_on.load()) return;
+    if (g_fp.ours || !g_fp.body || c->r[0] != g_fp.body || !g_fpv_on.load() || g_fpv_susp.load()) return;
     double p[3];
     if (FpvPlace(p) != nullptr) return;
     g_fp.body_wants = c->r[1] != 0;

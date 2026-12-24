@@ -850,11 +850,26 @@ int Overlay::NamePromptResult(std::string* name) {
     return state == 2 ? 1 : 2;
 }
 
+// LOWER1: the name box in the headset (video.c PWR_ALBW_VR_LOWER): 4:3, as large as the view, with letters to choose on a controller
+extern "C" int video_vr_lower(void);
+static std::array<std::atomic<float>, 4> name_box{};
+static std::atomic<bool> name_box_up{false};
+extern "C" int albw_name_box_rect(float r[4]) {
+    if (!name_box_up.load()) return 0;
+    for (int i = 0; i < 4; i++) r[i] = name_box[i].load();
+    return 1;
+}
 // The name box: the game's question in the menu's look, a field holding the name the game offered (typed with the
 // keyboard; on a Steam Deck, Steam + X brings up Steam's keyboard), OK (Enter, A) and Cancel (Esc, B)
 void Overlay::DrawNamePrompt(float scale, bool appearing) {
     ImGuiIO& io = ImGui::GetIO();
-    const ImVec2 size{560.f * scale, 250.f * scale};
+    const bool letters_shown = video_vr_lower() != 0;
+    const float fit_w = std::min(io.DisplaySize.x, io.DisplaySize.y * 4.f / 3.f) * .98f, font_up = letters_shown ? fit_w / (560.f * scale) : 1.f;
+    const ImVec2 size{letters_shown ? fit_w : 560.f * scale, letters_shown ? fit_w * .75f : 250.f * scale};
+    if (letters_shown) {
+        name_box[0] = (io.DisplaySize.x - size.x) * .5f; name_box[1] = (io.DisplaySize.y - size.y) * .5f; name_box[2] = size.x; name_box[3] = size.y;
+        name_box_up = true;
+    }
     ImGui::SetNextWindowPos({io.DisplaySize.x * .5f, io.DisplaySize.y * .5f}, ImGuiCond_Always, {.5f, .5f});
     ImGui::SetNextWindowSize(size, ImGuiCond_Always);
     ImGui::Begin("##nameprompt", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoTitleBar |
@@ -868,13 +883,14 @@ void Overlay::DrawNamePrompt(float scale, bool appearing) {
         draw->PopClipRect();
     }
     ImGui::PushStyleColor(ImGuiCol_Text, Theme::Cyan);
+    if (letters_shown) ImGui::SetWindowFontScale(font_up);
     ImGui::TextUnformatted("Your name");
     ImGui::PopStyleColor();
     ImGui::Spacing();
     bool ok = false, cancel = false;
     {
         std::scoped_lock lock{mutex};
-        if (appearing) ImGui::SetKeyboardFocusHere();
+        if (appearing && !letters_shown) ImGui::SetKeyboardFocusHere();
         ImGui::SetNextItemWidth(-FLT_MIN);
         // (name_max counts letters, as the game does: an accented one or a kana takes two or three bytes)
         const auto fit = [](ImGuiInputTextCallbackData* data) {
@@ -890,14 +906,40 @@ void Overlay::DrawNamePrompt(float scale, bool appearing) {
     }
     ImGui::Spacing();
     ImGui::PushStyleColor(ImGuiCol_Text, Theme::TextDim);
+    if (letters_shown) {
+        ImGui::PopStyleColor();
+        static const char* const rows[] = {"ABCDEFGHIJKLM", "NOPQRSTUVWXYZ", "abcdefghijklm", "nopqrstuvwxyz", "0123456789-.!"};
+        const float gap = ImGui::GetStyle().ItemSpacing.x * .4f, cell = (ImGui::GetContentRegionAvail().x - gap * 12.f) / 13.f;
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {gap, gap});
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0.f, 0.f});
+        std::scoped_lock lock{mutex};
+        std::string now = name_text.data();
+        int letters = 0;
+        for (const char c : now) letters += (c & 0xC0) != 0x80;
+        const auto add = [&](char c) { if (letters < name_max && now.size() + 2 < name_text.size()) now += c, letters++; };
+        const auto drop = [&] { while (!now.empty()) { const bool more = (now.back() & 0xC0) == 0x80; now.pop_back(); if (!more) break; } };
+        for (const char* row : rows)
+            for (int i = 0; row[i]; i++) {
+                const char label[2] = {row[i], 0};
+                if (i) ImGui::SameLine();
+                if (ImGui::Button(label, {cell, cell * .92f})) add(row[i]);
+            }
+        if (ImGui::Button("Space", {cell * 6.5f + gap * 6.f, cell * .92f})) add(' ');
+        ImGui::SameLine();
+        if (ImGui::Button("Delete", {-FLT_MIN, cell * .92f})) drop();
+        ImGui::PopStyleVar(2);
+        std::snprintf(name_text.data(), name_text.size(), "%s", now.c_str());
+        ImGui::PushStyleColor(ImGuiCol_Text, Theme::TextDim);
+    } else
     ImGui::TextWrapped("Up to %d letters. Enter or OK keeps it, Esc or Cancel goes back. On a Steam Deck, Steam + X opens a keyboard.", name_max);
     ImGui::PopStyleColor();
     ImGui::Spacing();
     const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * .5f;
+    if (letters_shown && appearing) ImGui::SetKeyboardFocusHere();
     if (ImGui::Button("OK", {half, 0.f})) ok = true;
     ImGui::SameLine();
     if (ImGui::Button("Cancel", {-FLT_MIN, 0.f})) cancel = true;
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight)) cancel = true;
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(letters_shown ? ImGuiKey_GamepadFaceDown : ImGuiKey_GamepadFaceRight)) cancel = true;
     ImGui::End();
     if (ok || cancel) {
         {
@@ -905,6 +947,7 @@ void Overlay::DrawNamePrompt(float scale, bool appearing) {
             if (ok && !name_text[0]) ok = false, cancel = true;   // (an empty name: as Cancel)
         }
         name_state = ok ? 2 : 3;
+        name_box_up = false;
         visible = false;   // (as SetVisible(false), without saving settings: nothing of them changed)
     }
 }

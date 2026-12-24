@@ -514,11 +514,12 @@ extern "C" void albw_overlay_textures(const uint32_t* keys, int count, int cover
 // ---- the touch screen on the top screen (pica.c draws it again from the game's own draws) ----
 // Its menus whenever they show (any frame but play's and the title's prompt), and in play the map when pulled up.
 // PWR_ALBW_OVERLAY=1 shows it always, =0 never (tests).
+extern "C" int albw_vr_story(void);   // vr_camera.cpp (CAMERAS): the opening's paintings in the headset's own view
 extern "C" int albw_overlay_wanted(void) {
     static int force = -2;
     if (force == -2) { const char* e = std::getenv("PWR_ALBW_OVERLAY"); force = e ? std::atoi(e) : -1; }
     if (force >= 0) return force;
-    if (P::original.load(std::memory_order_relaxed)) return 0;   // (3DS mode: the touch screen is shown)
+    if (P::original.load(std::memory_order_relaxed)) return albw_vr_story() && FrameKind() == FrameStory;   // (3DS mode: the touch screen is shown; but the paintings' text goes on the HUD panel)
     switch (FrameKind()) {
     case FrameMenu: return ItemGoingIn() ? 0 : 1;
     case FrameTitle: case FrameStory: return 1;   // (its prompt, its text alone: albw_overlay_hidden_texture)
@@ -553,7 +554,7 @@ float title_now[4];
 bool title_frame, title_text, title_text_now;           // a frame of the title's; its text drawn (the last frame, this one)
 float story_alpha, story_alpha_now;                     // the story's text's opacity (the last frame, this one)
 bool TitleShown() { return !P::original.load(std::memory_order_relaxed) && FrameKind() == FrameTitle; }
-bool StoryShown() { return !P::original.load(std::memory_order_relaxed) && FrameKind() == FrameStory; }
+bool StoryShown() { return (albw_vr_story() || !P::original.load(std::memory_order_relaxed)) && FrameKind() == FrameStory; }
 void TitleCard(float box[4]) {   // (title_lock held)
     box[0] = title_box[0] - kTitlePadX;
     box[1] = title_box[1] + kTitlePadX;
@@ -1541,6 +1542,7 @@ std::atomic<uint32_t> culling_widened{0};
 extern "C" int albw_vr2_on(void);
 extern "C" unsigned albw_neighbour_frame(void);
 extern "C" int albw_vr2_eye(void);
+extern "C" int albw_vr2_intro_eye(void);   // INTRO1
 extern "C" int albw_vr2_tangents(int eye, float t[4], int culling);
 extern "C" void albw_vr2_note_frustum(int eye, const float game[4], const float wrote[4], float near_plane);
 extern "C" void albw_vr2_note_frustum_skip(void);
@@ -2039,7 +2041,7 @@ bool wide_camera_test = false;
 // draw of one of the eyes (the target of the last 0x12FC20: 0 left, 1 right) becomes that eye's rendered field of the headset, at the same near plane.
 bool VrFrustum(CPU* c) {
     if (!albw_vr2_on()) return false;
-    const int eye = albw_vr2_eye();
+    const int world = albw_vr2_eye(), eye = world >= 0 ? world : albw_vr2_intro_eye();   // (INTRO1: the title's Triforce)
     float tn[4];
     if (eye < 0 || !albw_vr2_tangents(eye, tn, 0)) return false;
     const float t = Fs(c->s[0]), b = Fs(c->s[1]), l = Fs(c->s[2]), r = Fs(c->s[3]), native = 400.f / 240.f;
