@@ -8,7 +8,7 @@
 // game's cull boxes of a moved mesh widened by what moved (the file's, and the game's own in memory).
 //   PWR_ALBW_STRAIGHTEN=1 or not set  everything; View + D-pad down / up then shows the original / the straightened shape while playing
 //   PWR_ALBW_STRAIGHTEN=0             off: the game's shapes
-//   PWR_ALBW_STRAIGHTEN=<list>        only these groups: sanctuary,signs,walls,arches,fences,palms,bushes,graves
+//   PWR_ALBW_STRAIGHTEN=<list>        only these groups: sanctuary,signs,walls,arches,fences,palms,bushes,graves,castle,statues
 //   PWR_ALBW_STRAIGHTEN_NORMALS=1   the normals follow the shear too (the front is then lit a shade greyer; default: the authored ones, lit as before)
 // kStraightFence: a shear for fences. A post (higher than wide) that already stands (leans under 8 degrees: the north-south runs) stays; a rail's points go with
 // the post nearest to them, so a rail stays joined at both ends; a water trough (wide both ways and high) stays. Measured per connected piece from the points.
@@ -16,8 +16,8 @@
 // at `still` and north of it not at all; between, in proportion. With h = height above the base, t = tan(degrees):
 // s = clamp((z - still) / max(full - t*h - still, 0.05), 0, 1), dz = t*h*s. (z: the world's for terrain, the model's for an actor.) The first box wins.
 enum : int { kStraightShear, kStraightFence, kStraightFront };
-enum : int { kGsSanctuary, kGsSigns, kGsWalls, kGsArches, kGsFences, kGsPalms, kGsBushes, kGsGraves, kGsN };
-constexpr const char* kGsName[kGsN] = {"sanctuary", "signs", "walls", "arches", "fences", "palms", "bushes", "graves"};
+enum : int { kGsSanctuary, kGsSigns, kGsWalls, kGsArches, kGsFences, kGsPalms, kGsBushes, kGsGraves, kGsCastle, kGsStatues, kGsN };
+constexpr const char* kGsName[kGsN] = {"sanctuary", "signs", "walls", "arches", "fences", "palms", "bushes", "graves", "castle", "statues"};
 // archive: the area; actor: nullptr = the area's terrain model, else World/Actor/<actor>.bch in the area's archive; material: nullptr = every mesh; place: an
 // actor's place (the terrain's is the area's middle); lo..hi: the world box the rule takes; base: the height that stays put. A point takes the first rule it is in.
 struct StraightRule { const char* archive; const char* actor; const char* material; float place[3]; float lo[3], hi[3]; float base, degrees; int mode, group; float full = 0.f, still = 0.f; };
@@ -123,6 +123,45 @@ constexpr StraightRule kStraightRules[] = {
     {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-17.0050f, 0.3500f, -46.9500f}, {-15.9950f, 0.5500f, -45.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -46.12f, -46.88f},   // low wall, front foot at z -46
     {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-17.0050f, 0.3500f, -42.9500f}, {-11.9950f, 0.5500f, -41.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -42.12f, -42.88f},   // low wall, front foot at z -42
     {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-8.0050f, 0.3500f, -42.9500f}, {0.0050f, 0.5500f, -41.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -42.12f, -42.88f},   // low wall, front foot at z -42
+    // CASTLE2 (research/evidence/CASTLE1 rows.txt, stage A, in its order): the inner part of Hyrule Castle (FieldLight18). The first box wins, keep the order.
+    // Stage B (the outer front wall, its towers, the main gate) is left out: five painted soldiers on that wall would vanish behind it
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-2.1f, -0.1f, -19.7f}, {2.1f, 2.8f, -18.2f}, 0.f, 27.f, kStraightShear, kGsCastle},   // porch, panel behind the door
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-3.1f, -0.1f, -14.f}, {3.1f, 1.02f, -12.4f}, 0.f, 27.f, kStraightShear, kGsCastle},   // porch, plinths
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-3.1f, -0.1f, -19.7f}, {3.1f, 5.3f, -12.4f}, 0.5f, 33.69f, kStraightShear, kGsCastle},   // porch (base .5, as its door)
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-4.13f, 2.9f, -17.f}, {4.13f, 3.6f, -15.9f}, 0.5f, 33.69f, kStraightShear, kGsCastle},   // porch, ends of its gable
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-9.f, 3.93f, -18.f}, {-4.5f, 5.3f, -16.6f}, -3.17f, 20.f, kStraightShear, kGsCastle},   // lantern towers, knobs
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {4.5f, 3.93f, -18.f}, {9.f, 5.3f, -16.6f}, -3.17f, 20.f, kStraightShear, kGsCastle},   // lantern towers, knobs
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-10.f, -0.1f, -19.7f}, {10.f, 5.3f, -12.4f}, 0.f, 33.69f, kStraightShear, kGsCastle},   // the four lantern towers
+    {"FieldLight18", nullptr, "m_sp_casroof", {0, 0, 0}, {-3.3f, 3.2f, -19.6f}, {3.3f, 3.3f, -18.9f}, -100.f, 0.9502f, kStraightShear, kGsCastle},   // porch roof, foot at the back
+    {"FieldLight18", nullptr, "m_sp_casroof", {0, 0, 0}, {-3.3f, 3.2f, -19.6f}, {3.3f, 5.1f, -16.9f}, 0.5f, 33.69f, kStraightShear, kGsCastle},   // porch roof
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-15.05f, -0.1f, -22.9f}, {15.05f, 3.05f, -21.6f}, 0.f, 15.f, kStraightShear, kGsCastle},   // side doors, panel
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-15.05f, -0.1f, -21.5f}, {15.05f, 3.05f, -19.3f}, 0.f, 33.69f, kStraightShear, kGsCastle},   // side doors, frame
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-10.7f, 1.9f, -20.5f}, {10.7f, 3.1f, -18.9f}, -100.f, 0.9502f, kStraightShear, kGsCastle},   // 2 corbels beside the side doors
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-16.2f, 1.9f, -20.5f}, {16.2f, 3.1f, -19.f}, -100.f, 0.559f, kStraightShear, kGsCastle},   // 2 corbels beside the side doors
+    {"FieldLight18", nullptr, "m_sp_caswall", {0, 0, 0}, {-14.99f, -0.1f, -22.1f}, {14.99f, 3.1f, -14.9f}, 0.f, 33.69f, kStraightFront, kGsCastle, -19.f, -26.f},   // courtyard front wall
+    {"FieldLight18", nullptr, "m_sp_caswall", {0, 0, 0}, {-16.1f, -0.1f, -22.1f}, {16.1f, 3.1f, -21.5f}, 0.f, 33.69f, kStraightFront, kGsCastle, -19.f, -26.f},   // courtyard front wall, its corners
+    {"FieldLight18", nullptr, "m_sp_casedge", {0, 0, 0}, {-16.6f, 1.7f, -24.49f}, {16.6f, 3.3f, -18.9f}, -100.f, 0.9502f, kStraightFront, kGsCastle, -21.9f, -24.5f},   // terrace over it
+    {"FieldLight18", nullptr, "m_sp_casedge", {0, 0, 0}, {-11.6f, 1.7f, -18.9f}, {11.6f, 3.3f, -14.9f}, -100.f, 0.9502f, kStraightFront, kGsCastle, -21.9f, -24.5f},   // terrace over it
+    {"FieldLight18", nullptr, "m_sp_casfioor", {0, 0, 0}, {-16.6f, 1.7f, -24.49f}, {16.6f, 3.3f, -18.9f}, -100.f, 0.9502f, kStraightFront, kGsCastle, -21.9f, -24.5f},   // terrace over it
+    {"FieldLight18", nullptr, "m_sp_casfioor", {0, 0, 0}, {-11.6f, 1.7f, -18.9f}, {11.6f, 3.3f, -14.9f}, -100.f, 0.9502f, kStraightFront, kGsCastle, -21.9f, -24.5f},   // terrace over it
+    {"FieldLight18", nullptr, "m_sp_simbolhyrule", {0, 0, 0}, {-16.6f, 1.7f, -24.49f}, {16.6f, 3.3f, -18.9f}, -100.f, 0.9502f, kStraightFront, kGsCastle, -21.9f, -24.5f},   // terrace over it
+    {"FieldLight18", nullptr, "m_o_grassAalp", {0, 0, 0}, {-15.2f, 0.2f, -20.3f}, {15.2f, 0.4f, -13.4f}, 0.f, 33.69f, kStraightShear, kGsCastle},   // grass fringe
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-2.1f, 2.45f, -29.7f}, {2.1f, 5.65f, -27.9f}, 2.5f, 28.f, kStraightShear, kGsCastle},   // upper porch, panel behind the door
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-3.1f, 2.45f, -24.7f}, {3.1f, 3.52f, -23.4f}, 2.5f, 27.f, kStraightShear, kGsCastle},   // upper porch, plinths
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-5.f, 6.43f, -28.f}, {-4.f, 7.8f, -26.6f}, -0.67f, 20.f, kStraightShear, kGsCastle},   // upper lantern towers, knobs
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {4.f, 6.43f, -28.f}, {5.f, 7.8f, -26.6f}, -0.67f, 20.f, kStraightShear, kGsCastle},   // upper lantern towers, knobs
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-6.f, 2.45f, -29.8f}, {6.f, 7.8f, -23.4f}, 2.5f, 33.69f, kStraightShear, kGsCastle},   // upper porch and two lantern towers
+    {"FieldLight18", nullptr, "m_sp_casroof", {0, 0, 0}, {-3.3f, 5.2f, -30.6f}, {3.3f, 7.6f, -26.9f}, 2.5f, 33.69f, kStraightShear, kGsCastle},   // upper porch roof
+    {"FieldLight18", nullptr, "m_sp_castlehyrule", {0, 0, 0}, {-16.6f, 2.45f, -32.1f}, {16.6f, 5.6f, -26.9f}, 2.5f, 33.69f, kStraightFront, kGsCastle, -28.5f, -32.f},   // upper side doors, frames
+    {"FieldLight18", nullptr, "m_sp_casedge", {0, 0, 0}, {-24.f, 4.2f, -40.1f}, {24.f, 5.8f, -26.3f}, -100.f, 0.9502f, kStraightFront, kGsCastle, -29.6f, -40.f},   // upper block, lower ledge
+    {"FieldLight18", nullptr, "m_sp_casedge", {0, 0, 0}, {-24.f, 7.2f, -34.1f}, {24.f, 8.8f, -30.3f}, -100.f, 1.9886f, kStraightFront, kGsCastle, -27.45f, -40.f},   // upper block, top ledge
+    {"FieldLight18", nullptr, "m_sp_caswall", {0, 0, 0}, {-24.f, 2.45f, -40.2f}, {24.f, 8.6f, -24.9f}, 2.5f, 33.69f, kStraightFront, kGsCastle, -28.4f, -40.f},   // upper block, walls
+    {"FieldLight18", nullptr, "m_sp_casroof", {0, 0, 0}, {-24.f, 4.9f, -33.1f}, {24.f, 6.9f, -27.5f}, 2.5f, 33.69f, kStraightFront, kGsCastle, -28.4f, -40.f},   // upper block, roof
+    // the castle doors, to follow their frames (place 0,0,0: the model's own space through its bones)
+    {"FieldLight18", "DoorHyruleLarge", nullptr, {0, 0, 0}, {-9.f, -9.f, -9.f}, {9.f, 9.f, 9.f}, 0.f, 33.69f, kStraightShear, kGsCastle},   // doors
+    {"FieldLight18", "DoorHyruleSmall", nullptr, {0, 0, 0}, {-9.f, -9.f, -9.f}, {9.f, 9.f, 9.f}, 0.f, 28.8f, kStraightShear, kGsCastle},   // doors
+    // the hint statues (one model in every archive)
+    {"FieldLight20", "StatueHint", nullptr, {0, 0, 0}, {-9.f, -9.f, -9.f}, {9.f, 9.f, 9.f}, 0.f, 15.f, kStraightFront, kGsStatues, 1.03f, -0.45f},   // hint statues
 };
 std::atomic<int> straight_want{-1};   // -1: not read yet
 std::atomic<unsigned> straight_switches{0};
@@ -246,13 +285,19 @@ int StraightBytes(std::vector<uint8_t>& raw, const char* archive, const char* ac
             if (pa->fixed || pa->type != BCH_TYPE_F32) { std::fprintf(stderr, "albw: straighten: %s mesh %d: its positions are not floats: left as it is\n", actor ? actor : archive, k); continue; }
             const uint32_t nv = m->vertex_count;
             std::vector<int> bone(nv, -1);   // (rigid sub-meshes: their points are in their bone's space)
+            // CASTLE2: which of the sub-mesh's bones, per point (the castle doors and the church door: 4 in one). Every other model has been checked
+            // with the first one and is kept that way (research/evidence/CASTLE2)
+            const BchAttrib* ba = rules[0]->group == kGsCastle || (rules[0]->actor && !std::strcmp(rules[0]->actor, "DoorChurch")) ? bch_mesh_attr(m, BCH_ATTR_BONE_INDEX) : nullptr;
             for (int si = 0; si < m->submesh_count; si++) {
                 const BchSubMesh* sm = &m->submeshes[si];
-                if (sm->skinning != 2 || !sm->bone_count || sm->bones[0] >= md->bone_count) continue;
+                if (sm->skinning != 2 || !sm->bone_count || (!ba && sm->bones[0] >= md->bone_count)) continue;
                 const uint8_t* ix = raw.data() + (sm->indices - bf.data);
                 for (uint32_t e = 0; e < sm->index_count; e++) {
                     const uint32_t v = sm->index_16bit ? static_cast<uint32_t>(ix[2 * e] | ix[2 * e + 1] << 8) : ix[e];
-                    if (v < nv) bone[v] = sm->bones[0];
+                    if (v >= nv) continue;
+                    int of = 0;
+                    if (ba) { float b[4]; bch_vertex_attr(m, ba, v, b); const int n = static_cast<int>(b[0] + .5f); if (n >= 0 && n < sm->bone_count && n < 20) of = n; }
+                    if (sm->bones[of] < md->bone_count) bone[v] = sm->bones[of];
                 }
             }
             uint8_t* vb = raw.data() + (m->vertices - bf.data);
