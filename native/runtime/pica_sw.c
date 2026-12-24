@@ -2839,6 +2839,7 @@ void pica_sw_draw(int indexed) {
         extern uint32_t albw_tree_skip(uint32_t *idx, uint32_t n, uint32_t vb, uint32_t stride);
         n = albw_tree_skip(idx, n, vtx_va(R(0x203)), R(0x205) >> 16 & 0xff);
         { extern void albw_wall_see(uint32_t vb, uint32_t stride); albw_wall_see(vtx_va(R(0x203)), R(0x205) >> 16 & 0xff); }   /* WALLEND (albw/wall_end_api.inc) */
+        { extern void albw_straight_see(uint32_t vb, uint32_t stride); albw_straight_see(vtx_va(R(0x203)), R(0x205) >> 16 & 0xff); }   /* STRAIGHT2 (albw/straighten_api.inc) */
         if (!n) return;
     }
     /* (the touch screen's replays are shaded here for their boxes, pica.c pica_overlay_skip; the course HUD's placing pass

@@ -1794,6 +1794,18 @@ static int combo_event(const SDL_Event *e) {   /* 1: a combo went off, the event
             return 1;
         }
     }
+    /* STRAIGHT2 (PWR_ALBW_STRAIGHTEN=1): View (Back) + D-pad down = the sanctuary as the game has it, D-pad up = straightened; neither button reaches the game */
+    if (e->type == SDL_CONTROLLERBUTTONDOWN && (e->cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP || e->cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_DOWN) &&
+        (combo_held & input_combo_bit(SDL_CONTROLLER_BUTTON_BACK))) {
+        extern int albw_straight_switchable(void); extern void albw_straight_switch(int on);
+        if (albw_straight_switchable()) {
+            if (select_waiting) select_spent = 1;
+            input_pad_sdl(SDL_CONTROLLER_BUTTON_BACK, 0);
+            { extern void albw_pad_combo_fired(void); albw_pad_combo_fired(); }   /* (not the map's tap) */
+            albw_straight_switch(e->cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP);
+            return 1;
+        }
+    }
     for (int i = 0; i < COMBO_COUNT; i++) {
         const unsigned m = input_combo(i);
         if (!(m & bit) || (combo_held & m) != m || (combo_fired >> i & 1)) continue;

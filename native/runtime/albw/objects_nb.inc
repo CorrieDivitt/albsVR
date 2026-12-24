@@ -11,9 +11,44 @@
 //   that place is seen by the renderer (90 frames at most); before, they went on the crossing frame and the game's came later. In the area just left, ours come
 //   in within 004EF004, where the game deletes its own (before: a frame later). PWR_ALBW_OBJ_SEEN_LOG=1: a test, logs.
 
+// PWR_ALBW_OBJ_OPENED (GRAVE, H85): the poses the game gives opened or broken objects. 1 or not set: the parts below that were seen next door against the
+//   game's own (kOpenDefault); 0: none, as H84; all: every part; or a list of parts (grave,chests,walls,rubble,doors,o37).
+//   grave: an opened stairs grave, its stone (bone "Tomb") where the model file's animation TombOpen ends (frame 90: x 0, y -0.15, z -1.35; the bind pose has
+//   z 0; the game's state 2, 00176418, sets that frame). chests: an opened small chest, meshes 0 and 1 (the lid) switched off as 00327868-003278B4 does at
+//   set-up (004CEA18). Both are kinds of their own, recorded from the game's own model; before, they were left out.
+//   o37: walls and rubble apply to WallBreakO37 too (not by default).
+//   walls: a whole rubble wall (O33A, O33B; O37) shows its mesh "before" only (00309548; before, every mesh was drawn). rubble: a broken one shows "after"
+//   (before, left out). doors: an opened switch door (its own flag 1: the game deletes it, 003339B0 / 00333C3C) is not drawn closed.
+//   PWR_ALBW_OBJ_TEST_FLAGS=scope:number=0|1[@frame][,...]: a test (until that frame): our copies and objects take these flags as not set / set (the game's memory is not touched).
+
 constexpr GameAddr kFlagGet{0x005822A0u};     // (manager, number, scope 0..4) -> set
 constexpr GameAddr kNodeSwitch{0x001340A4u};  // (unused, model, flag): after* = flag, before* = not (r0 is pushed and never read: disassembled)
 constexpr uint32_t kFlagMgr = 0x0070C8E0u, kSlitByte = 0x00709C38u;
+constexpr GameAddr kMeshShow{0x004CEA18u};    // (model, visible, mesh index)
+constexpr GameAddr kMeshFind{0x00584C14u};    // (model, SafeString name) -> mesh index
+enum : unsigned { kOpenGrave = 1, kOpenChests = 2, kOpenWalls = 4, kOpenRubble = 8, kOpenDoors = 16, kOpenO37 = 32, kOpenAll = 63 };
+// (o37: walls and rubble apply to WallBreakO37 too; off, as its broken shape was in no picture: it is drawn as in H84)
+constexpr unsigned kOpenDefault = kOpenAll & ~kOpenO37;
+unsigned ObjOpened() {
+    static const unsigned v = [] {
+        constexpr const char* part[] = {"grave", "chests", "walls", "rubble", "doors", "o37"};
+        const char* e = std::getenv("PWR_ALBW_OBJ_OPENED");
+        unsigned m = 0;
+        if (!e || !*e || !std::strcmp(e, "1")) m = kOpenDefault;
+        else if (!std::strcmp(e, "all")) m = kOpenAll;
+        else if (std::strcmp(e, "0")) {
+            const std::string list = std::string(",") + e + ",";
+            for (int k = 0; k < 6; k++) if (list.find(std::string(",") + part[k] + ",") != std::string::npos) m |= 1u << k;
+        }
+        std::string on;
+        for (int k = 0; k < 6; k++) if (m >> k & 1) on += std::string(" ") + part[k];
+        std::fprintf(stderr, "albw: obj opened: PWR_ALBW_OBJ_OPENED=%s: opened and broken poses on:%s\n", e ? e : "(not set)", on.empty() ? " none" : on.c_str());
+        return m;
+    }();
+    return v;
+}
+// the rubble walls' two settings, for the wall with that stage id (O37 only with its own part)
+unsigned ObjWall(int id) { const unsigned m = ObjOpened(); return id == 450 && !(m & kOpenO37) ? 0u : m & (kOpenWalls | kOpenRubble); }
 
 bool StoryOn() { static const bool v = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_STORY"); const bool on = !(e && *e == '0');
     std::fprintf(stderr, "albw: story: PWR_ALBW_NEIGHBOUR_STORY=%d (1: the copies' rifts and before/after pieces follow the story)\n", on ? 1 : 0); return on; }(); return v; }
@@ -21,28 +56,29 @@ bool ObjAllOn() { static const bool v = [] { const char* e = std::getenv("PWR_AL
     std::fprintf(stderr, "albw: obj all: PWR_ALBW_OBJ_ALL=%d (1: graves, large rocks, doors and breakable walls of every loaded area)%s\n", on ? 1 : 0,
                  on && NnMode() != 1 ? ": IGNORED, PWR_ALBW_NATIVE_NB=1 is not set" : ""); return on && NnMode() == 1; }(); return v; }
 
-// OBJMORE (2026-12-23): PWR_ALBW_OBJ_MORE (default: every group; 0 = none, as h82; or a list of groups: tiles,signs,statues,volcanic,vanes,chests,shrubs,stumps,
-//   yellow,mass,fans; needs PWR_ALBW_OBJ_ALL=1). fans (H83): the two windmill fans on FieldLight35's tower, at rest (the game turns or moves its own). The rest of the still objects, drawn the same way but instanced (one draw for up to 32 of a kind's mesh) and with
+// OBJMORE (2026-12-23): PWR_ALBW_OBJ_MORE (default, or 1: every group but barrier; all: with it; 0 = none, as h82; or a list of groups: tiles,signs,statues,volcanic,vanes,chests,shrubs,stumps,
+//   yellow,mass,fans,props,barrier; needs PWR_ALBW_OBJ_ALL=1). fans (H83): the two windmill fans on FieldLight35's tower, at rest (the game turns or moves its own). The rest of the still objects, drawn the same way but instanced (one draw for up to 32 of a kind's mesh) and with
 //   whole areas outside the view left out. mass: the Mass objects of the areas whose copies have no Mass models attached (those are the 48-unit ones).
 //   PWR_ALBW_OBJ_MORE_CULL=0 and PWR_ALBW_OBJ_MORE_INST=0 are tests (no view cull, one draw an object).
 
 // ---- the stage data (read by ReadAreas on its worker; not changed once areas_state is 2) ----
-enum : int { kNobjPlain, kNobjSetRemoves, kNobjGrave, kNobjStairs, kNobjSet2Removes };
-enum : int { kGrpOld, kGrpTiles, kGrpSigns, kGrpStatues, kGrpVolcanic, kGrpVanes, kGrpChests, kGrpShrubs, kGrpStumps, kGrpYellow, kGrpMass, kGrpFans, kGrpN };
-constexpr const char* kGrpName[kGrpN] = {"h82", "tiles", "signs", "statues", "volcanic", "vanes", "chests", "shrubs", "stumps", "yellow", "mass", "fans"};
+enum : int { kNobjPlain, kNobjSetRemoves, kNobjGrave, kNobjStairs, kNobjSet2Removes, kNobjWall, kNobjBarrier };
+enum : int { kGrpOld, kGrpTiles, kGrpSigns, kGrpStatues, kGrpVolcanic, kGrpVanes, kGrpChests, kGrpShrubs, kGrpStumps, kGrpYellow, kGrpMass, kGrpFans, kGrpProps, kGrpBarrier, kGrpN };
+constexpr const char* kGrpName[kGrpN] = {"h82", "tiles", "signs", "statues", "volcanic", "vanes", "chests", "shrubs", "stumps", "yellow", "mass", "fans", "props", "barrier"};
 // (from `group` on: OBJMORE's kinds only. bch: the model file when not the name; m1, m2: its models when not just the first; arg0: only the stage entries with
 // this ARG[0] (-1: all); mass: listed in System with TYP 9; light: the actor profile's LightType (ActorProfile.szs); arg18, layer: as the game makes them)
 struct NobjKind { int id; const char* name; bool common; int rule; int group = kGrpOld; const char* bch = nullptr; const char* m1 = nullptr; const char* m2 = nullptr;
-                  int arg0 = -1; bool mass = false; int light = 1; uint32_t arg18 = 0, layer = 0; };
+                  int arg0 = -1; bool mass = false; int light = 1; uint32_t arg18 = 0, layer = 0;
+                  int opened_of = 0; };   // (opened_of: an opened pose of the kind with that id; it has no stage entry of its own)
 constexpr NobjKind kNobjKinds[] = {
     {192, "TombNormal", false, kNobjGrave}, {193, "TombBoneA", false, kNobjGrave}, {194, "TombStairs", false, kNobjStairs},
     {86, "RockLLight", true, kNobjPlain}, {249, "RockLDark", true, kNobjPlain},
     {200, "DoorHouse", false, kNobjPlain}, {404, "DoorHyruleSmall", false, kNobjPlain}, {380, "DoorHyruleLarge", false, kNobjSetRemoves}, {413, "DoorHyruleGate", false, kNobjPlain},
-    {375, "DoorChurch", false, kNobjSetRemoves}, {502, "DoorOre", false, kNobjPlain}, {39, "DoorSwitchEast", false, kNobjPlain}, {374, "DoorSwitchWind", false, kNobjPlain},
+    {375, "DoorChurch", false, kNobjSetRemoves}, {502, "DoorOre", false, kNobjPlain}, {39, "DoorSwitchEast", false, kNobjSet2Removes}, {374, "DoorSwitchWind", false, kNobjSet2Removes},
     {113, "DoorSwitch", false, kNobjPlain}, {441, "DoorGanon", false, kNobjPlain},
     {239, "WallBreakFieldLight", false, kNobjSetRemoves}, {240, "WallBreakFieldDark", false, kNobjSetRemoves}, {326, "WallBreakBigM", false, kNobjSetRemoves},
-    {327, "WallBreakBigL", false, kNobjSetRemoves}, {450, "WallBreakO37", false, kNobjSetRemoves}, {533, "WallBreakO33A", false, kNobjSetRemoves},
-    {534, "WallBreakO33B", false, kNobjSetRemoves}, {474, "WallBreakHouseDark", false, kNobjSetRemoves}, {505, "WallBreakGateDark", false, kNobjSetRemoves},
+    {327, "WallBreakBigL", false, kNobjSetRemoves}, {450, "WallBreakO37", false, kNobjWall}, {533, "WallBreakO33A", false, kNobjWall},
+    {534, "WallBreakO33B", false, kNobjWall}, {474, "WallBreakHouseDark", false, kNobjSetRemoves}, {505, "WallBreakGateDark", false, kNobjSetRemoves},
     // ---- OBJMORE (model names as in the BCHs; TileTornado and grass make their own material states and take layer 0x24, OBJS2 and OBJ2) ----
     {303, "TileTornado", false, kNobjPlain, kGrpTiles, nullptr, nullptr, nullptr, -1, false, 1, 1, 0x24},
     {120, "Signboard", false, kNobjPlain, kGrpSigns, nullptr, "Signboard_Upper", "Signboard_Lower"},
@@ -70,9 +106,23 @@ constexpr NobjKind kNobjKinds[] = {
     // (H83: MojOutFanS / MojOutFanL draw FanSWind / FanLWind of FieldLight35's pack: the only fan models there; LightType 1)
     {352, "OutFanS", false, kNobjPlain, kGrpFans, "FanSWind"},
     {353, "OutFanL", false, kNobjPlain, kGrpFans, "FanLWind"},
+    // ---- GRAVE: still objects that were never drawn next door (left out: CrossBoard, SwitchHit, SwitchStep, StoneBeauty: research/evidence/GRAVE) ----
+    {400, "PebbleLight", false, kNobjPlain, kGrpProps},
+    {320, "Scarecrow", false, kNobjPlain, kGrpProps},
+    // (there only with its own flag 0 set and its flag 1 not: 00135D70-00135DB8)
+    {174, "Barrier", true, kNobjBarrier, kGrpBarrier},
+    // ---- GRAVE: opened poses (ids below 0: never matched with a stage entry) ----
+    {-2, "TombStairsOpen", false, kNobjPlain, kGrpOld, "TombStairs", nullptr, nullptr, -1, false, 1, 0, 0, 194},
+    {-3, "TreasureBoxSOpen", false, kNobjPlain, kGrpChests, "TreasureBoxS", nullptr, nullptr, -1, false, 0, 0, 0, 35},
+    // (a broken wall with rubble: its meshes "before" and "after" swap, 00309548; the other walls vanish)
+    {-4, "WallBreakO37Broken", false, kNobjPlain, kGrpOld, "WallBreakO37", nullptr, nullptr, -1, false, 1, 0, 0, 450},
+    {-5, "WallBreakO33ABroken", false, kNobjPlain, kGrpOld, "WallBreakO33A", nullptr, nullptr, -1, false, 1, 0, 0, 533},
+    {-6, "WallBreakO33BBroken", false, kNobjPlain, kGrpOld, "WallBreakO33B", nullptr, nullptr, -1, false, 1, 0, 0, 534},
 };
 constexpr int kNobjN = static_cast<int>(std::size(kNobjKinds));
 static_assert(kNobjN <= 64, "pica_vk_objects.inc NOBJ_KINDS");
+constexpr int NobjIndexOf(int id) { for (int k = 0; k < kNobjN; k++) if (kNobjKinds[k].id == id) return k; return -1; }
+int NobjPoseOf(int id) { for (int k = 0; k < kNobjN; k++) if (kNobjKinds[k].opened_of == id) return k; return -1; }
 struct Nobj { int kind; float x, y, z, rx, ry, rz; int flg[4]; int arg4, arg6, arg5, arg7; };
 // which groups are on: bit 1 << group (PWR_ALBW_OBJ_MORE)
 unsigned ObjMore() {
@@ -80,7 +130,8 @@ unsigned ObjMore() {
         const char* e = std::getenv("PWR_ALBW_OBJ_MORE");
         const unsigned all = ((1u << kGrpN) - 1u) & ~1u;
         unsigned m = 0;
-        if (!e || !*e || !std::strcmp(e, "1") || !std::strcmp(e, "all")) m = all;
+        if (!e || !*e || !std::strcmp(e, "1")) m = all & ~(1u << kGrpBarrier);   // (H85: the barrier is drawn as streaks, not as the game's curtain: only when asked for)
+        else if (!std::strcmp(e, "all")) m = all;
         else if (std::strcmp(e, "0")) {
             const std::string list = std::string(",") + e + ",";
             for (int g = 1; g < kGrpN; g++) if (list.find(std::string(",") + kGrpName[g] + ",") != std::string::npos) m |= 1u << g;
@@ -133,7 +184,7 @@ void NobjRead(const Byaml& stage, const std::string& archive, const std::string&
             int tt; uint32_t tv;
             if (!stage.Get(ev, "TYP", tt, tv)) continue;
             const int typ = static_cast<int32_t>(tv);
-            if (!(rock ? typ == 9 : typ == 1 || (kd.group != kGrpOld && typ == 3)) || !stage.Get(ev, "SRT", t, v)) continue;
+            if (!(rock ? typ == 9 : typ == 1 || (kd.group != kGrpOld && (typ == 3 || typ == 4))) || !stage.Get(ev, "SRT", t, v)) continue;
             const auto srt = stage.Items(v);
             if (srt.size() < 9) continue;
             float f[9];
@@ -157,6 +208,15 @@ void NobjRead(const Byaml& stage, const std::string& archive, const std::string&
 std::map<std::pair<int, int>, bool> flag_cache;   // (scope, number); emptied every 30 frames
 bool NFlag(const CPU& at, int scope, int number) {
     if (number <= 0 || scope == 1 || scope < 0 || scope > 4) return false;   // (scope 1 is the current AREA's own: not readable for another one: taken as not set, a guess)
+    static const std::map<std::pair<int, int>, std::pair<bool, unsigned>> forced = [] {   // (PWR_ALBW_OBJ_TEST_FLAGS)
+        std::map<std::pair<int, int>, std::pair<bool, unsigned>> m;
+        for (const char* p = std::getenv("PWR_ALBW_OBJ_TEST_FLAGS"); p && *p; p = std::strchr(p, ',') ? std::strchr(p, ',') + 1 : nullptr) {
+            int sc, num, v; unsigned until = ~0u;
+            if (std::sscanf(p, "%d:%d=%d@%u", &sc, &num, &v, &until) >= 3) { m[{sc, num}] = {v != 0, until}; std::fprintf(stderr, "albw: obj opened: TEST: flag %d:%d taken as %s until frame %u\n", sc, num, v ? "set" : "not set", until); }
+        }
+        return m;
+    }();
+    if (const auto f = forced.find({scope, number}); f != forced.end() && frame_no < f->second.second) return f->second.first;
     const auto it = flag_cache.find({scope, number});
     if (it != flag_cache.end()) return it->second;
     const uint32_t mgr = rd32(Rel(kFlagMgr));
@@ -259,8 +319,22 @@ bool NobjLoad(const CPU& at, int k, int32_t light, float lx, float lz) {
     const NobjKind& kd = kNobjKinds[k];
     NobjState& st = nobj_state[k];
     auto give_up = [&](const char* why) { st.state = 2; std::fprintf(stderr, "albw: obj all: %s: LEFT OUT everywhere: %s\n", kd.name, why); return false; };
-    if (nobj_bch[k].empty()) return give_up("no model file in the game's archives");
-    std::vector<uint8_t> bch = nobj_bch[k];
+    const int from = kd.opened_of ? NobjIndexOf(kd.opened_of) : k;   // (an opened pose: the closed kind's file)
+    if (from < 0 || nobj_bch[from].empty()) return give_up("no model file in the game's archives");
+    std::vector<uint8_t> bch = nobj_bch[from];
+    if (kd.opened_of == 194) {   // the bone "Tomb" (scale 1, turn 0, place 0 -0.15 0 in the file): where TombOpen ends
+        const float bind[9] = {1.f, 1.f, 1.f, 0.f, 0.f, 0.f, 0.f, -0.15f, 0.f};
+        size_t at_bone = 0; int found = 0;
+        for (size_t o = 0; o + sizeof bind <= bch.size(); o += 4) if (!std::memcmp(bch.data() + o, bind, sizeof bind)) { at_bone = o; found++; }
+        if (found != 1) return give_up("the grave stone's bone was not found in its file");
+        const float z = -1.35f;
+        std::memcpy(bch.data() + at_bone + 8 * 4, &z, 4);
+    }
+    const bool lid_off = kd.opened_of == 35;
+    // a rubble wall: one of its meshes "before" / "after" off, as the game has it whole or broken
+    const bool wall = kNobjKinds[from].rule == kNobjWall && (ObjWall(kNobjKinds[from].id) & (kd.opened_of ? kOpenRubble : kOpenWalls));
+    const char* wall_off = !wall ? nullptr : kd.opened_of ? "before" : "after";
+    if ((lid_off || wall) && (!rt_has_code(kMeshShow) || !rt_has_code(kMeshFind))) return give_up("no code to switch its meshes off");
     std::string names[2];
     int which[2] = {0, -1};
     {
@@ -288,7 +362,8 @@ bool NobjLoad(const CPU& at, int k, int32_t light, float lx, float lz) {
         NnOpenBoxes(bch, boxes);   // (every mesh drawn wherever the model is)
         meshes += static_cast<int>(counts.size());
     }
-    st.meshes = meshes;
+    st.meshes = wall ? (kd.opened_of ? 4 : 3) : meshes - (lid_off ? 2 : 0);   // (a rubble wall: node "before" has 3 meshes, "after" 4)
+    if (StraightOn()) StraightBytes(bch, nullptr, kd.bch ? kd.bch : kd.name, 0.f, 0.f, StraightNormals(), nullptr);   // STRAIGHT2 (the church door)
     const uint32_t n = static_cast<uint32_t>(bch.size());
     std::memset(g_mem + kNobjBase, 0, kNobjSize);
     uint32_t scratch = kScratch;
@@ -336,6 +411,9 @@ bool NobjLoad(const CPU& at, int k, int32_t light, float lx, float lz) {
                 if (!made) { all_made = false; continue; }
                 wr32(kNobjKeep + (m ? 16u : 4u), made);
                 if (!m) model = made;
+                if (lid_off && !m) { Call(at, kMeshShow, made, 0, 0); Call(at, kMeshShow, made, 0, 1); }
+                if (wall_off && !m) { uint32_t ws = arg + 64; const uint32_t idx = Call(at, kMeshFind, made, PutString(ws, wall_off)); Call(at, kMeshShow, made, 0, idx);
+                    std::fprintf(stderr, "albw: obj opened: %s: mesh \"%s\" (%d) off\n", kd.name, wall_off, static_cast<int>(idx)); }
                 const float mat[12] = {1, 0, 0, pos[0], 0, 1, 0, pos[1], 0, 0, 1, pos[2]};
                 std::memcpy(g_mem + made + MLocal, mat, sizeof mat);
                 wr32(made + MFlags, rd32(made + MFlags) | MFlagDirty);
@@ -361,6 +439,7 @@ bool NobjLoad(const CPU& at, int k, int32_t light, float lx, float lz) {
 // terrain at base 3 has its grass at 0; at 15 at 12).
 struct NobjSeen { int32_t base = -1, terrain = -1; } nobj_seen[kNobjN];
 int32_t NobjWantBase(int k, int32_t terrain) {
+    if (kNobjKinds[k].opened_of) k = NobjIndexOf(kNobjKinds[k].opened_of);
     const NobjKind& kd = kNobjKinds[k];
     if (kd.group == kGrpOld) return terrain;
     if (nobj_seen[k].base >= 0 && nobj_seen[k].terrain == terrain) return nobj_seen[k].base;
@@ -432,6 +511,7 @@ void NobjTurn(const Nobj& o, float r[9]) {
 // each frame, after the loads: the template in hand taken down once recorded, the next one made, the places published
 void NobjFrame(const CPU& at, float lx, float lz) {
     if (!ObjAllOn()) return;
+    ObjOpened();   // (its log line)
     if (frame_no % 30 == 0) flag_cache.clear();
     {   static unsigned loads = albw_state_loads();   // a state loaded: what it brought of a template is taken down; the records are our own and stay
         if (loads != albw_state_loads()) { loads = albw_state_loads(); NobjDrop(at, "a state loaded"); flag_cache.clear(); nobj_shown.clear(); nobj_entered.clear(); } }   // (the state's story and places, not the ones before)
@@ -485,7 +565,7 @@ void NobjFrame(const CPU& at, float lx, float lz) {
             if (!t) stat_since[i] = 0; else if (!stat_since[i]) stat_since[i] = frame_no;
             has_stat = t && frame_no - stat_since[i] >= 3;
         }
-        int more_drawn[kGrpN] = {}, more_left[kGrpN] = {}, more_near = 0;
+        int more_drawn[kGrpN] = {}, more_left[kGrpN] = {}, more_near = 0, more_opened = 0;
         std::map<std::string, int> more_out;
         for (const Nobj& o : list->second) {
             const NobjKind& kd = kNobjKinds[o.kind];
@@ -493,16 +573,20 @@ void NobjFrame(const CPU& at, float lx, float lz) {
             const bool goes = o.flg[3] && NFlag(at, o.flg[1], o.flg[3]);
             if (kd.group == kGrpMass && (!mass_ours || !KindWanted(kd.id))) continue;
             if (kd.group != kGrpOld) {
-                const bool opened = (kd.rule == kNobjSetRemoves && o.arg6 && NFlag(at, o.arg4, o.arg6)) || (kd.rule == kNobjSet2Removes && o.arg7 && NFlag(at, o.arg5, o.arg7));
-                if (!appears || goes || opened) { if (more_log) more_out[std::string(kGrpName[kd.group]) + (!appears ? " not there yet" : goes ? " gone" : " opened or broken")]++; continue; }
-                wanted[o.kind] = true;
-                const NobjState& st = nobj_state[o.kind];
+                const bool opened = (kd.rule == kNobjSetRemoves && o.arg6 && NFlag(at, o.arg4, o.arg6)) || (kd.rule == kNobjSet2Removes && o.arg7 && NFlag(at, o.arg5, o.arg7))
+                    || (kd.rule == kNobjBarrier && ((o.arg6 && !NFlag(at, o.arg4, o.arg6)) || (o.arg7 && NFlag(at, o.arg5, o.arg7))));
+                const int pose = opened && (ObjOpened() & kOpenChests) ? NobjPoseOf(kd.id) : -1;   // (the chest is the one kind here with a pose)
+                const int kind = pose >= 0 ? pose : o.kind;
+                if (!appears || goes || (opened && pose < 0)) { if (more_log) more_out[std::string(kGrpName[kd.group]) + (!appears ? " not there yet" : goes ? " gone" : " opened or broken")]++; continue; }
+                wanted[kind] = true;
+                const NobjState& st = nobj_state[kind];
                 if (st.state != 1 && !st.had) { more_left[kd.group]++; continue; }
                 const bool held = own && !entered && area == leaving;
                 if (own && !entered && !held) continue;
                 if (!entered && has_stat && (kd.id == 303 || kd.id == 120)) { more_near++; continue; }
                 more_drawn[kd.group]++;
-                inst.push_back({o.kind, {}, {o.x, o.y, o.z}, held ? 2 : own ? 1 : 0, area});
+                if (pose >= 0) more_opened++;
+                inst.push_back({kind, {}, {o.x, o.y, o.z}, held ? 2 : own ? 1 : 0, area});
                 NobjTurn(o, inst.back().r);
                 continue;
             }
@@ -510,15 +594,19 @@ void NobjFrame(const CPU& at, float lx, float lz) {
             if (goes) { out[{o.kind, "gone (flag " + std::to_string(o.flg[3]) + " set)"}]++; continue; }
             const bool set = o.arg6 && NFlag(at, o.arg4, o.arg6);
             if (set && kd.rule == kNobjSetRemoves) { out[{o.kind, "opened or broken (flag " + std::to_string(o.arg6) + " set)"}]++; continue; }
-            if (set && kd.rule == kNobjStairs) { out[{o.kind, "opened (flag " + std::to_string(o.arg6) + " set): the opened pose is not built"}]++; continue; }
+            if (kd.rule == kNobjSet2Removes && (ObjOpened() & kOpenDoors) && o.arg7 && NFlag(at, o.arg5, o.arg7)) { out[{o.kind, "opened (flag " + std::to_string(o.arg7) + " set)"}]++; continue; }
+            const int pose = set && ((kd.rule == kNobjStairs && (ObjOpened() & kOpenGrave)) || (kd.rule == kNobjWall && (ObjWall(kd.id) & kOpenRubble))) ? NobjPoseOf(kd.id) : -1;
+            const int kind = pose >= 0 ? pose : o.kind;
+            if (set && kd.rule == kNobjStairs && pose < 0) { out[{o.kind, "opened (flag " + std::to_string(o.arg6) + " set): the opened pose is not built"}]++; continue; }
+            if (set && kd.rule == kNobjWall && pose < 0) { out[{o.kind, "broken (flag " + std::to_string(o.arg6) + " set)"}]++; continue; }
             if (set && kd.rule == kNobjGrave) at_place[o.kind]++;
-            wanted[o.kind] = true;
-            const NobjState& st = nobj_state[o.kind];
-            if (st.state != 1) { out[{o.kind, st.state == 2 ? "no record (see its LEFT OUT line)" : "not recorded yet"}]++; continue; }
-            drawn[o.kind]++;
+            wanted[kind] = true;
+            const NobjState& st = nobj_state[kind];
+            if (st.state != 1) { out[{kind, st.state == 2 ? "no record (see its LEFT OUT line)" : "not recorded yet"}]++; continue; }
+            drawn[kind]++;
             const bool held = own && !entered && area == leaving;   // (published, switched on by NobjLeft)
             if (own && !entered && !held) continue;
-            inst.push_back({o.kind, {}, {o.x, o.y, o.z}, held ? 2 : own ? 1 : 0, area});
+            inst.push_back({kind, {}, {o.x, o.y, o.z}, held ? 2 : own ? 1 : 0, area});
             NobjTurn(o, inst.back().r);
         }
         if (i < 0) continue;
@@ -527,6 +615,7 @@ void NobjFrame(const CPU& at, float lx, float lz) {
             if (!own) {
                 for (int g = 1; g < kGrpN; g++) if (more_drawn[g]) line += std::string(" ") + kGrpName[g] + " " + std::to_string(more_drawn[g]) + ",";
                 for (int g = 1; g < kGrpN; g++) if (more_left[g]) line += std::string(" ") + kGrpName[g] + " not recorded " + std::to_string(more_left[g]) + ",";
+                if (more_opened) line += " (chests opened: " + std::to_string(more_opened) + "),";
                 line += " left to the copy's static models " + std::to_string(more_near) + "; left out:";
                 for (const auto& [why, c] : more_out) line += " " + std::to_string(c) + " " + why + ";";
                 if (more_out.empty()) line += " none";

@@ -345,6 +345,7 @@ uint32_t HeapSizeFor(uint32_t n, uint32_t extra = 0) {
 
 void TreeFillBuild(const std::vector<Area>& list);   // TREEFILL (tree_fill_nb.inc)
 void WallEndBuild(const std::vector<Area>& list);   // WALLEND (wall_end.inc)
+void StraightBuild(const std::vector<Area>& list);   // STRAIGHT2 (straighten.inc)
 // OBJAB (objects_nb.inc, included before FrameHook)
 void NobjRead(const Byaml& stage, const std::string& archive, const std::string& terrain, float px, float py, float pz, const std::vector<uint8_t>& arc,
               const std::map<uint32_t, std::pair<uint32_t, uint32_t>>& files, uint32_t key);
@@ -495,6 +496,7 @@ void ReadAreas() {
     }
     TreeFillBuild(keep);   // TREEFILL (nothing unless PWR_ALBW_TREE_FILL=1 or PWR_ALBW_TREE_SKIP=1)
     WallEndBuild(keep);    // WALLEND (nothing with PWR_ALBW_WALL_END=0)
+    StraightBuild(keep);   // STRAIGHT2
     std::lock_guard<std::mutex> g(areas_lock);
     areas = std::move(keep);
     on_map = std::move(layout);
@@ -809,6 +811,7 @@ uint32_t UfFind(std::vector<uint32_t>& p, uint32_t x) { while (p[x] != x) x = p[
 #include "tree_fill_nb.inc"   // TREEFILL
 #include "wall_end.inc"       // WALLEND
 #include "keep_land.inc"      // GEOMFIX
+#include "straighten.inc"     // STRAIGHT2
 int CutToSquare(std::vector<uint8_t>& raw, const Area& a) {
     BchFile bf;
     std::memset(&bf, 0, sizeof bf);
@@ -1233,7 +1236,7 @@ std::shared_ptr<ObjData> MakeObjData(const Area& a, const std::vector<uint8_t>& 
     obj_cache[a.archive] = d;
     return d;
 }
-struct Prepared { std::vector<uint8_t> bch; int dropped = 0; double ms = 0; uint32_t trees = 0, trees_end = 0; int parts = 0; std::vector<int> counts; };   // (trees: where their points are in it; parts: NATIVE2)
+struct Prepared { std::vector<uint8_t> bch; int dropped = 0; double ms = 0; uint32_t trees = 0, trees_end = 0; int parts = 0; std::vector<int> counts; bool straight = false; };   // (trees: where their points are in it; parts: NATIVE2)
 // NATIVE2 (PWR_ALBW_NATIVE_NB, default off; native_nb_game.inc, included before FrameHook)
 bool NnArea(const std::string& archive);
 std::vector<size_t> NnFindBoxes(const std::vector<uint8_t>& raw, const Area& a, int* indices, std::vector<int>* counts, int model = 0);
@@ -1254,6 +1257,7 @@ void FindTrees(Prepared& p) {
 }
 Prepared ReadTerrain(const Area& a, bool force_uncut = false) {
     Prepared r;
+    r.straight = StraightOn();   // STRAIGHT2: set before any way out, or a read that fails would count as stale and be asked for every frame
     const double t0 = Ms();
     // World/MapActor/<model>.bch from Archive/<area>.szs
     const std::vector<uint8_t> szs = RomFile("Archive/" + a.archive + ".szs");
@@ -1267,6 +1271,8 @@ Prepared ReadTerrain(const Area& a, bool force_uncut = false) {
     static const bool uncut = [] { const char* e = std::getenv("PWR_ALBW_NEIGHBOUR_CUT"); return e && *e == '0'; }();
     std::vector<size_t> nn_boxes;   // (NATIVE2: found before the cut, which moves points; opened after it)
     if (NnArea(a.archive)) nn_boxes = NnFindBoxes(r.bch, a, &r.parts, &r.counts);
+    // STRAIGHT2: after the cull boxes were found (they are found by the authored points), before the cut moves any
+    if (r.straight && a.wood < 0) StraightBytes(r.bch, a.archive.c_str(), nullptr, a.x, a.z, StraightNormals(), nullptr);
     if (a.wood >= 0) {
         r.dropped = MakeWood(r.bch, a);
         if (r.dropped < 0) r.bch.clear();
@@ -1720,7 +1726,8 @@ bool TakePrepared(int ai, Prepared& out) {
     std::lock_guard<std::mutex> g(prep_lock);
     if (!prep_started) { prep_started = true; std::thread(PrepWorker).detach(); }
     const auto it = prepared.find(ai);
-    if (it != prepared.end()) { out = std::move(it->second); prepared.erase(it); return true; }
+    if (it != prepared.end() && it->second.straight != StraightOn()) prepared.erase(it);   // STRAIGHT2: read before the switch
+    else if (it != prepared.end()) { out = std::move(it->second); prepared.erase(it); return true; }
     if (!prep_busy.count(ai)) { prep_busy.insert(ai); prep_queue.push_back(ai); prep_cv.notify_one(); }
     return false;
 }
@@ -2751,6 +2758,32 @@ void HoStep() {
 
 #include "native_nb_game.inc"   // NATIVE2: the game-thread side of our own renderer of neighbour land
 #include "objects_nb.inc"       // OBJAB: the copies' story state and every area's still objects
+// STRAIGHT2: our copies of a listed area, and of a listed actor's model, are made again (the game's own models are seen to as they are drawn)
+// (switched: false after a state loaded. Our models' records are ours, not the state's, so only the land copies the state brought are looked at; with the
+// option off a copy is left as it is, as without this code, unless it holds straight points from a session that had it on)
+bool StraightInSlot(const SlotRec& s) {
+    if (!straight_ready.load() || !s.size) return false;
+    for (const StraightMesh& m : straight_game)
+        for (size_t o = 0; o + m.now.size() <= s.size; o += 4)
+            if (!std::memcmp(g_mem + s.base + o, m.now.data(), m.now.size())) return true;
+    return false;
+}
+void StraightReload(const CPU& at, const char* why, bool switched) {
+    int slots = 0, models = 0;
+    for (int i = 0; i < kSlots; i++) {
+        const SlotRec s = ReadSlot(i);
+        if (s.area >= 0 && areas_state.load() == 2 && s.area < static_cast<int>(areas.size()) && StraightArea(areas[s.area].archive)
+            && (switched || StraightSwitchable() || StraightInSlot(s))) { SlotFree(at, i, "straighten: made again"); slots++; }
+    }
+    for (int k = 0; switched && k < kNobjN; k++)
+        for (const StraightRule& r : kStraightRules)
+            if (r.actor && !std::strcmp(r.actor, kNobjKinds[k].name) && (nobj_state[k].state == 1 || nobj_loaded == k)) {   // (nobj_loaded: being recorded with the old shape)
+                if (nobj_loaded == k) NobjDrop(at, "straighten");
+                nobj_state[k].state = 0; models++;
+                break;
+            }
+    if (slots || models) std::fprintf(stderr, "albw: straighten: %s: %d land copies and %d models of ours made again (frame %u)\n", why, slots, models, frame_no);
+}
 
 void FrameHook(CPU* c) {
     frame_no++;
@@ -2780,7 +2813,9 @@ void FrameHook(CPU* c) {
         if (!left) reset_due = false;
     }
     {   static unsigned loads = albw_state_loads();
-        if (loads != albw_state_loads()) { loads = albw_state_loads(); CheckAfterLoad(); NnStateLoaded(*c); } }
+        if (loads != albw_state_loads()) { loads = albw_state_loads(); CheckAfterLoad(); NnStateLoaded(*c); StraightReload(*c, "a state loaded", false); } }
+    {   static unsigned switched;   // STRAIGHT2
+        if (switched != straight_switches.load()) { switched = straight_switches.load(); StraightReload(*c, "switched", true); } }
     const CPU at = *c;
     RegRaise(at);
     AnimFrame(at);   // (ANIM2: nothing unless PWR_ALBW_NEIGHBOUR_ANIM=1)
@@ -3127,6 +3162,7 @@ extern "C" int albw_nn_counts(int slot, int* out, int max) {
 
 #include "tree_fill_api.inc"   // TREEFILL
 #include "wall_end_api.inc"    // WALLEND
+#include "straighten_api.inc"  // STRAIGHT2
 #include "objects_nb_api.inc"  // OBJAB
 extern "C" int albw_swap_on(void) { return Swap().on ? 1 : 0; }        // pica.c (PWR_ALBW_SWAP_TEST)
 extern "C" int albw_swap_hidden(void) { return Swap().on && swap_slot >= 0 && frame_no - swap_loaded >= SwapDelay() ? 1 : 0; }   // pica.c: the game's own draws of the copy's meshes are skipped
