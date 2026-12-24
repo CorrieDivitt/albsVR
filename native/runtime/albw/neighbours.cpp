@@ -811,7 +811,6 @@ uint32_t UfFind(std::vector<uint32_t>& p, uint32_t x) { while (p[x] != x) x = p[
 #include "tree_fill_nb.inc"   // TREEFILL
 #include "wall_end.inc"       // WALLEND
 #include "keep_land.inc"      // GEOMFIX
-#include "straighten.inc"     // STRAIGHT2
 int CutToSquare(std::vector<uint8_t>& raw, const Area& a) {
     BchFile bf;
     std::memset(&bf, 0, sizeof bf);
@@ -1035,6 +1034,7 @@ bool FindBoxes(const std::vector<uint8_t>& raw, const BchFile& bf, const BchMesh
     }
     return false;
 }
+#include "straighten.inc"     // STRAIGHT2
 // A wood out of its area's land: the points and triangles there are written over, as many as fit, the rest shut. The land's
 // ground (grass: places, texture places, colors) becomes the square, the color as under trees but in the clearing; the trees'
 // mesh, the one with the most points, the one tree on each of its places. The trees made, or -1
@@ -1210,6 +1210,7 @@ std::shared_ptr<ObjData> MakeObjData(const Area& a, const std::vector<uint8_t>& 
         if (bch_load(&bf, copy.data(), copy.size()) == 0 && bf.model_count > 0 && bf.models[0].name) one.model = bf.models[0].name;
         bch_free(&bf);
         if (one.model.empty()) { std::fprintf(stderr, "albw: neighbour objects: %s: kind %d (%s): the BCH has no model: left out\n", a.archive.c_str(), id, k.name); continue; }
+        if (StraightOn()) StraightBytes(one.bch, nullptr, k.name, 0.f, 0.f, StraightNormals(), nullptr, StraightGroups());   // STRAIGHT4
         d->kind[id] = std::move(one);
     }
     std::set<int> sids;   // OBJS2: the statics' kinds
@@ -1230,6 +1231,7 @@ std::shared_ptr<ObjData> MakeObjData(const Area& a, const std::vector<uint8_t>& 
         }
         bch_free(&bf);
         if (one.models.empty()) { std::fprintf(stderr, "albw: neighbour objects: %s: static kind %d (%s): the BCH has not the model(s) wanted: left out\n", a.archive.c_str(), id, k.name); continue; }
+        if (StraightOn()) StraightBytes(one.bch, nullptr, k.name, 0.f, 0.f, StraightNormals(), nullptr, StraightGroups());   // STRAIGHT4
         d->stat[id] = std::move(one);
     }
     std::lock_guard<std::mutex> g(obj_lock);
@@ -1272,7 +1274,7 @@ Prepared ReadTerrain(const Area& a, bool force_uncut = false) {
     std::vector<size_t> nn_boxes;   // (NATIVE2: found before the cut, which moves points; opened after it)
     if (NnArea(a.archive)) nn_boxes = NnFindBoxes(r.bch, a, &r.parts, &r.counts);
     // STRAIGHT2: after the cull boxes were found (they are found by the authored points), before the cut moves any
-    if (r.straight && a.wood < 0) StraightBytes(r.bch, a.archive.c_str(), nullptr, a.x, a.z, StraightNormals(), nullptr);
+    if (r.straight && a.wood < 0) StraightBytes(r.bch, a.archive.c_str(), nullptr, a.x, a.z, StraightNormals(), nullptr, StraightGroups());
     if (a.wood >= 0) {
         r.dropped = MakeWood(r.bch, a);
         if (r.dropped < 0) r.bch.clear();
@@ -2770,10 +2772,13 @@ bool StraightInSlot(const SlotRec& s) {
 }
 void StraightReload(const CPU& at, const char* why, bool switched) {
     int slots = 0, models = 0;
+    if (switched) { std::lock_guard<std::mutex> g(obj_lock); obj_cache.clear(); }   // STRAIGHT4: the copies' attached object models are read again
     for (int i = 0; i < kSlots; i++) {
         const SlotRec s = ReadSlot(i);
-        if (s.area >= 0 && areas_state.load() == 2 && s.area < static_cast<int>(areas.size()) && StraightArea(areas[s.area].archive)
-            && (switched || StraightSwitchable() || StraightInSlot(s))) { SlotFree(at, i, "straighten: made again"); slots++; }
+        if (s.area < 0 || areas_state.load() != 2 || s.area >= static_cast<int>(areas.size())) continue;
+        const Area& a = areas[s.area];
+        const bool attached = switched && ((!a.mass.empty() && ObjMgrOn() && !NobjMassOurs()) || (!a.stat.empty() && ObjStaticOn()));
+        if (attached || (StraightArea(a.archive) && (switched || StraightSwitchable() || StraightInSlot(s)))) { SlotFree(at, i, "straighten: made again"); slots++; }
     }
     for (int k = 0; switched && k < kNobjN; k++)
         for (const StraightRule& r : kStraightRules)

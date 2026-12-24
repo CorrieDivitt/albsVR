@@ -351,6 +351,8 @@ extern "C" int albw_world_in_play(void) {
     const Frame k = FrameKind();
     return (k == FramePlay || k == FrameGame) && !OverlayShown() && !albw_overlay_visible();
 }
+// FPV1 (vr_camera.cpp): in play with nothing that reads the sticks as a menu (and no dialog: the touch screen dimmed)
+extern "C" int albw_play_sticks(void) { return albw_world_in_play() && !Dimmed(); }
 extern "C" int albw_beams_held(void) { return 0; }
 extern "C" int albw_menu_live(void) { return 0; }
 

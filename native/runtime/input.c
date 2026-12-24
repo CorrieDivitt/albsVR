@@ -136,9 +136,12 @@ static int zoom_dl, zoom_dr;   /* ZOOMLIVE: the pad's D-pad left, right as held,
 extern int albw_vr_zoom_take(void);   /* albw/vr_camera.cpp: 0 nothing, 1 the D-pad's left/right, 2 the right stick's left/right is the zoom's: the game does not get it */
 int input_pad_dpad_x(void) { pthread_mutex_lock(&I); const int v = zoom_dr - zoom_dl; pthread_mutex_unlock(&I); return v; }
 extern int albw_vr_stick_tilt_consume(void);   /* albw/vr_camera.cpp (H59): the right stick's up/down tilts the VR view: the game does not get it */
+extern int albw_vr_fpv_rstick(void);   /* albw/vr_camera.cpp (FPV1): in first person the right stick turns the view */
+extern float albw_vr_fpv_stick(void);  /* ... and the circle pad is turned by this (radians, + = left; 0 = as it is) */
 void input_pad_rstick(int x, int y) {
-    const int cy = albw_vr_stick_tilt_consume() ? 0 : y;   /* (rs_y below stays the stick's own) */
-    const int cx = albw_vr_zoom_take() == 2 ? 0 : x;
+    const int fpv = albw_vr_fpv_rstick();
+    const int cy = fpv || albw_vr_stick_tilt_consume() ? 0 : y;   /* (rs_y below stays the stick's own) */
+    const int cx = fpv || albw_vr_zoom_take() == 2 ? 0 : x;
     const int ax = abs(cx), ay = abs(cy), m = ax > ay ? ax : ay;
     pthread_mutex_lock(&I);
     rs_x = x; rs_y = y;
@@ -407,6 +410,7 @@ static int test_touch(int *x, int *y) {
 }
 
 void input_update(void) {
+    const float turn = albw_vr_fpv_stick();   /* FPV1 */
     pthread_mutex_lock(&I);
     uint32_t base = shmem ? shmem->addr : 0;
     if (base < 0x1000) { pthread_mutex_unlock(&I); return; }   /* not mapped by the game yet */
@@ -427,6 +431,13 @@ void input_update(void) {
     }
     int cx = dx * CIRCLE_MAX, cy = dy * CIRCLE_MAX;
     if (!cx && !cy) { cx = ax; cy = ay; }
+    if (turn != 0.f && (cx || cy)) {   /* FPV1: forward is where the player looks, not where the game's camera does */
+        const double co = cos(turn), si = sin(turn);
+        double x = cx * co - cy * si, y = cx * si + cy * co;
+        const double r = sqrt(x * x + y * y);
+        if (r > CIRCLE_MAX) { x *= CIRCLE_MAX / r; y *= CIRCLE_MAX / r; }
+        cx = (int)lrint(x); cy = (int)lrint(y);
+    }
     /* (the right stick is the pointer's while the touch screen shows over the view: albw/screen.cpp) */
     uint32_t btn = keys | keys_second | pad_keys | (albw_pointer_stick() ? 0 : rstick_bits) | mouse_buttons();
     /* A Teleport Station's area map (#69; 2026-11-22, the user: "the mouse does work but the wasd keys do not work on

@@ -167,13 +167,16 @@ double Dot(const double* a, const double* b) { return a[0] * b[0] + a[1] * b[1] 
 void Cross(const double* a, const double* b, double* o) { o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0]; }
 bool Norm(double* a) { const double l = std::sqrt(Dot(a, a)); if (!(l > 1e-9)) return false; a[0] /= l; a[1] /= l; a[2] /= l; return true; }
 
+#include "fpv.inc"   // FPV1: first person (PWR_ALBW_FPV)
+
 // The game's central view V (3x4: world to view, rows = the camera's axes in the world) -> N: the same world seen from the head pose with the
 // world a table model. view(game units) = k * Rh^T (x - ph), x = t0 + Q (g - g0) / k, so N = [Rh^T Q | -M g0 + k Rh^T (t0 - ph)], t0 - pc = d * F - h * Up
 // (pc, Rc: the reference head that placed the table; ph, Rh: the head now; stage 2a holds them equal).
 // Q turns the game world to the tracking space: game up -> up, the game camera's heading (fh) -> the head's heading (F). All in doubles.
 struct TableInfo { double eye[3], fwd[3], g0[3], up_row[3], fh[3], F[3]; };
 bool Table(const float V[12], float N[12], TableInfo* inf, const float head_rot[9], const float head_pos[3]) {
-    const bool cs = g_cs.mode != CsOff;   // CUT1: with the switch off every value below is the one it always was
+    const bool fp = g_fp.view;   // FPV1: from Link's eyes: its own eye point, heading, head anchor and scale; no table offsets, no tilt
+    const bool cs = g_cs.mode != CsOff && !fp;   // CUT1: with the switch off every value below is the one it always was
     const double piv = cs ? g_cs.piv : static_cast<double>(g_t.pivot);
     double Rb[3][3], tb[3], U[3] = {g_t.up[0], g_t.up[1], g_t.up[2]};
     for (int r = 0; r < 3; r++) { for (int c = 0; c < 3; c++) Rb[r][c] = V[r * 4 + c]; tb[r] = V[r * 4 + 3]; }
@@ -181,6 +184,7 @@ bool Table(const float V[12], float N[12], TableInfo* inf, const float head_rot[
     for (int c = 0; c < 3; c++) { eye[c] = -(Rb[0][c] * tb[0] + Rb[1][c] * tb[1] + Rb[2][c] * tb[2]); fwd[c] = -Rb[2][c]; g0[c] = eye[c] + piv * fwd[c]; }
     if (!Norm(U)) return false;
     if (g_anchor_on_now && !(cs && g_cs.s > 0.0)) { const double dh = g_anchor_h - Dot(g0, U); for (int c = 0; c < 3; c++) g0[c] += dh * U[c]; }
+    if (fp) for (int c = 0; c < 3; c++) g0[c] = g_fp.eye[c];
     double fh[3] = {fwd[0], fwd[1], fwd[2]}, dp = Dot(fh, U);
     for (int c = 0; c < 3; c++) fh[c] -= dp * U[c];
     if (!Norm(fh)) {   // looking straight along the up axis: the screen's up is the ground heading
@@ -188,17 +192,20 @@ bool Table(const float V[12], float N[12], TableInfo* inf, const float head_rot[
         dp = Dot(fh, U); for (int c = 0; c < 3; c++) fh[c] -= dp * U[c];
         if (!Norm(fh)) return false;
     }
+    if (fp) for (int c = 0; c < 3; c++) fh[c] = g_fp.fh[c];
     double rr[3]; Cross(fh, U, rr);
     double Rc[3][3], Rh[3][3];   // Rc: the reference head (the table's place and heading); Rh: the head now
     for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) { Rc[i][j] = g_fx.centre_rot[i * 3 + j]; Rh[i][j] = head_rot[i * 3 + j]; }
     const double Upt[3] = {0, 1, 0};
     double Fh[3] = {-Rc[0][2], 0.0, -Rc[2][2]};   // the reference head's heading: its forward (-back axis) on the ground
     if (!Norm(Fh)) { Fh[0] = Rc[0][1]; Fh[1] = 0.0; Fh[2] = Rc[2][1]; if (!Norm(Fh)) { Fh[0] = 0; Fh[1] = 0; Fh[2] = -1; } }
+    if (fp) for (int c = 0; c < 3; c++) Fh[c] = g_fp.head[c];
     double Rt[3]; Cross(Fh, Upt, Rt);
     double Q[3][3], M[3][3];
     for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Q[i][j] = Rt[i] * rr[j] + Upt[i] * U[j] + Fh[i] * fh[j];
     double tilt_phi = g_tilt_phi;
     if (cs && g_cs.mode == CsCamera) tilt_phi *= 1.0 - g_cs.s;   // CUT1: no tilt about the eye in the camera's own view
+    if (fp) tilt_phi = 0.0;
     if (tilt_phi != 0.0) {   // H59: turn the world about Rt (the head's right, through the table's middle) by phi: up -> cos(phi) up - sin(phi) heading, i.e. towards the head
         const double a = tilt_phi * 0.017453292519943295, co = std::cos(a), si = std::sin(a);
         const double K[3][3] = {{0, -Rt[2], Rt[1]}, {Rt[2], 0, -Rt[0]}, {-Rt[1], Rt[0], 0}};
@@ -210,11 +217,16 @@ bool Table(const float V[12], float N[12], TableInfo* inf, const float head_rot[
     for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) M[i][j] = Rh[0][i] * Q[0][j] + Rh[1][i] * Q[1][j] + Rh[2][i] * Q[2][j];
     // w: the table's middle seen from the head now = (d ahead, h below the REFERENCE head) minus how far the head has moved from there
     double w[3]; for (int i = 0; i < 3; i++) w[i] = (cs ? g_cs.d : static_cast<double>(g_t.d)) * Fh[i] - (cs ? g_cs.h : static_cast<double>(g_t.h)) * Upt[i] - (static_cast<double>(head_pos[i]) - g_fx.centre_pos[i]);
+    if (fp) for (int i = 0; i < 3; i++) w[i] = g_fp.anchor[i] - static_cast<double>(head_pos[i]);
+    const double k_now = fp ? g_fp.k : cs ? g_cs.k : static_cast<double>(g_t.k);
     for (int i = 0; i < 3; i++) {
         N[i * 4 + 0] = static_cast<float>(M[i][0]); N[i * 4 + 1] = static_cast<float>(M[i][1]); N[i * 4 + 2] = static_cast<float>(M[i][2]);
-        N[i * 4 + 3] = static_cast<float>(-(M[i][0] * g0[0] + M[i][1] * g0[1] + M[i][2] * g0[2]) + (cs ? g_cs.k : static_cast<double>(g_t.k)) * (Rh[0][i] * w[0] + Rh[1][i] * w[1] + Rh[2][i] * w[2]));
+        N[i * 4 + 3] = static_cast<float>(-(M[i][0] * g0[0] + M[i][1] * g0[1] + M[i][2] * g0[2]) + k_now * (Rh[0][i] * w[0] + Rh[1][i] * w[1] + Rh[2][i] * w[2]));
     }
-    if (g_zoom && g_zoom_k0 > 0.0) {
+    if (fp) {   // FPV1: the sky's dome is left as the game draws it
+        std::lock_guard<std::mutex> lk(g_sky_mx);
+        g_sky_s = 1.f; for (int c = 0; c < 3; c++) g_sky_off[c] = 0.f;
+    } else if (g_zoom && g_zoom_k0 > 0.0) {
         // ZOOMLIVE: the game's sky is a dome (radius 185) standing in the world; zoomed out the head is outside it. It is scaled by s = k / k0 about the look point, which gives the eyes
         // the very directions they had at the start k. s is held at 12 so the dome stays inside the far plane (5000); the rest is made up by moving it with the head (Qw: world units per k).
         const double k = cs ? g_cs.k : static_cast<double>(g_t.k), s = std::fmin(12.0, k / g_zoom_k0);
@@ -236,7 +248,7 @@ void SetSeparation(u32 cam) {
     float half = Mapped(cam + SplitParams + HalfSep) ? F(rd32(cam + SplitParams + HalfSep)) : 0.f;
     if (g_slider_used > 0.f && half > 1e-6f && std::isfinite(half)) { g_slider_nat = half / g_slider_used; g_split_ok++; }
     else if (g_slider_used > 0.f) g_split_bad++;
-    const float kk = g_cs.mode != CsOff ? static_cast<float>(g_cs.k) : g_t.k;   // CUT1
+    const float kk = g_fp.view ? static_cast<float>(g_fp.k) : g_cs.mode != CsOff ? static_cast<float>(g_cs.k) : g_t.k;   // CUT1; FPV1
     const float want = 0.5f * g_fx.ipd * kk;   // game units from the middle to each eye
     float slider = g_slider_nat > 0.f ? want / g_slider_nat : 1.f;
     if (!std::isfinite(slider) || slider < 0.01f) slider = 0.01f;
@@ -512,10 +524,13 @@ void TurnHook(CPU* c) {
     float N[12];
     TableInfo ti{};
     const bool reset = g_mode2 && g_tilt_reset.exchange(0) != 0;   // R3: tilt and zoom
-    const bool zooming = g_mode2 && g_zoom && ZoomFrame(reset);
+    if (g_mode2 && g_fp.mode) FpvFrame(V, g_pose.p.centre_rot, g_pose.p.centre_pos, reset);   // FPV1
+    const bool fpv = g_fpv_on.load();   // FPV1: while it is switched on R3 is its own and the zoom and tilt stand still
+    if (fpv) { g_zoom_take.store(0, std::memory_order_relaxed); g_tilt_consume.store(0, std::memory_order_relaxed); }
+    const bool zooming = g_mode2 && g_zoom && !fpv && ZoomFrame(reset);
     if (g_mode2 && g_cs.mode != CsOff) CutsceneFrame(cam, V);
     if (g_mode2) AnchorFrame(cam, V);
-    if (g_mode2 && g_stick_tilt) StickTilt(reset, zooming);
+    if (g_mode2 && g_stick_tilt && !fpv) StickTilt(reset, zooming);
     if (g_mode2) {
         if (!Table(V, N, &ti, g_pose.p.centre_rot, g_pose.p.centre_pos)) { Skip(2, c->r[0], cam); return; }
     } else {
@@ -681,6 +696,7 @@ void Recentre() {
         std::lock_guard<std::mutex> lk(g_fx_mx);
         for (int i = 0; i < 3; i++) g_fx.centre_pos[i] = n.centre_pos[i];
         for (int i = 0; i < 9; i++) g_fx.centre_rot[i] = n.centre_rot[i];
+        g_fp.latched = false;   // FPV1: lined up again in the new space
         Fh[0] = -static_cast<double>(g_fx.centre_rot[2]); Fh[1] = 0.0; Fh[2] = -static_cast<double>(g_fx.centre_rot[8]);   // the heading as Table() and HudPlace take it
         if (!Norm(Fh)) { Fh[0] = g_fx.centre_rot[1]; Fh[1] = 0.0; Fh[2] = g_fx.centre_rot[7]; if (!Norm(Fh)) { Fh[0] = 0; Fh[1] = 0; Fh[2] = -1; } }
         if (g_panel.ok) HudPlace(g_panel.dist, g_panel.width, g_panel.down_deg);
@@ -773,7 +789,7 @@ extern "C" int albw_vr2_view_tilt(float* e, float* e0) {
 }
 // INPUT1: video.c, R3 pressed: 1 = the stick tilt is on and the reset is asked for (taken on the next game frame), 0 = off (R3 stays what it was)
 extern "C" int albw_vr2_tilt_reset_request(void) {
-    if (!g_mode2 || !(g_zoom || (g_stick_tilt && g_view_e0 >= 0.0))) return 0;
+    if (!g_mode2 || !(g_zoom || (g_stick_tilt && g_view_e0 >= 0.0) || g_fpv_on.load())) return 0;
     g_tilt_reset.store(1); return 1;
 }
 extern "C" unsigned albw_vr_area_word(void) {   // pica.c (SKYFIX): the area in hand, for its log
@@ -786,6 +802,16 @@ extern "C" int albw_vr_zoom_sky(float* s, float off[3]) {   // pica.c (ZOOMLIVE)
     *s = g_sky_s; for (int c = 0; c < 3; c++) off[c] = g_sky_off[c];
     return g_sky_s != 1.f;
 }
+// FPV1. video.c, View + Y: 1 = taken (first person is switched); 0 = there is no first person, the buttons go on as before
+extern "C" int albw_vr_fpv_toggle(void) {
+    if (!g_fpv_live.load() || !g_vr2_ready.load(std::memory_order_acquire)) return 0;
+    const bool on = !g_fpv_on.load();
+    g_fpv_on.store(on);
+    std::fprintf(stderr, "vr fpv: first person %s (View + Y)\n", on ? "ON" : "OFF");
+    return 1;
+}
+extern "C" int albw_vr_fpv_rstick(void) { return g_fpv_rstick.load() && g_fpv_on.load() && albw_play_sticks(); }   // input.c: 1 = the right stick is not the game's
+extern "C" float albw_vr_fpv_stick(void) { return g_fpv_on.load() && albw_play_sticks() ? g_fpv_stick.load() : 0.f; }   // input.c: turn the left stick by this
 extern "C" int albw_vr_zoom_take(void) { return g_zoom_take.load(std::memory_order_relaxed); }   // input.c (ZOOMLIVE)
 extern "C" int albw_vr_stick_tilt_consume(void) { return g_tilt_consume.load(std::memory_order_relaxed); }   // input.c: 1 = the right stick's up/down is not the game's
 extern "C" int albw_vr2_slider_owned(void) { return g_slider_owned ? 1 : 0; }   // gsp.c: leave the 3D slider word alone
@@ -865,6 +891,7 @@ extern "C" void albw_vrcam_frame(void) {
         if (const char* e = std::getenv("PWR_ALBW_VR_ZOOM_MAX")) { const double v = std::atof(e); if (v > 1.0 && v <= 600.0) g_zoom_max = v; }
         if (!g_live) g_zoom = false;   // stage 3 only
         if (!g_zoom) std::fprintf(stderr, "vr zoom: off%s\n", g_live ? " (PWR_ALBW_VR_ZOOM=0)" : " (not stage 3)");
+        FpvInstall();   // FPV1
         if (const char* e = std::getenv("PWR_ALBW_VR_PIVOT")) { const float v = std::strtof(e, nullptr); if (v > 0.1f) g_t.pivot = v; }
         if (const char* e = std::getenv("PWR_ALBW_VR_UP")) {
             float u[3]; char* p = const_cast<char*>(e); bool ok = true;

@@ -1,43 +1,164 @@
-// STRAIGHT2 (2026-12-23): PWR_ALBW_STRAIGHTEN (default off; =1: on). Part of neighbours.cpp (included inside its namespace, after wall_end.inc).
+// STRAIGHT2 (2026-12-23): PWR_ALBW_STRAIGHTEN (default: on). Part of neighbours.cpp (included inside its namespace, after wall_end.inc).
 // Some buildings have their slant in their vertices (research/evidence/STRAIGHT1): the sanctuary's front leans north by 29 degrees. The listed meshes are
 // sheared upright, z += tan(angle) * (y - base), so the foot does not move; the normals are left as authored unless asked. The same is done to our next-door copy
 // (as its bytes are read), to the next-door copy of an actor's model (the church door) and, for the game's own models, to their vertices in the game's memory,
 // found by their bytes when the renderer draws them (straighten_api.inc), and put back the same way when switched off. Bytes that are already straight (a saved
 // state) are recognised, so nothing is sheared twice. Only our own numbers are written here; no game data, no code from elsewhere.
-//   PWR_ALBW_STRAIGHTEN=1           on; View + D-pad down / up then shows the original / the straightened shape while playing
+// STRAIGHT4: the things STRAIGHT3 found easy (its list A: bushes, signposts, garden walls, the two village arches, fences and the ranch gate, palms), and the
+// game's cull boxes of a moved mesh widened by what moved (the file's, and the game's own in memory).
+//   PWR_ALBW_STRAIGHTEN=1 or not set  everything; View + D-pad down / up then shows the original / the straightened shape while playing
+//   PWR_ALBW_STRAIGHTEN=0             off: the game's shapes
+//   PWR_ALBW_STRAIGHTEN=<list>        only these groups: sanctuary,signs,walls,arches,fences,palms,bushes
 //   PWR_ALBW_STRAIGHTEN_NORMALS=1   the normals follow the shear too (the front is then lit a shade greyer; default: the authored ones, lit as before)
-enum : int { kStraightShear };   // (front-only, for wedges: STRAIGHT1 section 3, not built)
+// kStraightFence: a shear for fences. A post (higher than wide) that already stands (leans under 8 degrees: the north-south runs) stays; a rail's points go with
+// the post nearest to them, so a rail stays joined at both ends; a water trough (wide both ways and high) stays. Measured per connected piece from the points.
+enum : int { kStraightShear, kStraightFence };   // (front-only, for wedges: STRAIGHT1 section 3, not built)
+enum : int { kGsSanctuary, kGsSigns, kGsWalls, kGsArches, kGsFences, kGsPalms, kGsBushes, kGsN };
+constexpr const char* kGsName[kGsN] = {"sanctuary", "signs", "walls", "arches", "fences", "palms", "bushes"};
 // archive: the area; actor: nullptr = the area's terrain model, else World/Actor/<actor>.bch in the area's archive; material: nullptr = every mesh; place: an
 // actor's place (the terrain's is the area's middle); lo..hi: the world box the rule takes; base: the height that stays put. A point takes the first rule it is in.
-struct StraightRule { const char* archive; const char* actor; const char* material; float place[3]; float lo[3], hi[3]; float base, degrees; int mode; };
+struct StraightRule { const char* archive; const char* actor; const char* material; float place[3]; float lo[3], hi[3]; float base, degrees; int mode, group; };
 constexpr StraightRule kStraightRules[] = {
     // the sanctuary. The back and sides of its doorway recess were authored at about 15 degrees, not 29: their own rule, or they would tip the other way
-    {"FieldLight11", nullptr, "m_sp_church_parts", {0, 0, 0}, {-11.35f, -.1f, -62.f}, {-8.65f, 2.3f, -60.5f}, 0.f, 15.f, kStraightShear},
-    {"FieldLight11", nullptr, "m_sp_church_parts", {0, 0, 0}, {-15.f, -.1f, -64.7f}, {-5.f, 4.5f, -57.4f}, 0.f, 29.f, kStraightShear},
-    {"FieldLight11", nullptr, "m_sp_church_wall", {0, 0, 0}, {-15.f, -.1f, -64.7f}, {-5.f, 4.5f, -57.4f}, 0.f, 29.f, kStraightShear},
+    {"FieldLight11", nullptr, "m_sp_church_parts", {0, 0, 0}, {-11.35f, -.1f, -62.f}, {-8.65f, 2.3f, -60.5f}, 0.f, 15.f, kStraightShear, kGsSanctuary},
+    {"FieldLight11", nullptr, "m_sp_church_parts", {0, 0, 0}, {-15.f, -.1f, -64.7f}, {-5.f, 4.5f, -57.4f}, 0.f, 29.f, kStraightShear, kGsSanctuary},
+    {"FieldLight11", nullptr, "m_sp_church_wall", {0, 0, 0}, {-15.f, -.1f, -64.7f}, {-5.f, 4.5f, -57.4f}, 0.f, 29.f, kStraightShear, kGsSanctuary},
     // the grass fringe round its foot: left alone, the upright wall would stand in front of it and hide it
-    {"FieldLight11", nullptr, "m_o_grassAalp", {0, 0, 0}, {-15.f, -.1f, -64.7f}, {-5.f, .35f, -57.4f}, 0.f, 29.f, kStraightShear},
+    {"FieldLight11", nullptr, "m_o_grassAalp", {0, 0, 0}, {-15.f, -.1f, -64.7f}, {-5.f, .35f, -57.4f}, 0.f, 29.f, kStraightShear, kGsSanctuary},
     // the church door (an actor), authored to lie against the slanted front
-    {"FieldLight11", "DoorChurch", nullptr, {-10.f, 0.f, -58.5f}, {-12.f, -1.f, -61.f}, {-8.f, 3.f, -57.f}, 0.f, 29.f, kStraightShear},
+    {"FieldLight11", "DoorChurch", nullptr, {-10.f, 0.f, -58.5f}, {-12.f, -1.f, -61.f}, {-8.f, 3.f, -57.f}, 0.f, 29.f, kStraightShear, kGsSanctuary},
+    // STRAIGHT4 (research/evidence/STRAIGHT3 rows.txt; its north-south and trough rows are kStraightFence's now)
+    {"FieldLight18", nullptr, "m_o_fence", {0, 0, 0}, {-27.98f, -0.40f, -28.15f}, {28.32f, 1.70f, 26.96f}, 0.f, 17.0f, kStraightFence, kGsFences},   // fence
+    {"FieldLight26", nullptr, "m_sp_fence", {0, 0, 0}, {-11.10f, 2.60f, 42.01f}, {0.10f, 4.70f, 42.99f}, 3.f, 17.0f, kStraightFence, kGsFences},   // fence
+    {"FieldLight21", nullptr, "m_o_fence", {0, 0, 0}, {-60.10f, -0.40f, -0.10f}, {-41.19f, 1.70f, 26.05f}, 0.f, 17.0f, kStraightFence, kGsFences},   // fence
+    {"FieldLight21", nullptr, "m_o_fence", {0, 0, 0}, {-60.10f, 2.60f, -0.10f}, {-41.19f, 4.70f, 26.05f}, 3.f, 17.0f, kStraightFence, kGsFences},   // fence
+    {"FieldLight35", nullptr, "m_o_fence", {0, 0, 0}, {41.85f, -0.40f, 69.90f}, {50.54f, 1.70f, 85.49f}, 0.f, 17.0f, kStraightFence, kGsFences},   // fence
+    {"FieldLight17", nullptr, "m_o_fence", {0, 0, 0}, {-59.10f, 2.60f, -2.74f}, {-41.20f, 4.70f, 0.10f}, 3.f, 17.0f, kStraightFence, kGsFences},   // fence
+    {"FieldLight24", nullptr, "m_o_fence", {0, 0, 0}, {-92.61f, -0.40f, 36.97f}, {-76.02f, 1.70f, 52.94f}, 0.f, 17.0f, kStraightFence, kGsFences},   // fence
+    {"FieldLight16", nullptr, "m_o_fence", {0, 0, 0}, {-110.10f, -0.40f, -32.10f}, {-65.90f, 1.70f, 26.99f}, 0.f, 17.0f, kStraightFence, kGsFences},   // fence
+    {"FieldLight16", nullptr, "m_o_fence", {0, 0, 0}, {-110.10f, 2.60f, -32.10f}, {-65.90f, 4.70f, 26.99f}, 3.f, 17.0f, kStraightFence, kGsFences},   // fence
+    {"FieldLight12", nullptr, "m_o_fence", {0, 0, 0}, {28.60f, -0.40f, -36.99f}, {36.85f, 1.70f, -36.01f}, 0.f, 17.0f, kStraightFence, kGsFences},   // fence
+    {"FieldLight13", nullptr, "m_o_fence", {0, 0, 0}, {54.40f, -0.40f, -52.49f}, {64.10f, 1.70f, -51.51f}, 0.f, 17.0f, kStraightFence, kGsFences},   // fence
+    {"FieldLight14", nullptr, "m_o_fence", {0, 0, 0}, {63.90f, -0.40f, -54.10f}, {82.10f, 1.70f, -49.01f}, 0.f, 17.0f, kStraightFence, kGsFences},   // fence
+    {"FieldLight23", nullptr, "m_o_fence", {0, 0, 0}, {-111.75f, -0.40f, 56.15f}, {-98.70f, 1.70f, 60.49f}, 0.f, 17.0f, kStraightFence, kGsFences},   // fence
+    {"FieldLight9", nullptr, "m_o_fence", {0, 0, 0}, {-88.15f, -0.40f, -54.49f}, {-77.90f, 1.70f, -31.40f}, 0.f, 17.0f, kStraightFence, kGsFences},   // fence
+    {"FieldLight9", nullptr, "m_o_fence", {0, 0, 0}, {-88.15f, 2.60f, -54.49f}, {-77.90f, 4.70f, -31.40f}, 3.f, 17.0f, kStraightFence, kGsFences},   // fence
+    {"FieldLight6", nullptr, "m_o_fence", {0, 0, 0}, {-59.40f, 5.60f, -82.09f}, {-55.20f, 7.70f, -81.11f}, 6.f, 17.0f, kStraightFence, kGsFences},   // fence
+    {"FieldLight8", nullptr, "m_o_fence", {0, 0, 0}, {-123.30f, 2.60f, -43.99f}, {-102.04f, 4.70f, -31.90f}, 3.f, 17.0f, kStraightFence, kGsFences},   // fence
+    {"FieldLight2", nullptr, "m_o_fence", {0, 0, 0}, {-47.15f, 5.60f, -116.10f}, {-40.15f, 7.70f, -109.06f}, 6.f, 17.0f, kStraightFence, kGsFences},   // fence
+    {"FieldLight27", nullptr, "m_sp_fence", {0, 0, 0}, {-0.10f, 2.60f, 40.00f}, {8.14f, 4.70f, 42.99f}, 3.f, 17.0f, kStraightFence, kGsFences},   // fence
+    {"FieldLight24", nullptr, "m_sp_fencedoor", {0, 0, 0}, {-84.00f, -0.70f, 45.00f}, {-80.00f, 1.80f, 47.50f}, 0.f, 15.0f, kStraightShear, kGsFences},   // ranch gate
+    {"FieldLight9", nullptr, "m_sp_arch", {0, 0, 0}, {-80.40f, -0.50f, -38.30f}, {-73.60f, 4.70f, -35.50f}, 0.f, 19.0f, kStraightShear, kGsArches},   // arch by the fortune teller
+    {"FieldLight16", nullptr, "m_sp_arch", {0, 0, 0}, {-75.90f, -0.50f, 26.20f}, {-69.10f, 4.70f, 29.00f}, 0.f, 19.0f, kStraightShear, kGsArches},   // village south-east arch
+    {"FieldLight16", nullptr, "sp_gardener", {0, 0, 0}, {-120.30f, -0.10f, -16.10f}, {-70.80f, 1.40f, 27.10f}, 0.f, 21.3f, kStraightShear, kGsWalls},   // garden wall
+    {"FieldLight16", nullptr, "sp_gardener", {0, 0, 0}, {-120.30f, 2.90f, -18.00f}, {-70.80f, 4.40f, -15.00f}, 3.f, 21.3f, kStraightShear, kGsWalls},   // garden wall
+    {"FieldLight1", "Signboard", nullptr, {0, 0, 0}, {-9.00f, -9.00f, -9.00f}, {9.00f, 9.00f, 9.00f}, 0.f, 11.3f, kStraightShear, kGsSigns},   // signposts (turn 0 everywhere, one model in every archive)
+    {"FieldLight10", "SignboardRental", nullptr, {0, 0, 0}, {-9.00f, -9.00f, -9.00f}, {9.00f, 9.00f, 9.00f}, 0.f, 11.0f, kStraightShear, kGsSigns},   // rental signs (turn 0 everywhere, one model in every archive)
+    {"FieldLight10", "LawnLight", nullptr, {0, 0, 0}, {-9.00f, -9.00f, -9.00f}, {9.00f, 9.00f, 9.00f}, 0.f, 28.0f, kStraightShear, kGsBushes},   // bushes (turn 0 everywhere, one model in every archive)
+    {"FieldLight11", "ShrubLight", nullptr, {0, 0, 0}, {-9.00f, -9.00f, -9.00f}, {9.00f, 9.00f, 9.00f}, 0.f, 14.0f, kStraightShear, kGsPalms},   // palms (turn 0 everywhere, one model in every archive)
 };
 std::atomic<int> straight_want{-1};   // -1: not read yet
 std::atomic<unsigned> straight_switches{0};
-bool StraightSwitchable() { static const bool v = [] { const char* e = std::getenv("PWR_ALBW_STRAIGHTEN"); const bool on = e && *e == '1';
-    std::fprintf(stderr, "albw: straighten: PWR_ALBW_STRAIGHTEN=%d (1: the sanctuary and its door stand upright; View + D-pad down = original, D-pad up = straightened)\n", on ? 1 : 0); return on; }(); return v; }
+// which groups are on: bit 1 << group (PWR_ALBW_STRAIGHTEN)
+unsigned StraightGroups() {
+    static const unsigned v = [] {
+        const char* e = std::getenv("PWR_ALBW_STRAIGHTEN");
+        unsigned m = 0;
+        if (!e || !*e || !std::strcmp(e, "1") || !std::strcmp(e, "all")) {
+            m = (1u << kGsN) - 1u;   // (1 leaves out "bushes", the tall grass: upright its flat blades look thin; all takes it too)
+            if (!e || std::strcmp(e, "all")) for (int g = 0; g < kGsN; g++) if (!std::strcmp(kGsName[g], "bushes")) m &= ~(1u << g);
+        }
+        else if (std::strcmp(e, "0")) {
+            const std::string list = std::string(",") + e + ",";
+            for (int g = 0; g < kGsN; g++) if (list.find(std::string(",") + kGsName[g] + ",") != std::string::npos) m |= 1u << g;
+        }
+        std::string on;
+        for (int g = 0; g < kGsN; g++) if (m >> g & 1) on += std::string(" ") + kGsName[g];
+        std::fprintf(stderr, "albw: straighten: PWR_ALBW_STRAIGHTEN=%s: upright:%s%s\n", e && *e ? e : "(not set, taken as 1)", on.empty() ? " nothing" : on.c_str(),
+                     m ? " (0: off; View + D-pad down = original, D-pad up = straightened)" : "");
+        return m;
+    }();
+    return v;
+}
+bool StraightSwitchable() { return StraightGroups() != 0; }
 bool StraightOn() { const int w = straight_want.load(); return w < 0 ? StraightSwitchable() : w != 0; }
 bool StraightNormals() { static const bool v = [] { const char* e = std::getenv("PWR_ALBW_STRAIGHTEN_NORMALS"); return e && *e == '1'; }(); return v; }
 bool StraightArea(const std::string& archive) {
     for (const StraightRule& r : kStraightRules) if (archive == r.archive) return true;
     return false;
 }
-struct StraightMesh { std::string name; uint32_t stride = 0; std::vector<uint8_t> was, now, other; bool told = false; };   // (other: straight with the other choice of normals)
+struct StraightBox { int64_t off; std::array<float, 6> was, now; };   // (a cull box: middle and half size; off: from the start of its mesh's vertices in the file)
+struct StraightMesh { std::string name; uint32_t stride = 0; std::vector<uint8_t> was, now, other; bool told = false;   // (other: straight with the other choice of normals)
+                      int group = 0; std::vector<StraightBox> boxes; };
 std::vector<StraightMesh> straight_game;    // built once by ReadAreas, then read on the GX thread
 std::atomic<bool> straight_ready{false};
-// The listed meshes of a model's file bytes sheared in place. actor: nullptr for the terrain of the area `archive` whose middle is at ox, oz. Returns points moved
-int StraightBytes(std::vector<uint8_t>& raw, const char* archive, const char* actor, float ox, float oz, bool normals, std::vector<StraightMesh>* out) {
+// kStraightFence: which of a fence mesh's points stay (stays[i] = 1). at: their world places; tri: the triangles, three indices each
+void StraightFenceStays(const std::vector<std::array<float, 3>>& at, const std::vector<uint32_t>& tri, std::vector<char>& stays) {
+    const uint32_t nv = static_cast<uint32_t>(at.size());
+    std::vector<uint32_t> par(nv);
+    std::map<std::array<long, 3>, uint32_t> place;   // (points at the same place are one)
+    for (uint32_t i = 0; i < nv; i++) par[i] = i;
+    for (uint32_t i = 0; i < nv; i++) {
+        const auto [it, first] = place.try_emplace({std::lround(at[i][0] * 64.f), std::lround(at[i][1] * 64.f), std::lround(at[i][2] * 64.f)}, i);
+        if (!first) par[UfFind(par, i)] = UfFind(par, it->second);
+    }
+    std::vector<char> used(nv, 0);
+    for (size_t t = 0; t + 2 < tri.size(); t += 3) {
+        for (int c = 0; c < 3; c++) used[tri[t + c]] = 1;
+        for (int c = 1; c < 3; c++) { const uint32_t r = UfFind(par, tri[t]); par[UfFind(par, tri[t + c])] = r; }
+    }
+    struct Piece { std::vector<uint32_t> v; float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f}, mid[3] = {0, 0, 0}; int kind = 0; bool stays = false; };   // (kind: 0 rail, 1 post, 2 trough)
+    std::map<uint32_t, Piece> pieces;
+    for (uint32_t i = 0; i < nv; i++) {
+        stays[i] = 1;
+        if (!used[i]) continue;
+        Piece& p = pieces[UfFind(par, i)];
+        p.v.push_back(i);
+        for (int c = 0; c < 3; c++) { p.lo[c] = std::min(p.lo[c], at[i][c]); p.hi[c] = std::max(p.hi[c], at[i][c]); p.mid[c] += at[i][c]; }
+    }
+    for (auto& [root, p] : pieces) {
+        for (int c = 0; c < 3; c++) p.mid[c] /= static_cast<float>(p.v.size());
+        const float ex = p.hi[0] - p.lo[0], ey = p.hi[1] - p.lo[1], ez = p.hi[2] - p.lo[2];
+        p.kind = std::min(ex, ez) > .8f && ey > .5f ? 2 : ey > std::max(ex, ez) ? 1 : 0;
+        p.stays = p.kind == 2;
+        if (p.kind != 1) continue;
+        float b[2] = {1e30f, -1e30f}, t[2] = {1e30f, -1e30f};   // least and most z of the lowest and of the highest 12 %
+        for (const uint32_t i : p.v) {
+            if (at[i][1] <= p.lo[1] + .12f * ey) { b[0] = std::min(b[0], at[i][2]); b[1] = std::max(b[1], at[i][2]); }
+            if (at[i][1] >= p.hi[1] - .12f * ey) { t[0] = std::min(t[0], at[i][2]); t[1] = std::max(t[1], at[i][2]); }
+        }
+        float bl[2] = {1e30f, -1e30f}, th[2] = {1e30f, -1e30f};   // and their heights
+        for (const uint32_t i : p.v) {
+            if (at[i][1] <= p.lo[1] + .12f * ey) { bl[0] = std::min(bl[0], at[i][1]); bl[1] = std::max(bl[1], at[i][1]); }
+            if (at[i][1] >= p.hi[1] - .12f * ey) { th[0] = std::min(th[0], at[i][1]); th[1] = std::max(th[1], at[i][1]); }
+        }
+        const float dy = (th[0] + th[1] - bl[0] - bl[1]) / 2.f, dz = (t[0] + t[1] - b[0] - b[1]) / 2.f;
+        p.stays = std::atan2(-dz, dy) < 8.f * 0.01745329252f;
+    }
+    for (const auto& [root, p] : pieces) {
+        if (p.stays) continue;
+        if (p.kind == 1) { for (const uint32_t i : p.v) stays[i] = 0; continue; }
+        bool in_trough = false;
+        for (const auto& [r2, t] : pieces)
+            in_trough |= t.kind == 2 && p.mid[0] >= t.lo[0] - .2f && p.mid[0] <= t.hi[0] + .2f && p.mid[2] >= t.lo[2] - .2f && p.mid[2] <= t.hi[2] + .2f && p.lo[1] < t.hi[1] && p.hi[1] > t.lo[1];
+        if (in_trough) continue;
+        for (const uint32_t i : p.v) {
+            const Piece* closest = nullptr;
+            float best = 1e30f;
+            for (const auto& [r2, q] : pieces) {
+                if (q.kind != 1 || at[i][1] < q.lo[1] - .5f || at[i][1] > q.hi[1] + .5f) continue;
+                const float dx = at[i][0] - q.mid[0], dz = at[i][2] - q.mid[2], d = dx * dx + dz * dz;
+                if (d < best) { best = d; closest = &q; }
+            }
+            stays[i] = closest && closest->stays ? 1 : 0;
+        }
+    }
+}
+// The listed meshes of a model's file bytes sheared in place, their cull boxes widened. actor: nullptr for the terrain of the area `archive` whose middle is at ox, oz. Returns points moved
+int StraightBytes(std::vector<uint8_t>& raw, const char* archive, const char* actor, float ox, float oz, bool normals, std::vector<StraightMesh>* out, unsigned groups) {
     std::vector<const StraightRule*> mine;
     for (const StraightRule& r : kStraightRules)
-        if ((actor ? r.actor && !std::strcmp(r.actor, actor) : !r.actor) && (!archive || !std::strcmp(r.archive, archive))) mine.push_back(&r);
+        if ((groups >> r.group & 1) && (actor ? r.actor && !std::strcmp(r.actor, actor) : !r.actor) && (!archive || !std::strcmp(r.archive, archive))) mine.push_back(&r);
     if (mine.empty()) return 0;
     BchFile bf;
     std::memset(&bf, 0, sizeof bf);
@@ -71,19 +192,42 @@ int StraightBytes(std::vector<uint8_t>& raw, const char* archive, const char* ac
             const size_t bytes = static_cast<size_t>(nv) * m->stride;
             std::vector<uint8_t> was(vb, vb + bytes);
             int moved = 0;
+            const float identity[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+            std::vector<std::array<float, 3>> local(nv), world(nv);
+            std::vector<const StraightRule*> took(nv, nullptr);
+            bool fence = false;
             for (uint32_t i = 0; i < nv; i++) {
-                float p[4], n[4] = {0, 0, 0, 0};
+                float p[4];
                 bch_vertex_attr(m, pa, i, p);
-                for (int c = 0; c < 3; c++) p[c] += m->position_offset[c];
-                const float identity[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+                for (int c = 0; c < 3; c++) local[i][c] = p[c] + m->position_offset[c];
                 const float* w = bone[i] >= 0 ? &bones[static_cast<size_t>(bone[i]) * 12] : identity;
                 const float* place = rules[0]->place;
-                float at[3];
-                for (int c = 0; c < 3; c++) at[c] = w[4 * c] * p[0] + w[4 * c + 1] * p[1] + w[4 * c + 2] * p[2] + w[4 * c + 3] + (actor ? place[c] : c == 0 ? ox : c == 2 ? oz : 0.f);
-                const StraightRule* rule = nullptr;
+                for (int c = 0; c < 3; c++) world[i][c] = w[4 * c] * local[i][0] + w[4 * c + 1] * local[i][1] + w[4 * c + 2] * local[i][2] + w[4 * c + 3] + (actor ? place[c] : c == 0 ? ox : c == 2 ? oz : 0.f);
+                const std::array<float, 3>& at = world[i];
                 for (const StraightRule* r : rules)
-                    if (at[0] >= r->lo[0] && at[0] <= r->hi[0] && at[1] >= r->lo[1] && at[1] <= r->hi[1] && at[2] >= r->lo[2] && at[2] <= r->hi[2]) { rule = r; break; }
+                    if (at[0] >= r->lo[0] && at[0] <= r->hi[0] && at[1] >= r->lo[1] && at[1] <= r->hi[1] && at[2] >= r->lo[2] && at[2] <= r->hi[2]) { took[i] = r; break; }
+                fence |= took[i] && took[i]->mode == kStraightFence;
+            }
+            if (fence) {
+                std::vector<uint32_t> tri;
+                for (int si = 0; si < m->submesh_count; si++) {
+                    const BchSubMesh* sm = &m->submeshes[si];
+                    const uint8_t* ix = raw.data() + (sm->indices - bf.data);
+                    const auto v = [&](uint32_t e) { const uint32_t n = sm->index_16bit ? static_cast<uint32_t>(ix[2 * e] | ix[2 * e + 1] << 8) : ix[e]; return n < nv ? n : 0u; };
+                    for (uint32_t e = 0; e + 2 < sm->index_count; e += sm->primitive == 0 ? 3 : 1) { tri.push_back(v(sm->primitive == 2 ? 0 : e)); tri.push_back(v(e + 1)); tri.push_back(v(e + 2)); }
+                }
+                std::vector<char> stays(nv, 0);
+                StraightFenceStays(world, tri, stays);
+                for (uint32_t i = 0; i < nv; i++) if (took[i] && took[i]->mode == kStraightFence && stays[i]) took[i] = nullptr;
+            }
+            float dmin[3] = {0, 0, 0}, dmax[3] = {0, 0, 0};   // how far the points moved, as the cull boxes are measured
+            for (uint32_t i = 0; i < nv; i++) {
+                const StraightRule* rule = took[i];
                 if (!rule) continue;
+                float n[4] = {0, 0, 0, 0};
+                const float* p = local[i].data();
+                const float* at = world[i].data();
+                const float* w = bone[i] >= 0 ? &bones[static_cast<size_t>(bone[i]) * 12] : identity;
                 const float t = std::tan(rule->degrees * 0.01745329252f), dz = t * (at[1] - rule->base);
                 // the inverse of the bone's 3x3 (a turn about x in the door's)
                 const float a = w[0], b = w[1], c = w[2], d = w[4], e = w[5], f = w[6], g = w[8], h = w[9], q = w[10];
@@ -96,6 +240,8 @@ int StraightBytes(std::vector<uint8_t>& raw, const char* archive, const char* ac
                     for (int cc = 0; cc < 3; cc++) {
                         const float moved_to = (p[cc] + inv[3 * cc + 2] * dz - m->position_offset[cc]) / pa->scale;
                         std::memcpy(v + pa->offset + 4 * cc, &moved_to, 4);
+                        dmin[cc] = std::min(dmin[cc], inv[3 * cc + 2] * dz);
+                        dmax[cc] = std::max(dmax[cc], inv[3 * cc + 2] * dz);
                     }
                     moved++;
                 }
@@ -114,8 +260,26 @@ int StraightBytes(std::vector<uint8_t>& raw, const char* archive, const char* ac
                 }
             }
             total += moved;
+            // the game culls by boxes (FindBoxes): every place holding this mesh's (up to 8, as NnFindBoxes) takes in what moved
+            std::vector<StraightBox> boxes;
+            Boxes found;
+            for (size_t from = 0, n = 0; moved && n < 8 && FindBoxes(raw, bf, m, found, from); from = found.first + 4, n++)
+                for (size_t node = 0; node < 2 * static_cast<size_t>(m->submesh_count) - 1; node++) {
+                    StraightBox box;
+                    box.off = static_cast<int64_t>(found.first + node * 24) - static_cast<int64_t>(m->vertices - bf.data);
+                    std::memcpy(box.was.data(), raw.data() + found.first + node * 24, 24);
+                    for (int c = 0; c < 3; c++) {
+                        const float lo = box.was[c] - box.was[3 + c] + dmin[c], hi = box.was[c] + box.was[3 + c] + dmax[c];
+                        box.now[c] = (lo + hi) / 2.f;
+                        box.now[3 + c] = (hi - lo) / 2.f;
+                    }
+                    std::memcpy(raw.data() + found.first + node * 24, box.now.data(), 24);
+                    boxes.push_back(box);
+                }
             if (out && std::memcmp(was.data(), vb, bytes)) {
                 StraightMesh s;
+                s.group = rules[0]->group;
+                s.boxes = std::move(boxes);
                 s.name = std::string(actor ? actor : archive) + " " + (material ? material : "?");
                 s.stride = m->stride;
                 s.was = std::move(was);
@@ -130,7 +294,7 @@ int StraightBytes(std::vector<uint8_t>& raw, const char* archive, const char* ac
 // ReadAreas: what the game's own models' vertices are, as authored and straight (built with the option off too: a saved state may hold straight ones)
 void StraightBuild(const std::vector<Area>& list) {
     if (straight_ready.load()) return;
-    StraightSwitchable();
+    StraightGroups();   // (its log line)
     for (const Area& a : list) {
         if (a.course != 0 || a.wood >= 0 || !StraightArea(a.archive)) continue;
         const std::vector<uint8_t> szs = RomFile("Archive/" + a.archive + ".szs");
@@ -145,9 +309,13 @@ void StraightBuild(const std::vector<Area>& list) {
             if (f == files.end()) { std::fprintf(stderr, "albw: straighten: %s: no model %s in its archive\n", a.archive.c_str(), r.actor ? r.actor : a.model.c_str()); continue; }
             std::vector<uint8_t> one(arc.begin() + f->second.first, arc.begin() + f->second.second), two = one;
             std::vector<StraightMesh> got, alt;
-            const int moved = StraightBytes(one, r.archive, r.actor, a.x, a.z, StraightNormals(), &got);
-            StraightBytes(two, r.archive, r.actor, a.x, a.z, !StraightNormals(), &alt);
-            std::fprintf(stderr, "albw: straighten: %s %s: %d points to move in %zu meshes (normals %s)\n", a.archive.c_str(), r.actor ? r.actor : "terrain", moved, got.size(), StraightNormals() ? "sheared" : "as authored");
+            // (every group, whatever is on: a saved state may hold a straight one that has to be put back)
+            const int moved = StraightBytes(one, r.archive, r.actor, a.x, a.z, StraightNormals(), &got, ~0u);
+            StraightBytes(two, r.archive, r.actor, a.x, a.z, !StraightNormals(), &alt, ~0u);
+            size_t boxes = 0;
+            for (const StraightMesh& s : got) boxes += s.boxes.size();
+            std::fprintf(stderr, "albw: straighten: %s %s: %d points to move in %zu meshes, %zu cull boxes widened (normals %s)\n", a.archive.c_str(), r.actor ? r.actor : "terrain", moved, got.size(), boxes,
+                         StraightNormals() ? "sheared" : "as authored");
             for (size_t k = 0; k < got.size(); k++) {
                 if (k < alt.size()) got[k].other = std::move(alt[k].now);
                 straight_game.push_back(std::move(got[k]));

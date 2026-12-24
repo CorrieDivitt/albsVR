@@ -363,7 +363,7 @@ bool NobjLoad(const CPU& at, int k, int32_t light, float lx, float lz) {
         meshes += static_cast<int>(counts.size());
     }
     st.meshes = wall ? (kd.opened_of ? 4 : 3) : meshes - (lid_off ? 2 : 0);   // (a rubble wall: node "before" has 3 meshes, "after" 4)
-    if (StraightOn()) StraightBytes(bch, nullptr, kd.bch ? kd.bch : kd.name, 0.f, 0.f, StraightNormals(), nullptr);   // STRAIGHT2 (the church door)
+    if (StraightOn()) StraightBytes(bch, nullptr, kd.bch ? kd.bch : kd.name, 0.f, 0.f, StraightNormals(), nullptr, StraightGroups());   // STRAIGHT2 (the church door), STRAIGHT4 (signs, bushes, palms)
     const uint32_t n = static_cast<uint32_t>(bch.size());
     std::memset(g_mem + kNobjBase, 0, kNobjSize);
     uint32_t scratch = kScratch;

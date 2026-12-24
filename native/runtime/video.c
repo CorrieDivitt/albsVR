@@ -1782,6 +1782,16 @@ static int combo_event(const SDL_Event *e) {   /* 1: a combo went off, the event
         albw_overlay_toggle();
         return 1;
     }
+    /* FPV1 (albw/fpv.inc; PWR_ALBW_FPV=0: nothing): View (Back) + Y switches first person on and off; neither button reaches the game */
+    if (e->type == SDL_CONTROLLERBUTTONDOWN && e->cbutton.button == SDL_CONTROLLER_BUTTON_Y && (combo_held & input_combo_bit(SDL_CONTROLLER_BUTTON_BACK))) {
+        extern int albw_vr_fpv_toggle(void);
+        if (albw_vr_fpv_toggle()) {
+            if (select_waiting) select_spent = 1;
+            input_pad_sdl(SDL_CONTROLLER_BUTTON_BACK, 0);
+            { extern void albw_pad_combo_fired(void); albw_pad_combo_fired(); }   /* (not the map's tap) */
+            return 1;
+        }
+    }
     /* LIGHTTEST (PWR_ALBW_LIGHT_TEST=1): Back + D-pad up / down steps the shading mode (pica_vk.c); neither button reaches the game */
     if (e->type == SDL_CONTROLLERBUTTONDOWN && (e->cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP || e->cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_DOWN) &&
         (combo_held & input_combo_bit(SDL_CONTROLLER_BUTTON_BACK))) {
