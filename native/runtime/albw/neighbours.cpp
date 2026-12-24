@@ -2782,7 +2782,7 @@ void StraightReload(const CPU& at, const char* why, bool switched) {
     }
     for (int k = 0; switched && k < kNobjN; k++)
         for (const StraightRule& r : kStraightRules)
-            if (r.actor && !std::strcmp(r.actor, kNobjKinds[k].name) && (nobj_state[k].state == 1 || nobj_loaded == k)) {   // (nobj_loaded: being recorded with the old shape)
+            if (r.actor && !std::strcmp(r.actor, kNobjKinds[k].bch ? kNobjKinds[k].bch : kNobjKinds[k].name) && (nobj_state[k].state == 1 || nobj_loaded == k)) {   // (nobj_loaded: being recorded with the old shape)
                 if (nobj_loaded == k) NobjDrop(at, "straighten");
                 nobj_state[k].state = 0; models++;
                 break;

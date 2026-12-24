@@ -322,14 +322,6 @@ bool NobjLoad(const CPU& at, int k, int32_t light, float lx, float lz) {
     const int from = kd.opened_of ? NobjIndexOf(kd.opened_of) : k;   // (an opened pose: the closed kind's file)
     if (from < 0 || nobj_bch[from].empty()) return give_up("no model file in the game's archives");
     std::vector<uint8_t> bch = nobj_bch[from];
-    if (kd.opened_of == 194) {   // the bone "Tomb" (scale 1, turn 0, place 0 -0.15 0 in the file): where TombOpen ends
-        const float bind[9] = {1.f, 1.f, 1.f, 0.f, 0.f, 0.f, 0.f, -0.15f, 0.f};
-        size_t at_bone = 0; int found = 0;
-        for (size_t o = 0; o + sizeof bind <= bch.size(); o += 4) if (!std::memcmp(bch.data() + o, bind, sizeof bind)) { at_bone = o; found++; }
-        if (found != 1) return give_up("the grave stone's bone was not found in its file");
-        const float z = -1.35f;
-        std::memcpy(bch.data() + at_bone + 8 * 4, &z, 4);
-    }
     const bool lid_off = kd.opened_of == 35;
     // a rubble wall: one of its meshes "before" / "after" off, as the game has it whole or broken
     const bool wall = kNobjKinds[from].rule == kNobjWall && (ObjWall(kNobjKinds[from].id) & (kd.opened_of ? kOpenRubble : kOpenWalls));
@@ -364,6 +356,15 @@ bool NobjLoad(const CPU& at, int k, int32_t light, float lx, float lz) {
     }
     st.meshes = wall ? (kd.opened_of ? 4 : 3) : meshes - (lid_off ? 2 : 0);   // (a rubble wall: node "before" has 3 meshes, "after" 4)
     if (StraightOn()) StraightBytes(bch, nullptr, kd.bch ? kd.bch : kd.name, 0.f, 0.f, StraightNormals(), nullptr, StraightGroups());   // STRAIGHT2 (the church door), STRAIGHT4 (signs, bushes, palms)
+    // (GRAVES1: after the straightening, which goes by the points' places in the file's pose; the bone then carries the straightened stone)
+    if (kd.opened_of == 194) {   // the bone "Tomb" (scale 1, turn 0, place 0 -0.15 0 in the file): where TombOpen ends
+        const float bind[9] = {1.f, 1.f, 1.f, 0.f, 0.f, 0.f, 0.f, -0.15f, 0.f};
+        size_t at_bone = 0; int found = 0;
+        for (size_t o = 0; o + sizeof bind <= bch.size(); o += 4) if (!std::memcmp(bch.data() + o, bind, sizeof bind)) { at_bone = o; found++; }
+        if (found != 1) return give_up("the grave stone's bone was not found in its file");
+        const float z = -1.35f;
+        std::memcpy(bch.data() + at_bone + 8 * 4, &z, 4);
+    }
     const uint32_t n = static_cast<uint32_t>(bch.size());
     std::memset(g_mem + kNobjBase, 0, kNobjSize);
     uint32_t scratch = kScratch;

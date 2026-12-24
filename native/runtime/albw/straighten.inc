@@ -8,16 +8,19 @@
 // game's cull boxes of a moved mesh widened by what moved (the file's, and the game's own in memory).
 //   PWR_ALBW_STRAIGHTEN=1 or not set  everything; View + D-pad down / up then shows the original / the straightened shape while playing
 //   PWR_ALBW_STRAIGHTEN=0             off: the game's shapes
-//   PWR_ALBW_STRAIGHTEN=<list>        only these groups: sanctuary,signs,walls,arches,fences,palms,bushes
+//   PWR_ALBW_STRAIGHTEN=<list>        only these groups: sanctuary,signs,walls,arches,fences,palms,bushes,graves
 //   PWR_ALBW_STRAIGHTEN_NORMALS=1   the normals follow the shear too (the front is then lit a shade greyer; default: the authored ones, lit as before)
 // kStraightFence: a shear for fences. A post (higher than wide) that already stands (leans under 8 degrees: the north-south runs) stays; a rail's points go with
 // the post nearest to them, so a rail stays joined at both ends; a water trough (wide both ways and high) stays. Measured per connected piece from the points.
-enum : int { kStraightShear, kStraightFence };   // (front-only, for wedges: STRAIGHT1 section 3, not built)
-enum : int { kGsSanctuary, kGsSigns, kGsWalls, kGsArches, kGsFences, kGsPalms, kGsBushes, kGsN };
-constexpr const char* kGsName[kGsN] = {"sanctuary", "signs", "walls", "arches", "fences", "palms", "bushes"};
+// GRAVES1 (research/evidence/WEDGE1): the graveyard (group graves). kStraightFront: only the front stands up. From `full` southward a point moves as in a shear;
+// at `still` and north of it not at all; between, in proportion. With h = height above the base, t = tan(degrees):
+// s = clamp((z - still) / max(full - t*h - still, 0.05), 0, 1), dz = t*h*s. (z: the world's for terrain, the model's for an actor.) The first box wins.
+enum : int { kStraightShear, kStraightFence, kStraightFront };
+enum : int { kGsSanctuary, kGsSigns, kGsWalls, kGsArches, kGsFences, kGsPalms, kGsBushes, kGsGraves, kGsN };
+constexpr const char* kGsName[kGsN] = {"sanctuary", "signs", "walls", "arches", "fences", "palms", "bushes", "graves"};
 // archive: the area; actor: nullptr = the area's terrain model, else World/Actor/<actor>.bch in the area's archive; material: nullptr = every mesh; place: an
 // actor's place (the terrain's is the area's middle); lo..hi: the world box the rule takes; base: the height that stays put. A point takes the first rule it is in.
-struct StraightRule { const char* archive; const char* actor; const char* material; float place[3]; float lo[3], hi[3]; float base, degrees; int mode, group; };
+struct StraightRule { const char* archive; const char* actor; const char* material; float place[3]; float lo[3], hi[3]; float base, degrees; int mode, group; float full = 0.f, still = 0.f; };
 constexpr StraightRule kStraightRules[] = {
     // the sanctuary. The back and sides of its doorway recess were authored at about 15 degrees, not 29: their own rule, or they would tip the other way
     {"FieldLight11", nullptr, "m_sp_church_parts", {0, 0, 0}, {-11.35f, -.1f, -62.f}, {-8.65f, 2.3f, -60.5f}, 0.f, 15.f, kStraightShear, kGsSanctuary},
@@ -56,6 +59,70 @@ constexpr StraightRule kStraightRules[] = {
     {"FieldLight10", "SignboardRental", nullptr, {0, 0, 0}, {-9.00f, -9.00f, -9.00f}, {9.00f, 9.00f, 9.00f}, 0.f, 11.0f, kStraightShear, kGsSigns},   // rental signs (turn 0 everywhere, one model in every archive)
     {"FieldLight10", "LawnLight", nullptr, {0, 0, 0}, {-9.00f, -9.00f, -9.00f}, {9.00f, 9.00f, 9.00f}, 0.f, 28.0f, kStraightShear, kGsBushes},   // bushes (turn 0 everywhere, one model in every archive)
     {"FieldLight11", "ShrubLight", nullptr, {0, 0, 0}, {-9.00f, -9.00f, -9.00f}, {9.00f, 9.00f, 9.00f}, 0.f, 14.0f, kStraightShear, kGsPalms},   // palms (turn 0 everywhere, one model in every archive)
+    // GRAVES1: the graveyard (FieldLight12) and what continues in the sanctuary yard (11); research/evidence/WEDGE1 rows.txt, in its order
+    {"FieldLight12", "TombNormal", nullptr, {0, 0, 0}, {-0.9000f, 0.2850f, -1.0000f}, {0.9000f, 2.1000f, 0.8000f}, 0.19f, 23.5000f, kStraightFront, kGsGraves, 0.53f, -0.68f},   // gravestone
+    {"FieldLight12", "TombBoneA", nullptr, {0, 0, 0}, {-0.9000f, 0.2850f, -1.0000f}, {0.9000f, 2.1000f, 0.8000f}, 0.19f, 23.5000f, kStraightFront, kGsGraves, 0.53f, -0.68f},   // gravestone
+    {"FieldLight12", "TombStairs", nullptr, {0, 0, 0}, {-0.9000f, 0.0600f, -1.0000f}, {0.9000f, 1.9500f, 0.8000f}, 0.04f, 23.5000f, kStraightFront, kGsGraves, 0.53f, -0.68f},   // gravestone over the stairs
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {19.0005f, -0.0100f, -42.0500f}, {20.4500f, 1.5050f, -40.1500f}, 0.00f, 33.7000f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // gate leaf
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {18.9900f, 1.3000f, -42.0500f}, {19.0005f, 1.5050f, -40.1500f}, 0.00f, 33.7000f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // gate leaf, its edge on the post
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {18.9200f, 0.2600f, -40.9800f}, {19.0005f, 0.6000f, -40.4400f}, 0.00f, 33.7000f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // lower hinge
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {18.9200f, 0.9350f, -41.3600f}, {19.0005f, 1.2300f, -40.9150f}, 0.00f, 33.7000f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // upper hinge
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {22.5500f, -0.0100f, -42.0500f}, {23.9995f, 1.5050f, -40.1500f}, 0.00f, 33.7000f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // gate leaf
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {23.9995f, 1.3000f, -42.0500f}, {24.0100f, 1.5050f, -40.1500f}, 0.00f, 33.7000f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // gate leaf, its edge on the post
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {23.9995f, 0.2600f, -40.9800f}, {24.0800f, 0.6000f, -40.4400f}, 0.00f, 33.7000f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // lower hinge
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {23.9995f, 0.9350f, -41.3600f}, {24.0800f, 1.2300f, -40.9150f}, 0.00f, 33.7000f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // upper hinge
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {17.9950f, 1.5100f, -42.0500f}, {19.0050f, 2.0500f, -41.1000f}, -100.00f, 0.2578f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // post, ball (0.45 south, whole)
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {17.9950f, 0.1900f, -42.0500f}, {19.0050f, 1.5050f, -40.0000f}, 0.20f, 35.8000f, kStraightFront, kGsGraves, -40.55f, -41.58f},   // gate post, body
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {23.9950f, 1.5100f, -42.0500f}, {25.0050f, 2.0500f, -41.1000f}, -100.00f, 0.2578f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // post, ball (0.45 south, whole)
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {23.9950f, 0.1900f, -42.0500f}, {25.0050f, 1.5050f, -40.0000f}, 0.20f, 35.8000f, kStraightFront, kGsGraves, -40.55f, -41.58f},   // gate post, body
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {4.9950f, 1.5100f, -44.0500f}, {6.0050f, 2.0500f, -43.1000f}, -100.00f, 0.2578f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // post, ball (0.45 south, whole)
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {4.9950f, 0.1900f, -44.0500f}, {6.0050f, 1.5050f, -42.0000f}, 0.20f, 35.8000f, kStraightFront, kGsGraves, -42.55f, -43.58f},   // gate post, body
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {7.9950f, 1.5100f, -44.0500f}, {9.0050f, 2.0500f, -43.1000f}, -100.00f, 0.2578f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // post, ball (0.45 south, whole)
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {7.9950f, 0.1900f, -44.0500f}, {9.0050f, 1.5050f, -42.0000f}, 0.20f, 35.8000f, kStraightFront, kGsGraves, -42.55f, -43.58f},   // gate post, body
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-11.9995f, -0.0100f, -53.0500f}, {-10.5500f, 1.5050f, -51.1500f}, 0.00f, 33.7000f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // gate leaf
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-12.0100f, 1.3000f, -53.0500f}, {-11.9995f, 1.5050f, -51.1500f}, 0.00f, 33.7000f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // gate leaf, its edge on the post
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-12.0800f, 0.2600f, -51.9800f}, {-11.9995f, 0.6000f, -51.4400f}, 0.00f, 33.7000f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // lower hinge
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-12.0800f, 0.9350f, -52.3600f}, {-11.9995f, 1.2300f, -51.9150f}, 0.00f, 33.7000f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // upper hinge
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-9.4500f, -0.0100f, -53.0500f}, {-8.0005f, 1.5050f, -51.1500f}, 0.00f, 33.7000f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // gate leaf
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-8.0005f, 1.3000f, -53.0500f}, {-7.9900f, 1.5050f, -51.1500f}, 0.00f, 33.7000f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // gate leaf, its edge on the post
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-8.0005f, 0.2600f, -51.9800f}, {-7.9200f, 0.6000f, -51.4400f}, 0.00f, 33.7000f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // lower hinge
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-8.0005f, 0.9350f, -52.3600f}, {-7.9200f, 1.2300f, -51.9150f}, 0.00f, 33.7000f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // upper hinge
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-13.0050f, 1.5100f, -53.0500f}, {-11.9950f, 2.0500f, -52.1000f}, -100.00f, 0.2578f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // post, ball (0.45 south, whole)
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-13.0050f, 0.1900f, -53.0500f}, {-11.9950f, 1.5050f, -51.0000f}, 0.20f, 35.8000f, kStraightFront, kGsGraves, -51.55f, -52.58f},   // gate post, body
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-8.0050f, 1.5100f, -53.0500f}, {-6.9950f, 2.0500f, -52.1000f}, -100.00f, 0.2578f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // post, ball (0.45 south, whole)
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-8.0050f, 0.1900f, -53.0500f}, {-6.9950f, 1.5050f, -51.0000f}, 0.20f, 35.8000f, kStraightFront, kGsGraves, -51.55f, -52.58f},   // gate post, body
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-12.0050f, 1.5100f, -44.0500f}, {-10.9950f, 2.0500f, -43.1000f}, -100.00f, 0.2578f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // post, ball (0.45 south, whole)
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-12.0050f, 0.1900f, -44.0500f}, {-10.9950f, 1.5050f, -42.0000f}, 0.20f, 35.8000f, kStraightFront, kGsGraves, -42.55f, -43.58f},   // gate post, body
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-9.0050f, 1.5100f, -44.0500f}, {-7.9950f, 2.0500f, -43.1000f}, -100.00f, 0.2578f, kStraightShear, kGsGraves, 0.00f, 0.00f},   // post, ball (0.45 south, whole)
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-9.0050f, 0.1900f, -44.0500f}, {-7.9950f, 1.5050f, -42.0000f}, 0.20f, 35.8000f, kStraightFront, kGsGraves, -42.55f, -43.58f},   // gate post, body
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {23.9950f, 0.3500f, -54.9500f}, {25.0050f, 0.5500f, -53.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -54.12f, -54.88f},   // low wall, front foot at z -54
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {22.9950f, 0.3500f, -53.9500f}, {24.0050f, 0.5500f, -52.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -53.12f, -53.88f},   // low wall, front foot at z -53
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {-0.0050f, 0.3500f, -51.9500f}, {4.0050f, 0.5500f, -50.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -51.12f, -51.88f},   // low wall, front foot at z -51
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {5.9950f, 0.3500f, -51.9500f}, {8.0050f, 0.5500f, -50.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -51.12f, -51.88f},   // low wall, front foot at z -51
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {9.9950f, 0.3500f, -51.9500f}, {12.0050f, 0.5500f, -50.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -51.12f, -51.88f},   // low wall, front foot at z -51
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {12.9950f, 0.3500f, -51.9500f}, {22.0050f, 0.5500f, -50.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -51.12f, -51.88f},   // low wall, front foot at z -51
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {22.9950f, 0.3500f, -51.9500f}, {24.0050f, 0.5500f, -50.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -51.12f, -51.88f},   // low wall, front foot at z -51
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {25.9950f, 0.3500f, -51.9500f}, {27.0050f, 0.5500f, -50.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -51.12f, -51.88f},   // low wall, front foot at z -51
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {12.9950f, 0.3500f, -49.9500f}, {14.0050f, 0.5500f, -48.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -49.12f, -49.88f},   // low wall, front foot at z -49
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {17.9950f, 0.3500f, -49.9500f}, {19.0050f, 0.5500f, -48.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -49.12f, -49.88f},   // low wall, front foot at z -49
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {25.9950f, 0.3500f, -48.9500f}, {27.0050f, 0.5500f, -47.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -48.12f, -48.88f},   // low wall, front foot at z -48
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {12.9950f, 0.3500f, -46.9500f}, {15.0050f, 0.5500f, -45.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -46.12f, -46.88f},   // low wall, front foot at z -46
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {16.9950f, 0.3500f, -46.9500f}, {19.0050f, 0.5500f, -45.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -46.12f, -46.88f},   // low wall, front foot at z -46
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {25.9950f, 0.3500f, -45.9500f}, {27.0050f, 0.5500f, -44.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -45.12f, -45.88f},   // low wall, front foot at z -45
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {25.9950f, 0.3500f, -43.9500f}, {27.0050f, 0.5500f, -42.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -43.12f, -43.88f},   // low wall, front foot at z -43
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {-0.0050f, 0.3500f, -42.9500f}, {5.0050f, 0.5500f, -41.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -42.12f, -42.88f},   // low wall, front foot at z -42
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {8.9950f, 0.3500f, -42.9500f}, {10.0050f, 0.5500f, -41.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -42.12f, -42.88f},   // low wall, front foot at z -42
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {9.9950f, 0.3500f, -40.9500f}, {12.0050f, 0.5500f, -39.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -40.12f, -40.88f},   // low wall, front foot at z -40
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {12.9950f, 0.3500f, -40.9500f}, {15.0050f, 0.5500f, -39.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -40.12f, -40.88f},   // low wall, front foot at z -40
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {15.9950f, 0.3500f, -40.9500f}, {18.0050f, 0.5500f, -39.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -40.12f, -40.88f},   // low wall, front foot at z -40
+    {"FieldLight12", nullptr, "m_sp_churchyard", {0, 0, 0}, {24.9950f, 0.3500f, -40.9500f}, {27.0050f, 0.5500f, -39.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -40.12f, -40.88f},   // low wall, front foot at z -40
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-17.0050f, 0.3500f, -54.9500f}, {-15.9950f, 0.5500f, -53.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -54.12f, -54.88f},   // low wall, front foot at z -54
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-17.0050f, 0.3500f, -51.9500f}, {-12.9950f, 0.5500f, -50.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -51.12f, -51.88f},   // low wall, front foot at z -51
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-7.0050f, 0.3500f, -51.9500f}, {0.0050f, 0.5500f, -50.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -51.12f, -51.88f},   // low wall, front foot at z -51
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-17.0050f, 0.3500f, -49.9500f}, {-15.9950f, 0.5500f, -48.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -49.12f, -49.88f},   // low wall, front foot at z -49
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-17.0050f, 0.3500f, -46.9500f}, {-15.9950f, 0.5500f, -45.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -46.12f, -46.88f},   // low wall, front foot at z -46
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-17.0050f, 0.3500f, -42.9500f}, {-11.9950f, 0.5500f, -41.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -42.12f, -42.88f},   // low wall, front foot at z -42
+    {"FieldLight11", nullptr, "m_sp_churchyard", {0, 0, 0}, {-8.0050f, 0.3500f, -42.9500f}, {0.0050f, 0.5500f, -41.9900f}, 0.00f, 45.0000f, kStraightFront, kGsGraves, -42.12f, -42.88f},   // low wall, front foot at z -42
 };
 std::atomic<int> straight_want{-1};   // -1: not read yet
 std::atomic<unsigned> straight_switches{0};
@@ -228,7 +295,13 @@ int StraightBytes(std::vector<uint8_t>& raw, const char* archive, const char* ac
                 const float* p = local[i].data();
                 const float* at = world[i].data();
                 const float* w = bone[i] >= 0 ? &bones[static_cast<size_t>(bone[i]) * 12] : identity;
-                const float t = std::tan(rule->degrees * 0.01745329252f), dz = t * (at[1] - rule->base);
+                const float t = std::tan(rule->degrees * 0.01745329252f);
+                float dz = t * (at[1] - rule->base), s = 1.f;
+                if (rule->mode == kStraightFront) {   // GRAVES1
+                    const float up = std::max(at[1] - rule->base, 0.f);
+                    s = std::max(0.f, std::min(1.f, (at[2] - rule->still) / std::max(rule->full - t * up - rule->still, .05f)));
+                    dz = t * up * s;
+                }
                 // the inverse of the bone's 3x3 (a turn about x in the door's)
                 const float a = w[0], b = w[1], c = w[2], d = w[4], e = w[5], f = w[6], g = w[8], h = w[9], q = w[10];
                 const float det = a * (e * q - f * h) - b * (d * q - f * g) + c * (d * h - e * g);
@@ -249,7 +322,7 @@ int StraightBytes(std::vector<uint8_t>& raw, const char* archive, const char* ac
                     bch_vertex_attr(m, na, i, n);
                     float nw[3];
                     for (int cc = 0; cc < 3; cc++) nw[cc] = w[4 * cc] * n[0] + w[4 * cc + 1] * n[1] + w[4 * cc + 2] * n[2];
-                    nw[1] -= t * nw[2];
+                    nw[1] -= t * s * nw[2];   // (kStraightFront: an approximation)
                     const float len = std::sqrt(nw[0] * nw[0] + nw[1] * nw[1] + nw[2] * nw[2]), old = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
                     if (len < 1e-6f) continue;
                     for (int cc = 0; cc < 3; cc++) {
