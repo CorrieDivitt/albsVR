@@ -211,6 +211,8 @@ void albw_state_quick_save(void) {
     save_wait();
     if (pica_vk_starting()) { say("Not saved yet: the shaders are still being built"); return; }
     if (k_freeze(1000)) { say("Not saved: the game is busy, try again"); return; }
+    { extern int albw_menu_freeze_ours(void);   /* MENUPANEL1: a state saved with the map's pause on could leave the loaded game stuck */
+      if (albw_menu_freeze_ours()) { k_thaw(); say("Not saved: close the map first"); return; } }
     if (gsp_quiesce(1000)) { gsp_release(); k_thaw(); say("Not saved: the GPU is busy, try again"); return; }
     dsp_pause(1);
     SaveJob *j = calloc(1, sizeof *j);
@@ -286,6 +288,7 @@ void albw_state_quick_load(void) {
     fs_state_load(&fs);
     albw_cheats_reset();
     state_loads++;   /* (albw/screen.cpp's cheats: the game's state is the state's now) */
+    { extern void albw_menu_state_loaded(void); albw_menu_state_loaded(); }   /* MENUPANEL1: the map's pause is forgotten */
     dsp_pause(0);
     gsp_release();
     k_state_resume();

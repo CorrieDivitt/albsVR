@@ -427,9 +427,13 @@ void AnchorFrame(u32 cam, const float V[12]) {
 }
 
 extern "C" int albw_pointer_stick(void);
+extern "C" int albw_menu_page(void);   // menu_panel.cpp
+std::atomic<bool> g_scene_now{false};
 extern "C" void input_sticks(int* lx, int* ly, int* rx, int* ry);
 extern "C" int albw_overlay_visible(void);
 extern "C" int input_pad_dpad_x(void);
+extern "C" void input_pad_recount(void);
+extern "C" int albw_play_sticks(void);
 extern "C" double albw_test_clock(double t0);
 // ZOOMLIVE: once per P1, before the table view is built. reset: R3 was pressed. Returns true while the right stick's sideways push is zooming (the tilt then stays)
 bool ZoomFrame(bool reset) {
@@ -448,8 +452,20 @@ bool ZoomFrame(bool reset) {
         g_t.k = static_cast<float>(g_zoom_k0); logged = g_zoom_k0;
         std::fprintf(stderr, "vr zoom: reset by R3 to k %.2f\n", g_zoom_k0);
     }
-    const bool in_play = albw_pointer_stick() == 0 && !albw_overlay_visible();
-    g_zoom_take.store(in_play ? (g_zoom_stick ? 2 : 1) : 0, std::memory_order_relaxed);
+    // DPADMENU: in a menu of the game's the D-pad is the menu's, not the zoom's: the game is frozen (its Pause menu: the freeze's kind, as in menu_panel.cpp), or the
+    // screen isn't play's (title, files, a dialog's dimmed lower screen). The story scenes keep the zoom unless frozen. PWR_ALBW_VR_ZOOM_MENUS=1: the zoom there too, as before
+    static const bool in_menus = [] { const char* e = std::getenv("PWR_ALBW_VR_ZOOM_MENUS"); return e && e[0] == '1'; }();
+    const char* menu = nullptr;
+    if (!in_menus) {
+        const uint32_t m = rd32(0x00712468u);
+        const int kind = Mapped(m) ? static_cast<int>(static_cast<int8_t>(rd8(m + 0x22u))) : 0;
+        menu = kind != 0 ? "the game is paused" : !albw_play_sticks() && !g_scene_now.load(std::memory_order_relaxed) ? "a menu or a dialog is up" : nullptr;
+    }
+    const bool in_play = albw_pointer_stick() == 0 && !albw_overlay_visible() && !menu;
+    if (const int take = in_play ? (g_zoom_stick ? 2 : 1) : 0; g_zoom_take.exchange(take, std::memory_order_relaxed) != take) {
+        input_pad_recount();   // (a held D-pad changes hands)
+        std::fprintf(stderr, "vr zoom: D-pad left/right is %s%s%s\n", take ? "the zoom's" : "the game's: ", take ? "" : menu ? menu : "our own panel or settings are up", "");
+    }
     double v = 0.0;   // +1 = closer
     bool sideways = false;
     if (g_zoom_stick) {
@@ -611,6 +627,7 @@ void TurnHook(CPU* c) {
     if (title || opening) { g_st.on = false; g_st.why = ""; g_story_on.store(false); }
     if (story && reset) { g_st.dismissed = true; g_st.on = story = reset = false; g_st.why = "R3"; g_story_on.store(false); }   // R3 in a scene: the table view till it ends (and nothing else: zoom and tilt stay)
     const bool scene = title || opening || story;
+    g_scene_now.store(scene, std::memory_order_relaxed);
     if (scene) reset = false;   // the player's table (zoom, tilt) is not touched while another view has the frame
     g_fpv_susp.store(scene);
     if (g_mode2 && g_fp.mode) FpvFrame(V, g_pose.p.centre_rot, g_pose.p.centre_pos, reset);   // FPV1
@@ -722,7 +739,7 @@ extern "C" int albw_vr_story_steep_step(int dir) {
 extern "C" int albw_vr_table_stick(int view, int ry) {
     static bool held;
     const bool pushed = std::abs(ry) > 6553;
-    if (!g_table_take.load()) held = false;
+    if (!g_table_take.load() || albw_menu_page()) held = false;
     else if (view && pushed) held = true;
     if (!pushed) held = false;
     g_table_ry.store(held && view ? ry : 0);
@@ -959,6 +976,7 @@ extern "C" int albw_vr2_view_tilt(float* e, float* e0) {
 // INPUT1: video.c, R3 pressed: 1 = the stick tilt is on and the reset is asked for (taken on the next game frame), 0 = off (R3 stays what it was)
 extern "C" int albw_vr2_tilt_reset_request(int down) {   // asked at the press and at the release: the reset is the press's alone (a release after R3 had left a scene reset the zoom and tilt)
     if (!g_mode2 || !(g_zoom || (g_stick_tilt && g_view_e0 >= 0.0) || g_fpv_on.load() || g_story_on.load())) return 0;
+    if (albw_menu_page()) return 1;   // MENUPANEL1: R3 does nothing while a page is open
     if (down) g_tilt_reset.store(1);
     return 1;
 }
@@ -982,7 +1000,8 @@ extern "C" int albw_vr_fpv_toggle(void) {
 }
 extern "C" int albw_vr_fpv_rstick(void) { return g_fpv_rstick.load() && g_fpv_on.load() && !g_fpv_susp.load() && albw_play_sticks(); }   // input.c: 1 = the right stick is not the game's
 extern "C" float albw_vr_fpv_stick(void) { return g_fpv_on.load() && !g_fpv_susp.load() && albw_play_sticks() ? g_fpv_stick.load() : 0.f; }   // input.c: turn the left stick by this
-extern "C" int albw_vr_zoom_take(void) { return g_zoom_take.load(std::memory_order_relaxed); }   // input.c (ZOOMLIVE)
+extern "C" int albw_vr_zoom_take(void) { return albw_menu_page() ? 0 : g_zoom_take.load(std::memory_order_relaxed); }   // input.c (ZOOMLIVE)
+extern "C" int albw_vr_scene_view(void) { return g_scene_now.load(std::memory_order_relaxed) ? 1 : 0; }   // menu_panel.cpp
 extern "C" int albw_vr_stick_tilt_consume(void) { return g_tilt_consume.load(std::memory_order_relaxed); }   // input.c: 1 = the right stick's up/down is not the game's
 extern "C" int albw_vr2_slider_owned(void) { return g_slider_owned ? 1 : 0; }   // gsp.c: leave the 3D slider word alone
 

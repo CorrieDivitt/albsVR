@@ -304,6 +304,8 @@ static void pad_recount(void) {
         else if (c >= 0) pad_keys |= ctrl_bit[c];
     }
 }
+/* MENUPANEL1 (albw/menu_panel.cpp): a page opened or closed: the held D-pad is the zoom's or the game's again */
+void input_pad_recount(void) { pthread_mutex_lock(&I); pad_recount(); pthread_mutex_unlock(&I); }
 /* a gamepad button through the bindings (controllers with an SDL mapping), the menus' layout in menus */
 void input_pad_sdl(int button, int down) {
     const int trigger = button == PAD_TRIGGER_LEFT || button == PAD_TRIGGER_RIGHT;
@@ -477,6 +479,7 @@ void input_update(void) {
         if (cy > 0x28) btn |= B_CUP;    if (cy < -0x28) btn |= B_CDOWN;
     }
     if (td) btn |= B_TOUCH;
+    { extern void albw_menu_hold(uint32_t *b); albw_menu_hold(&btn); }   /* MENUPANEL1: buttons held when the map closed stay hidden until released */
     uint64_t now = k_ticks();
     /* pad ring */
     uint32_t idx = (rd32(base + 0x10) + 1) & 7;

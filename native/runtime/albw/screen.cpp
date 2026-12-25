@@ -352,7 +352,8 @@ extern "C" int albw_world_in_play(void) {
     return (k == FramePlay || k == FrameGame) && !OverlayShown() && !albw_overlay_visible();
 }
 // FPV1 (vr_camera.cpp): in play with nothing that reads the sticks as a menu (and no dialog: the touch screen dimmed)
-extern "C" int albw_play_sticks(void) { return albw_world_in_play() && !Dimmed(); }
+extern "C" int albw_menu_page(void);
+extern "C" int albw_play_sticks(void) { return albw_world_in_play() && !Dimmed() && !albw_menu_page(); }
 extern "C" int albw_beams_held(void) { return 0; }
 extern "C" int albw_menu_live(void) { return 0; }
 
@@ -1229,6 +1230,11 @@ constexpr uint32_t kDpad = 0xF0u, kCircle = 0xF0000000u;
 std::atomic<bool> zl_chord_note{false};
 }
 extern "C" void albw_pad_combo_fired(void) { zl_chord_note = true; }
+extern "C" int albw_menu_on(void);      // menu_panel.cpp (MENUPANEL1)
+extern "C" int albw_menu_page(void);
+extern "C" void albw_menu_ask_gear(void);
+extern "C" int albw_menu_tap(int* x, int* y);
+extern "C" int albw_frame_play(void) { return FrameKind() == FramePlay; }
 extern "C" int albw_footer_input(uint32_t*, uint32_t, int*, int*, int*, int*, int*) { return 0; }
 extern "C" int albw_injected_touch(uint32_t* buttons, int* x, int* y) {
     static bool zl_was = true, b_was = true, b_held, zl_chord, gear_was = true;
@@ -1241,6 +1247,12 @@ extern "C" int albw_injected_touch(uint32_t* buttons, int* x, int* y) {
     *buttons &= ~(kZL | kZR | kGear);   // (the game, made for the 3DS of 2011, has no ZL or ZR; Gear is the port's)
     const Frame kind = FrameKind();
     const bool original = P::original.load(std::memory_order_relaxed), settings = albw_overlay_visible() != 0;
+    if (original && !settings && albw_menu_on()) {   // MENUPANEL1: in VR (the 3DS's own layout) Gear is a touch the game's thread allows
+        const bool edge = gear && !gear_was;
+        gear_was = gear;
+        if (edge) albw_menu_ask_gear();
+        if (albw_menu_tap(x, y)) return 1;
+    }
     // ZL (the pad's Back) acts as it is let go, unless another button came with it: Back + RB and Back + LB save and load
     // states, Back + Start opens the settings, and none of them pulls the map up
     if (zl && !zl_was) zl_chord = false;
@@ -1370,6 +1382,7 @@ extern "C" int albw_injected_touch(uint32_t* buttons, int* x, int* y) {
 // input.c: the right stick is the pointer's (1: over a menu), the sticks both are (2: the touch screen pulled up), or
 // neither (0)
 extern "C" int albw_pointer_stick(void) {
+    if (const int m = albw_menu_page(); m && !albw_overlay_visible()) return m == 3 ? 2 : 1;   // MENUPANEL1: our zoom, tilt and slide let go
     if (!OverlayShown() || P::original.load(std::memory_order_relaxed) || albw_overlay_visible()) return 0;
     return MapPanelShown() ? 2 : 1;
 }
@@ -2086,6 +2099,8 @@ extern "C" float albw_zoom_factor(void) { return ZoomFactor(); }
 extern "C" void albw_sm3dl_fixes_install(void) {
     { extern void albw_rumble_install(void); albw_rumble_install(); }   // (rumble_glue.cpp: the sound-effect cues)
     { extern void albw_capture_install(void); albw_capture_install(); }   // (capture.cpp: PWR_ALBW_CAPTURE=1, the owner's "capture this frame")
+    { extern void albw_live_pause_install(void); albw_live_pause_install(); }   // (live_pause.cpp: PWR_ALBW_VR_LIVE_PAUSE)
+    { extern void albw_menu_install(void); albw_menu_install(); }   // (menu_panel.cpp: PWR_ALBW_VR_MENU)
     { extern void albw_neighbours_install(void); albw_neighbours_install(); }
     { extern void albw_hud_panes_install(void); albw_hud_panes_install(); }   // (hud_panes.cpp: PWR_ALBW_VR_HUD_PANES=1, log only)   // (neighbours.cpp: the terrain past the area)
     { extern void albw_coop_install(void); albw_coop_install(); }   // (coop.cpp: the other players' Links)

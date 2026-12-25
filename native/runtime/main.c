@@ -1319,6 +1319,13 @@ int main(int argc, char **argv) {
                 if (getenv("PWR_QUICK_SAVE_AT") && !quick_saved && t - t0 >= atof(getenv("PWR_QUICK_SAVE_AT")) && !pica_vk_starting()) {
                     extern void albw_state_quick_save(void); quick_saved = 1; albw_state_quick_save();
                 }
+                {   /* MENUPANEL1 (tests): PWR_TEST_SAVE_AT=<s>, PWR_TEST_LOAD_AT=<s>: one more quick save / quick load at that time of the test clock */
+                    extern double albw_test_clock(double t0);
+                    static int saved, loaded;
+                    const char *s = getenv("PWR_TEST_SAVE_AT"), *l = getenv("PWR_TEST_LOAD_AT");
+                    if (s && !saved && quick_loaded && albw_test_clock(t0) >= atof(s)) { extern void albw_state_quick_save(void); saved = 1; fprintf(stderr, "test: PWR_TEST_SAVE_AT: quick save\n"); albw_state_quick_save(); }
+                    if (l && !loaded && quick_loaded && albw_test_clock(t0) >= atof(l)) { extern void albw_state_quick_load(void); loaded = 1; fprintf(stderr, "test: PWR_TEST_LOAD_AT: quick load\n"); albw_state_quick_load(); }
+                }
                 if (getenv("PWR_TEST_CRASH") && t - t0 >= atof(getenv("PWR_TEST_CRASH"))) {   /* a crash on purpose at that run time: the crash report's test */
                     fprintf(stderr, "native: PWR_TEST_CRASH: crashing on purpose\n");
 #ifdef _WIN32

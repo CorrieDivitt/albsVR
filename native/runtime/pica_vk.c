@@ -3059,12 +3059,35 @@ static int vrh_decide(const Vtx *vcache, const uint32_t *vlist_slot, uint32_t nv
         if (ny < y0) y0 = ny; if (ny > y1) y1 = ny;
     }
     if (albw_vr2_eye() >= 0 && albw_vr2_eye() != eye) vrhc[eye].eyemis++;
-    if (x0 <= -0.995f && x1 >= 0.995f && y0 <= -0.995f && y1 >= 0.995f) { vrhc[eye].full++; return 0; }   /* the whole screen (a fade, a dim) */
+    if (x0 <= -0.995f && x1 >= 0.995f && y0 <= -0.995f && y1 >= 0.995f) { vrhc[eye].full++;
+        /* MENUPANEL1: with Items or Gear open and the world kept live, the page's dim (a dark edge fixed to the view) is left out */
+        extern int albw_menu_page(void), albw_live_pause_on(void);
+        const int page = albw_menu_page();
+        return (page == 1 || page == 2) && albw_live_pause_on() ? -1 : 0; }   /* the whole screen (a fade, a dim) */
+    {   /* MENUHINT: the help bar under Items and Gear ("Equip your items.", "View your gear."; the owner, 2026-12-25: not needed) is left out: the strip across the whole
+           bottom (0.533 of the clip high, sliding in from below), and the text and two signs in it. Known by their places alone, so another message there stays.
+           PWR_ALBW_VR_MENU_HINT=1: the bar as the game has it */
+        extern int albw_menu_page(void), albw_live_pause_on(void);
+        static int keep = -1, told; static float mid[2] = { 9.f, 9.f };
+        if (keep < 0) { const char *e = getenv("PWR_ALBW_VR_MENU_HINT"); keep = e && *e == '1'; }
+        const int page = keep ? 0 : albw_menu_page();
+        if ((page == 1 || page == 2) && albw_live_pause_on()) {
+            const float m = 0.5f * (x0 + x1);
+            const int strip = y0 <= -0.99f && y1 >= 0.99f && x1 < -0.4f && fabsf(x1 - x0 - 0.533f) < 0.01f;
+            if (strip) mid[eye] = m;
+            const int signs = nvlist == 12 && y0 < -0.5f && y1 > 0.5f && fabsf(y0 + y1) < 0.02f && fabsf(x1 - x0 - 0.273f) < 0.03f && fabsf(m - mid[eye] - 0.128f) < 0.08f;   /* (they bob) */
+            if (strip || signs || (y0 > -0.7f && y1 < 0.7f && x1 - x0 < 0.3f && fabsf(m - mid[eye] - 0.128f) < 0.02f)) {
+                if (!told++) fprintf(stderr, "menu: the game's help bar under Items and Gear is left out (PWR_ALBW_VR_MENU_HINT=1: shown)\n");
+                return -1;
+            }
+        } else mid[eye] = 9.f;
+    }
     float L[9];
     if (vrh.mode) {
         int ring = 1;
         extern int albw_vr_title_card(float *, float *, float *);   /* CAMERAS: the title card higher and larger, only at the title */
-        float d = vrh.d, w = vrh.w, dn = vrh.dn;
+        extern float albw_menu_hud_down(float, float, float);
+        float d = vrh.d, w = vrh.w, dn = albw_menu_hud_down(vrh.d, vrh.w, vrh.dn);   /* a menu page open: clear of its panel */
         albw_vr_title_card(&d, &w, &dn);
         if (!albw_vr2_hud_world(eye, d, w, dn, vrh.sx, vrh.sy, L, &ring)) { vrhc[eye].notready++; return 0; }
         if (!ring) vrhc[eye].posemiss++;

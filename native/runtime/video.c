@@ -1746,6 +1746,60 @@ static unsigned combo_held, combo_fired;    /* the pad's buttons held (combo bit
 static SDL_JoystickID combo_pad = -1;
 static int combo_trig[2];                   /* the triggers past their press point (as input.c counts them) */
 static int select_waiting, select_spent;    /* Select is down, its action left for when it comes up; a combo went off since */
+extern int albw_menu_on(void), albw_menu_page(void), albw_menu_panel_broken(void);   /* MENUPANEL1 (albw/menu_panel.cpp) */
+extern void albw_menu_ask_map(void), albw_menu_ask_close(const char *why), albw_menu_panel_shown(void), albw_menu_place(float aspect, float *dist, float *width, float *down);
+extern void input_sticks(int *lx, int *ly, int *rx, int *ry);
+static double now_s(void);
+/* MENUPANEL1: a short View (Back) tap asks for the paused map; while it is up B, View or Start close it. 1: the event goes no further (not to the combos, not to the game) */
+static int menu_event(const SDL_Event *e) {
+    static double view_at = -1; static int view_dirty, trig[2]; static unsigned long long held, taken;
+    if (!albw_menu_on()) return 0;
+    if (e->type == SDL_CONTROLLERDEVICEREMOVED) { held = taken = 0; view_at = -1; trig[0] = trig[1] = 0; return 0; }
+    int button, down;
+    if (e->type == SDL_CONTROLLERBUTTONDOWN || e->type == SDL_CONTROLLERBUTTONUP) { button = e->cbutton.button; down = e->type == SDL_CONTROLLERBUTTONDOWN; }
+    else if (e->type == SDL_CONTROLLERAXISMOTION) {
+        if (e->caxis.axis != SDL_CONTROLLER_AXIS_TRIGGERLEFT && e->caxis.axis != SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
+            if (view_at >= 0 && (e->caxis.axis == SDL_CONTROLLER_AXIS_RIGHTX || e->caxis.axis == SDL_CONTROLLER_AXIS_RIGHTY) && abs(e->caxis.value) > 12000) view_dirty = 2;   /* (the left stick is only walking) */
+            return 0;
+        }
+        const int t = e->caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT, was = trig[t];
+        button = t ? PAD_TRIGGER_RIGHT : PAD_TRIGGER_LEFT;
+        down = input_trigger_pulled(t, e->caxis.value, &trig[t]);
+        if (down == was) return (int)(taken >> (SDL_CONTROLLER_BUTTON_MAX + t) & 1);
+    } else return 0;
+    const int at = button == PAD_TRIGGER_LEFT ? SDL_CONTROLLER_BUTTON_MAX : button == PAD_TRIGGER_RIGHT ? SDL_CONTROLLER_BUTTON_MAX + 1 : button;
+    if (at < 0 || at >= 64) return 0;
+    const unsigned long long bit = 1ull << at;
+    const int trigger = button == PAD_TRIGGER_LEFT || button == PAD_TRIGGER_RIGHT;
+    if (!down) {
+        held &= ~bit;
+        const int was_taken = (taken & bit) != 0; taken &= ~bit;
+        if (button == SDL_CONTROLLER_BUTTON_BACK && view_at >= 0) {
+            int lx, ly, rx, ry; input_sticks(&lx, &ly, &rx, &ry);
+            const double len = now_s() - view_at;
+            const char *no = view_dirty == 1 ? "another button was used with it" : view_dirty || abs(rx) >= 12000 || abs(ry) >= 12000 ? "the right stick was used with it" : len >= 0.8 ? "held too long (0.8 s or more)" : NULL;
+            fprintf(stderr, "menu: View released after %.2f s: %s\n", len, no ? no : "a tap, the map is asked for");
+            if (!no) albw_menu_ask_map();
+            view_at = -1;
+        }
+        return was_taken;
+    }
+    held |= bit;
+    if (g_input_none || albw_overlay_visible() || albw_overlay_capturing() || albw_overlay_launcher_mode()) { view_at = -1; return 0; }
+    if (albw_menu_page() == 3) {   /* the map is up */
+        const char *why = button == SDL_CONTROLLER_BUTTON_B ? "B" : button == SDL_CONTROLLER_BUTTON_BACK ? "View" : button == SDL_CONTROLLER_BUTTON_START ? "Start" : NULL;
+        if (why) albw_menu_ask_close(why);
+        if (why || trigger || button == SDL_CONTROLLER_BUTTON_Y) { taken |= bit; return 1; }
+        return 0;
+    }
+    if (button == SDL_CONTROLLER_BUTTON_BACK) {
+        int lx, ly, rx, ry; input_sticks(&lx, &ly, &rx, &ry);
+        view_at = now_s(); view_dirty = (held & ~bit) != 0 ? 1 : abs(rx) >= 12000 || abs(ry) >= 12000 ? 2 : 0;
+        return 0;
+    }
+    if (view_at >= 0) { view_dirty = 1; if (trigger) { taken |= bit; return 1; } }
+    return 0;
+}
 static int combo_event(const SDL_Event *e) {   /* 1: a combo went off, the event goes no further */
     unsigned bit; int down; SDL_JoystickID which;
     if (e->type == SDL_CONTROLLERBUTTONDOWN || e->type == SDL_CONTROLLERBUTTONUP) {
@@ -1783,7 +1837,7 @@ static int combo_event(const SDL_Event *e) {   /* 1: a combo went off, the event
         return 1;
     }
     /* FPV1 (albw/fpv.inc; PWR_ALBW_FPV=0: nothing): View (Back) + Y switches first person on and off; neither button reaches the game */
-    if (e->type == SDL_CONTROLLERBUTTONDOWN && e->cbutton.button == SDL_CONTROLLER_BUTTON_Y && (combo_held & input_combo_bit(SDL_CONTROLLER_BUTTON_BACK))) {
+    if (e->type == SDL_CONTROLLERBUTTONDOWN && e->cbutton.button == SDL_CONTROLLER_BUTTON_Y && (combo_held & input_combo_bit(SDL_CONTROLLER_BUTTON_BACK)) && !albw_menu_page()) {
         extern int albw_vr_fpv_toggle(void);
         if (albw_vr_fpv_toggle()) {
             if (select_waiting) select_spent = 1;
@@ -1808,7 +1862,7 @@ static int combo_event(const SDL_Event *e) {   /* 1: a combo went off, the event
     if (e->type == SDL_CONTROLLERBUTTONDOWN && (e->cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP || e->cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_DOWN) &&
         (combo_held & input_combo_bit(SDL_CONTROLLER_BUTTON_BACK))) {
         extern int albw_straight_switchable(void); extern void albw_straight_switch(int on);
-        if (albw_straight_switchable()) {
+        if (albw_straight_switchable() && !albw_menu_page()) {
             if (select_waiting) select_spent = 1;
             input_pad_sdl(SDL_CONTROLLER_BUTTON_BACK, 0);
             { extern void albw_pad_combo_fired(void); albw_pad_combo_fired(); }   /* (not the map's tap) */
@@ -2267,14 +2321,17 @@ extern int albw_vr_title_state(void), albw_vr_title_live(void), albw_vr_title_ca
 extern int albw_vr2_lower_place(float, float, float, float, float rect[2][4], float pos[3], float q[4]);
 extern void pica_vk_vr_hud(float *, float *, float *);
 extern float pica_fade(void);
-int video_vr_lower_wanted(void) { const int m = video_vr_lower(); return m == 2 || (m == 1 && albw_vr_title_live()); }
+int video_vr_lower_wanted(void) { const int m = video_vr_lower(); return m == 2 || (m == 1 && albw_vr_title_live()) || (albw_menu_on() && albw_menu_page()); }
 static Img low_img;
 /* 1: low_img holds this frame's panel (its first *uh rows). sb: the touch screen at the internal resolution, or NULL */
 static int lower_frame(const ScreenSource *bs, const Img *sb, uint32_t *uh, float size[2], float rect[2][4], float pos[3], float q[4]) {
     static int was = -9, dead; float box[4] = { 0, 0, 0, 0 };
     if (dead) return 0;
-    const int name = albw_name_box_rect(box) && ui_layer.img && box[2] > 1 && box[3] > 1, st = albw_vr_title_state(), mode = video_vr_lower();
-    int show = name ? 3 : st == 2 ? 1 : st > 2 ? 2 : mode == 2 ? 4 : 0;
+    const int mode = video_vr_lower(), name = mode && albw_name_box_rect(box) && ui_layer.img && box[2] > 1 && box[3] > 1, st = mode ? albw_vr_title_state() : -1;
+    const int page = albw_menu_on() ? albw_menu_page() : 0;
+    static double page_since; if (!page) page_since = 0; else if (page_since == 0) page_since = now_s();
+    int show = name ? 3 : page ? 5 : st == 2 ? 1 : st > 2 ? 2 : mode == 2 ? 4 : 0;
+    if (show == 5 && (albw_menu_panel_broken() || now_s() - page_since < 0.15)) return 0;   /* (0.15 s: the panel's picture is this opening's, not the last one's) */
     if (show && !name && pica_fade() > 0.5f) show = 0;   /* (the game's own fade to black: the panel goes with it) */
     const Img *src = NULL;
     if (show && !name) {
@@ -2282,7 +2339,7 @@ static int lower_frame(const ScreenSource *bs, const Img *sb, uint32_t *uh, floa
         if (!src && bs->valid) src = video_bottom_shown() ? &tex_bot : hi_screen(1, bs, BOT_W);
         if (!src) { static int told; if (!told++) fprintf(stderr, "vr lower: no picture of the lower screen yet: no panel meanwhile\n"); return 0; }
     }
-    if (show != was) { fprintf(stderr, "vr lower: panel %s (title state %d, lower screen %ux%u)\n", show == 0 ? "off" : show == 1 ? "Press A" : show == 2 ? "files" : show == 3 ? "name box" : "always", st, src ? src->w : 0, src ? src->h : 0); was = show; }
+    if (show != was) { fprintf(stderr, "vr lower: panel %s (title state %d, lower screen %ux%u)\n", show == 0 ? "off" : show == 1 ? "Press A" : show == 2 ? "files" : show == 3 ? "name box" : show == 5 ? "menu" : "always", st, src ? src->w : 0, src ? src->h : 0); was = show; }
     if (!show) return 0;
     if (!low_img.img && img_make(&low_img, LOW_W, LOW_H, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
         fprintf(stderr, "vr lower: FAILED to make the panel's image: no panel, the rest goes on\n"); dead = 1; return 0;
@@ -2297,6 +2354,7 @@ static int lower_frame(const ScreenSource *bs, const Img *sb, uint32_t *uh, floa
         pica_vk_vr_hud(&cd, &cw, &cdn); albw_vr_title_card(&cd, &cw, &cdn);   /* the HUD panel's own place, or the title's */
         *uh = LOW_NAME_H; dist = cd; width = cw * 1.03f; down = cdn;
     }
+    if (show == 5) albw_menu_place((float)LOW_H / LOW_W, &dist, &width, &down);
     size[0] = width; size[1] = width * (float)*uh / LOW_W;
     if (!albw_vr2_lower_place(dist, size[0], size[1], down, rect, pos, q)) return 0;
     begin_pass(&low_img, VK_ATTACHMENT_LOAD_OP_CLEAR);
@@ -2935,6 +2993,7 @@ int video_frame(void) {
         }
 #endif
         if (steam_controller_echo(&e, albw_overlay_typing())) continue;   /* Steam's copy, as a key or click, of what its controller did */
+        if (menu_event(&e)) continue;   /* MENUPANEL1 */
         if (combo_event(&e)) continue;   /* Quick save or Quick load on a gamepad combo: its last button goes no further */
         /* the settings overlay: F1 and Select (its binding) open and close it; while it shows, or waits for a key or button to
            bind, it takes the input. In a text field Select's key is the field's (Backspace by default: it closed the menu
@@ -3341,13 +3400,13 @@ int video_frame(void) {
         if (stereo_mode && top.right) { ScreenSource r = top; r.addr = top.right; sr = hi_screen(2, &r, TOP_W); }
         if (vr_xr_pic_enabled()) xr_pic = xr_pic_frame(&top, st, stereo_mode && top.right ? sr : NULL);   /* before the stand-ins below: only real per-eye images */
         else if (vr_xr_live() && vr_xr_fake() && stereo_mode && top.right) vr_xr_label_pair(top.addr, top.right);   /* PWR_ALBW_VR_FAKEPOSE: no swapchains; the pair's labels are checked and counted all the same */
-        if (video_vr_lower()) {   /* LOWER1 */
+        if (video_vr_lower() || albw_menu_on()) {   /* LOWER1, MENUPANEL1 */
             uint32_t uh = 0; float size[2] = { 0, 0 }, rc[2][4], pos[3] = { 0, 0, 0 }, q[4] = { 0, 0, 0, 1 }; const int on = lower_frame(&bottom, sb, &uh, size, rc, pos, q);
-            if (!on) vr_xr_lower_show(0, 0, size, pos, q);
+            if (!on) { vr_xr_lower_show(0, 0, size, pos, q); if (xr_pic && albw_menu_on()) vr_xr_lower_prepare(LOW_W, LOW_H); }
             else if (xr_pic) {
                 VkImage o;
                 if (!vr_xr_lower_acquire(LOW_W, LOW_H, &o)) { xr_pic_copy(&low_img, o); xr_low = 1; vr_xr_lower_show(1, uh, size, pos, q); }
-            } else if (vr_xr_fake() && st && sr) { lower_preview(st, rc[0], uh); lower_preview(sr, rc[1], uh); }
+            } else if (vr_xr_fake() && st && sr) { lower_preview(st, rc[0], uh); lower_preview(sr, rc[1], uh); albw_menu_panel_shown(); }
         }
         if (test_shots_on() && vr_xr_fake() && !xr_pic && stereo_mode && top.right && st && sr && st->w == sr->w && st->h == sr->h) xr_eye_cap = eye_shot_frame(st, sr);   /* PWR_TEST_SHOTS in FAKEPOSE: both eyes at render size */
         if (!xr_eye_cap && albw_capture_pending() && stereo_mode && top.right && st && sr && st->w == sr->w && st->h == sr->h && !xr_cap.cur) {   /* H53 PWR_ALBW_CAPTURE: the next 3 pictures after the button, both eyes at render size (once the capture is on, one cheap flag per frame) */

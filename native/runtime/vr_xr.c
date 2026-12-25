@@ -963,6 +963,8 @@ int vr_xr_lower_acquire(uint32_t w, uint32_t h, VkImage *out) {   /* main thread
     if (make) { g_gv = 0; video_xr_unlock(); }
     return ok ? 0 : -1;
 }
+/* MENUPANEL1: the swapchain made ahead of the first opening (the layer waits 1 s after it is made); the image taken stays for the first copy */
+void vr_xr_lower_prepare(uint32_t w, uint32_t h) { VkImage o; if (!LW.sc && !LW.dead) (void)vr_xr_lower_acquire(w, h, &o); }
 void vr_xr_lower_release(void) {   /* main thread, after the submit and the fence wait */
     xq_lock_timed();
     if (LW.st == 2) {
@@ -984,6 +986,7 @@ static int lower_layer(XrCompositionLayerQuad *l) {   /* XR thread, xr_queue_loc
     memset(l, 0, sizeof *l);   /* (layerFlags 0: opaque, the picture's alpha is not used) */
     l->type = XR_TYPE_COMPOSITION_LAYER_QUAD; l->space = g_space; l->pose = LW.pose; l->size = LW.size; l->eyeVisibility = XR_EYE_VISIBILITY_BOTH;
     l->subImage.swapchain = LW.sc; l->subImage.imageRect.extent.width = (int32_t)LW.w; l->subImage.imageRect.extent.height = (int32_t)LW.uh;
+    { extern void albw_menu_panel_shown(void); albw_menu_panel_shown(); }   /* MENUPANEL1: the panel is in this frame */
     static int told; if (!told++) vlog("lower: first quad layer: %.2f x %.2f m at (%.2f, %.2f, %.2f)", l->size.width, l->size.height, l->pose.position.x, l->pose.position.y, l->pose.position.z);
     return 1;
 }
