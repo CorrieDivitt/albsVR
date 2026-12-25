@@ -469,10 +469,10 @@ void ViewLog(View now, const char* scene) {
     if (last != ViewNone) {
         const char* why = last == now ? "the next area or scene" : last == ViewTitle ? "the title scene ended" : last == ViewOpening ? "left the opening's area"
                         : last == ViewStory ? (g_st.why[0] && now != ViewStory ? g_st.why : "another view took over")
-                        : last == ViewFirst ? (!g_fpv_on.load() ? "View + Y" : held ? "suspended for this view" : "Link's place not valid") : held ? "this view takes over" : "View + Y";
+                        : last == ViewFirst ? (!g_fpv_on.load() ? "Select + Y" : held ? "suspended for this view" : "Link's place not valid") : held ? "this view takes over" : "Select + Y";
         std::fprintf(stderr, "vr view: exit %s \"%s\" (%s)\n", ViewName[last], last_scene, why);
     }
-    const char* why = now == ViewTitle ? g_tc.why : now == ViewOpening ? "the opening's area" : now == ViewStory ? "a scene has the game's camera" : now == ViewFirst ? "View + Y" : "no scene, not in first person";
+    const char* why = now == ViewTitle ? g_tc.why : now == ViewOpening ? "the opening's area" : now == ViewStory ? "a scene has the game's camera" : now == ViewFirst ? "Select + Y" : "no scene, not in first person";
     std::fprintf(stderr, "vr view: enter %s \"%s\" (%s)\n", ViewName[now], scene, why);
     last = now; std::snprintf(last_scene, sizeof last_scene, "%s", scene);
 }

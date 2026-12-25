@@ -859,6 +859,14 @@ extern "C" int albw_name_box_rect(float r[4]) {
     for (int i = 0; i < 4; i++) r[i] = name_box[i].load();
     return 1;
 }
+// SETVIS: the settings menu in the headset (video.c PWR_ALBW_VR_SETTINGS): the 4:3 part of the view that holds it, shown on the menu pages' panel
+static std::array<std::atomic<float>, 4> menu_box{};
+static std::atomic<bool> menu_box_up{false};
+extern "C" int albw_settings_box_rect(float r[4]) {
+    if (!menu_box_up.load()) return 0;
+    for (int i = 0; i < 4; i++) r[i] = menu_box[i].load();
+    return 1;
+}
 // The name box: the game's question in the menu's look, a field holding the name the game offered (typed with the
 // keyboard; on a Steam Deck, Steam + X brings up Steam's keyboard), OK (Enter, A) and Cancel (Esc, B)
 void Overlay::DrawNamePrompt(float scale, bool appearing) {
@@ -1271,6 +1279,7 @@ void Overlay::BuildFrame(std::uint32_t width, std::uint32_t height, void (*new_f
     } else {
         fps_bottom = 0.f;
     }
+    menu_box_up = show && name_state.load() != 1;   // (DrawMenu gives the rectangle)
     if (show) {
         if (!was_visible) {
             ImGui::SetNextWindowFocus();
@@ -2345,6 +2354,8 @@ void Overlay::DrawMenu(float scale, bool appearing) {
     }
 
     const ImVec2 size{780.f * scale, 700.f * scale};   // (the header and the tabs: 60 more than before)
+    menu_box[2] = 960.f * scale; menu_box[3] = 720.f * scale;   // (SETVIS: 4:3 round the menu, its edge glow inside)
+    menu_box[0] = (io.DisplaySize.x - 960.f * scale) * .5f; menu_box[1] = (io.DisplaySize.y - 720.f * scale) * .5f;
     ImGui::SetNextWindowPos({io.DisplaySize.x * .5f, io.DisplaySize.y * .5f + (1.f - ease) * 16.f * scale},
                             ImGuiCond_Always, {.5f, .5f});
     ImGui::SetNextWindowSize(size, ImGuiCond_Always);

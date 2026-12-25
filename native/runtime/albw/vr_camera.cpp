@@ -513,7 +513,7 @@ void TableSlideFrame(bool reset) {
     if (!(dt >= 0.0)) dt = 0.0; if (dt > 0.1) dt = 0.1;
     if (d0 < 0.0) {
         d0 = logged = g_t.d;
-        std::fprintf(stderr, "vr table: View + right stick up / down slides the table further / nearer, %.2f to %.2f m (now %.2f m ahead, %.2f m below: %.1f deg below eye level); R3 = reset (PWR_ALBW_VR_TABLE_SLIDE=0: off)\n",
+        std::fprintf(stderr, "vr table: Select + right stick up / down slides the table further / nearer, %.2f to %.2f m (now %.2f m ahead, %.2f m below: %.1f deg below eye level); R3 = reset (PWR_ALBW_VR_TABLE_SLIDE=0: off)\n",
                      std::fmin(0.5, d0), std::fmax(1.8, d0), d0, g_t.h, std::atan2(static_cast<double>(g_t.h), d0) * 57.29577951308232);
     }
     const auto angle = [] { return std::atan2(static_cast<double>(g_t.h), static_cast<double>(g_t.d)) * 57.29577951308232; };
@@ -1025,7 +1025,7 @@ extern "C" int albw_vr_fpv_toggle(void) {
     if (!g_fpv_live.load() || !g_vr2_ready.load(std::memory_order_acquire)) return 0;
     const bool on = !g_fpv_on.load();
     g_fpv_on.store(on);
-    std::fprintf(stderr, "vr fpv: first person %s (View + Y)\n", on ? "ON" : "OFF");
+    std::fprintf(stderr, "vr fpv: first person %s (Select + Y)\n", on ? "ON" : "OFF");
     return 1;
 }
 extern "C" int albw_vr_fpv_rstick(void) { return g_fpv_rstick.load() && g_fpv_on.load() && !g_fpv_susp.load() && albw_play_sticks(); }   // input.c: 1 = the right stick is not the game's
@@ -1111,7 +1111,7 @@ extern "C" void albw_vrcam_frame(void) {
         if (const char* e = std::getenv("PWR_ALBW_VR_ZOOM_MAX")) { const double v = std::atof(e); if (v > 1.0 && v <= 600.0) g_zoom_max = v; }
         if (!g_live) g_zoom = false;   // stage 3 only
         if (const char* e = std::getenv("PWR_ALBW_VR_TABLE_SLIDE")) g_table_slide = !(*e == '0');
-        if (!g_table_slide) std::fprintf(stderr, "vr table: View + stick slide off (PWR_ALBW_VR_TABLE_SLIDE=0)\n");
+        if (!g_table_slide) std::fprintf(stderr, "vr table: Select + stick slide off (PWR_ALBW_VR_TABLE_SLIDE=0)\n");
         if (!g_zoom) std::fprintf(stderr, "vr zoom: off%s\n", g_live ? " (PWR_ALBW_VR_ZOOM=0)" : " (not stage 3)");
         FpvInstall();   // FPV1
         ViewsInstall();   // CAMERAS
@@ -1183,6 +1183,6 @@ extern "C" int albw_vr_merge_switch(int turn) {
     const int m = g_merge_mode.load();
     if (m <= MergeOff) return 0;
     g_merge_mode.store(turn ? MergeTurn : MergeHold);
-    std::fprintf(stderr, "vr merge: switched to %s (View + D-pad left / right)\n", turn ? "turn" : "steady");
+    std::fprintf(stderr, "vr merge: switched to %s (Select + D-pad left / right)\n", turn ? "turn" : "steady");
     return 1;
 }

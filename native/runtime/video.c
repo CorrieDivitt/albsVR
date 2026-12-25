@@ -2385,6 +2385,16 @@ int video_vr_lower(void) {
     return mode;
 }
 extern int albw_vr_title_state(void), albw_vr_title_live(void), albw_vr_title_card(float *, float *, float *), albw_name_box_rect(float r[4]);
+extern int albw_settings_box_rect(float r[4]);
+/* SETVIS, PWR_ALBW_VR_SETTINGS=1|0 (default 1 in VR): the port's settings menu (Select + Start, F1) on the menu pages' panel; 0: in the window only, as before */
+static int video_vr_settings(void) {
+    static int cfg, on;
+    if (!cfg && vr_xr_stage() >= 2) {
+        cfg = 1; const char *e = getenv("PWR_ALBW_VR_SETTINGS"); on = !(e && *e == '0');
+        fprintf(stderr, "vr settings: the settings menu %s (PWR_ALBW_VR_SETTINGS=1|0)\n", on ? "is shown on the headset's panel" : "is in the window only");
+    }
+    return on;
+}
 extern int albw_vr2_lower_place(float, float, float, float, float rect[2][4], float pos[3], float q[4]);
 extern void pica_vk_vr_hud(float *, float *, float *);
 extern float pica_fade(void);
@@ -2421,16 +2431,20 @@ static int lower_frame(const ScreenSource *bs, const Img *sb, uint32_t *uh, floa
     const int mode = video_vr_lower(), name = mode && albw_name_box_rect(box) && ui_layer.img && box[2] > 1 && box[3] > 1, st = mode ? albw_vr_title_state() : -1;
     const int page = albw_menu_on() ? albw_menu_page() : 0;
     static double page_since; if (!page) page_since = 0; else if (page_since == 0) page_since = now_s();
-    int show = name ? 3 : page ? 5 : st == 2 ? 1 : st > 2 ? 2 : mode == 2 ? 4 : 0;
+    /* SETVIS: the settings menu, cut out of last frame's ui_layer as the name box is */
+    const int set = !name && video_vr_settings() && stereo_mode && ui_layer.img && albw_overlay_visible() && albw_settings_box_rect(box) && box[2] > 1;
+    static double set_since; if (!set) set_since = 0; else if (set_since == 0) set_since = now_s();
+    int show = name ? 3 : set ? 6 : page ? 5 : st == 2 ? 1 : st > 2 ? 2 : mode == 2 ? 4 : 0;
     if (show == 5 && (albw_menu_panel_broken() || now_s() - page_since < 0.15)) return 0;   /* (0.15 s: the panel's picture is this opening's, not the last one's) */
-    if (show && !name && pica_fade() > 0.5f) show = 0;   /* (the game's own fade to black: the panel goes with it) */
+    if (show == 6 && now_s() - set_since < 0.15) return 0;   /* (the menu has to be in ui_layer, and faded in) */
+    if (show && !name && show != 6 && pica_fade() > 0.5f) show = 0;   /* (the game's own fade to black: the panel goes with it) */
     const Img *src = NULL;
-    if (show && !name) {
+    if (show && !name && show != 6) {
         src = sb;
         if (!src && bs->valid) src = video_bottom_shown() ? &tex_bot : hi_screen(1, bs, BOT_W);
         if (!src) { static int told; if (!told++) fprintf(stderr, "vr lower: no picture of the lower screen yet: no panel meanwhile\n"); return 0; }
     }
-    if (show != was) { fprintf(stderr, "vr lower: panel %s (title state %d, lower screen %ux%u)\n", show == 0 ? "off" : show == 1 ? "Press A" : show == 2 ? "files" : show == 3 ? "name box" : show == 5 ? "menu" : "always", st, src ? src->w : 0, src ? src->h : 0); was = show; }
+    if (show != was) { fprintf(stderr, "vr lower: panel %s (title state %d, lower screen %ux%u)\n", show == 0 ? "off" : show == 1 ? "Press A" : show == 2 ? "files" : show == 3 ? "name box" : show == 5 ? "menu" : show == 6 ? "settings" : "always", st, src ? src->w : 0, src ? src->h : 0); was = show; }
     if (!show) return 0;
     if (!low_img.img && img_make(&low_img, LOW_W, LOW_H, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
         fprintf(stderr, "vr lower: FAILED to make the panel's image: no panel, the rest goes on\n"); dead = 1; return 0;
@@ -2445,15 +2459,15 @@ static int lower_frame(const ScreenSource *bs, const Img *sb, uint32_t *uh, floa
         pica_vk_vr_hud(&cd, &cw, &cdn); albw_vr_title_card(&cd, &cw, &cdn);   /* the HUD panel's own place, or the title's */
         *uh = LOW_NAME_H; dist = cd; width = cw * 1.03f; down = cdn;
     }
-    if (show == 5) albw_menu_place((float)LOW_H / LOW_W, &dist, &width, &down);
+    if (show == 5 || show == 6) albw_menu_place((float)LOW_H / LOW_W, &dist, &width, &down);
     size[0] = width; size[1] = width * (float)*uh / LOW_W;
     if (!albw_vr2_lower_place(dist, size[0], size[1], down, rect, pos, q)) return 0;
     begin_pass(&low_img, VK_ATTACHMENT_LOAD_OP_CLEAR);
-    if (name) {
+    if (name || show == 6) {
         const VkClearAttachment ca = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0, .clearValue.color.float32 = { .10f, .055f, .035f, 1.f } };
         const VkClearRect cr = { { { 0, 0 }, { LOW_W, LOW_H } }, 0, 1 };
         vkCmdClearAttachments(cmdbuf, 1, &ca, 1, &cr);
-        const float bw = LOW_W * .7f, k = bw / box[2], bh = box[3] * k, x = (LOW_W - bw) * .5f, y = (LOW_NAME_H - bh) * .5f;
+        const float bw = LOW_W * (name ? .7f : 1.f), k = bw / box[2], bh = box[3] * k, x = (LOW_W - bw) * .5f, y = ((float)*uh - bh) * .5f;
         const VkRect2D sc = { { (int)x, y > 0 ? (int)y : 0 }, { (uint32_t)bw, (uint32_t)bh } }; vkCmdSetScissor(cmdbuf, 0, 1, &sc);
         gpu_quad(pipe_rgba, &ui_layer, (Rect){ x - box[0] * k, y - box[1] * k, (float)ui_layer.w * k, (float)ui_layer.h * k, 1 }, LOW_W, LOW_H, 1, 1, NULL);
     } else gpu_quad(pipe_rgba, src, show == 1 ? (Rect){ -96 * 10.f, -100 * 10.f, 3200, 2400, 1 } : (Rect){ 0, 0, LOW_W, LOW_H, 1 }, LOW_W, LOW_H, 1, 0, NULL);
@@ -3492,9 +3506,9 @@ int video_frame(void) {
         if (stereo_mode && top.right) { ScreenSource r = top; r.addr = top.right; sr = hi_screen(2, &r, TOP_W); }
         if (vr_xr_pic_enabled()) xr_pic = xr_pic_frame(&top, st, stereo_mode && top.right ? sr : NULL);   /* before the stand-ins below: only real per-eye images */
         else if (vr_xr_live() && vr_xr_fake() && stereo_mode && top.right) vr_xr_label_pair(top.addr, top.right);   /* PWR_ALBW_VR_FAKEPOSE: no swapchains; the pair's labels are checked and counted all the same */
-        if (video_vr_lower() || albw_menu_on()) {   /* LOWER1, MENUPANEL1 */
+        if (video_vr_lower() || albw_menu_on() || video_vr_settings()) {   /* LOWER1, MENUPANEL1, SETVIS */
             uint32_t uh = 0; float size[2] = { 0, 0 }, rc[2][4], pos[3] = { 0, 0, 0 }, q[4] = { 0, 0, 0, 1 }; const int on = lower_frame(&bottom, sb, &uh, size, rc, pos, q);
-            if (!on) { vr_xr_lower_show(0, 0, size, pos, q); if (xr_pic && albw_menu_on()) vr_xr_lower_prepare(LOW_W, LOW_H); }
+            if (!on) { vr_xr_lower_show(0, 0, size, pos, q); if (xr_pic && (albw_menu_on() || video_vr_settings())) vr_xr_lower_prepare(LOW_W, LOW_H); }
             else if (xr_pic) {
                 VkImage o;
                 if (!vr_xr_lower_acquire(LOW_W, LOW_H, &o)) { xr_pic_copy(&low_img, o); xr_low = 1; vr_xr_lower_show(1, uh, size, pos, q); }

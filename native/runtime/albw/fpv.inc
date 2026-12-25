@@ -243,6 +243,6 @@ void FpvInstall() {
     g_fpv_live.store(true);
     char turn[48];
     if (g_fp.snap > 0.0) std::snprintf(turn, sizeof turn, "in steps of %.0f deg", g_fp.snap); else std::snprintf(turn, sizeof turn, "smoothly, 90 deg/s");
-    std::fprintf(stderr, "vr fpv: View + Y switches first person (PWR_ALBW_FPV=0: none of this), %s: eye %.2f over Link's feet (PWR_ALBW_FPV_EYE), %.2f game units per metre (PWR_ALBW_FPV_SCALE), "
+    std::fprintf(stderr, "vr fpv: Select + Y switches first person (PWR_ALBW_FPV=0: none of this), %s: eye %.2f over Link's feet (PWR_ALBW_FPV_EYE), %.2f game units per metre (PWR_ALBW_FPV_SCALE), "
                          "the right stick turns %s (PWR_ALBW_FPV_SNAP), R3 lines up again\n", g_fp.mode == 2 ? "on at the start" : "off at the start", g_fp.eye_h, g_fp.k, turn);
 }

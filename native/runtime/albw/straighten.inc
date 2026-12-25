@@ -275,7 +275,7 @@ unsigned StraightGroups() {
         std::string on;
         for (int g = 0; g < kGsN; g++) if (m >> g & 1) on += std::string(" ") + kGsName[g];
         std::fprintf(stderr, "albw: straighten: PWR_ALBW_STRAIGHTEN=%s: upright:%s%s\n", e && *e ? e : "(not set, taken as 1)", on.empty() ? " nothing" : on.c_str(),
-                     m ? " (0: off; View + D-pad down = original, D-pad up = straightened)" : "");
+                     m ? " (0: off; Select + D-pad down = original, D-pad up = straightened)" : "");
         return m;
     }();
     return v;

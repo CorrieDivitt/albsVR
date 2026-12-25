@@ -16,7 +16,7 @@ int MergeMode() {
     if (e && *e && m == MergeTurn && std::strcmp(e, "turn")) std::fprintf(stderr, "vr merge: PWR_ALBW_VR_MERGE=%s not understood (0, steady or turn); turn\n", e);
     g_merge_mode.store(m);
     std::fprintf(stderr, "vr merge: %s (PWR_ALBW_VR_MERGE=0|steady|turn)%s\n", m == MergeOff ? "off: the table follows the game's merge camera" : m == MergeHold ? "steady: the table keeps its place while Link is in a wall" :
-                 "turn: the table keeps its place and turns to the wall Link is in", m ? "; View + D-pad left / right: steady / turn" : "");
+                 "turn: the table keeps its place and turns to the wall Link is in", m ? "; Select + D-pad left / right: steady / turn" : "");
     return m;
 }
 
