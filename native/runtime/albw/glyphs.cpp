@@ -99,7 +99,7 @@ int BackButton(u32 family) {
 // a pad button's label on the device in use (SDL maps buttons by position: A south, B east, X west, Y north)
 const char* Label(int button) {
     const u32 dev = G::device.load(std::memory_order_relaxed);
-    static const char* const xbox[] = {"A", "B", "X", "Y", "View", "Guide", "Menu", "LS", "RS", "LB", "RB", "D-pad up", "D-pad down", "D-pad left", "D-pad right"};
+    static const char* const xbox[] = {"A", "B", "X", "Y", "Select", "Guide", "Menu", "LS", "RS", "LB", "RB", "D-pad up", "D-pad down", "D-pad left", "D-pad right"};
     static const char* const ps[] = {"Cross", "Circle", "Square", "Triangle", "Create", "PS", "Options", "L3", "R3", "L1", "R1", "D-pad up", "D-pad down", "D-pad left", "D-pad right"};
     static const char* const nin[] = {"B", "A", "Y", "X", "-", "Home", "+", "LS", "RS", "L", "R", "D-pad up", "D-pad down", "D-pad left", "D-pad right"};
     if (button == PAD_TRIGGER_LEFT || button == PAD_TRIGGER_RIGHT) {   // the triggers as buttons (input.h, #35)
