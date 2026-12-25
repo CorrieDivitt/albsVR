@@ -588,6 +588,31 @@ void StickTilt(bool reset, bool zooming) {
 
 #include "intro.inc"   // INTRO1: the title's Triforce intro (PWR_ALBW_VR_INTRO)
 
+#include "merge.inc"   // MERGE2: the table while Link is in a wall (PWR_ALBW_VR_MERGE)
+// MERGE1: PWR_ALBW_MERGE_LOG=1: Link's wall merging, its camera and the table made of it: each change of state, and four times a second; 2: every frame while he is
+// a painting, goes in or comes out, and a second after
+void MergeLog(u32 cam, const TableInfo& ti, const float N[12], View v) {
+    static const int on = [] { const char* e = std::getenv("PWR_ALBW_MERGE_LOG"); return e ? std::atoi(e) : 0; }();
+    if (!on) return;
+    const u32 l = FpvLink(), pd = Rd(0x70FB60), wk = l ? Rd(l + 0x5F4) : 0, act = pd ? Rd(pd + 0x14) : 0, en = pd ? Rd(pd + 0x28) : 0;
+    if (!l || !Mapped(wk) || !Mapped(wk + 0x3BB0) || !Mapped(act)) return;
+    const int mode = rd8(wk + 0x3BAE), attr = static_cast<int>(rd32(wk + 0x3BAC) & 0xFFFF), id = static_cast<int16_t>(rd32(act + 0x40) >> 16);
+    static int lm = -1, li = -99; static unsigned n; n++;
+    static int after; if ((id >= 0x67 && id <= 0x6A) || FpvPainted(l) || mode) after = 60; else if (after) after--;
+    if (mode == lm && id == li && n % 15 && !(on == 2 && after)) return;
+    float p[3]; for (int i = 0; i < 3; i++) p[i] = F(rd32(l + 0x3D0 + 4 * i));
+    const double tx = F(Rd(cam + 0x50)) - ti.eye[0], ty = F(Rd(cam + 0x54)) - ti.eye[1], tz = F(Rd(cam + 0x58)) - ti.eye[2], R = 57.29577951308232;
+    double q[3]; for (int r = 0; r < 3; r++) q[r] = N[r*4] * p[0] + N[r*4+1] * (p[1] + 0.85) + N[r*4+2] * p[2] + N[r*4+3];   // Link's middle seen from the head
+    const u32 cl = Rd(Rd(Rd(0x708998) + 0x18) + 0x1C8), ac = cl ? Rd(cl + 0xE34) : 0;
+    std::fprintf(stderr, "merge: %.2f %s mode %d act %02x painted %d/%d attr %04x energy %.0f link %.2f %.2f %.2f n %.2f %.2f %.2f | cam eye %.2f %.2f %.2f pitch %.1f yaw %.1f |t-e| %.2f tan %.3f %.3f kind %06x +22a %d fov %.1f | mid %.2f %.2f %.2f | link in head x %.1f y %.1f deg, %.2f m (%.3f %.3f %.3f) | view %s steady %.2f turn %d\n",
+                 albw_test_clock(0.0), mode != lm || id != li ? "*" : " ", mode, id & 0xFFFF, rd8(l + 0x6BC), FpvPainted(l) ? 1 : 0, attr, en && Mapped(en + 0x3F73) ? F(rd32(en + 0x3F70)) : -1.f, p[0], p[1], p[2],
+                 F(Rd(l + 0x5B4)), F(Rd(l + 0x5B8)), F(Rd(l + 0x5BC)), ti.eye[0], ti.eye[1], ti.eye[2], std::asin(ti.fwd[1]) * R, std::atan2(ti.fh[0], -ti.fh[2]) * R, std::sqrt(tx * tx + ty * ty + tz * tz),
+                 F(Rd(cam + SplitParams + 8)), F(Rd(cam + SplitParams + 12)), ac ? Rd(ac) : 0, ac ? rd8(ac + 0x22A) : 0, ac ? F(Rd(ac + 0x2C)) : 0.f, ti.g0[0], ti.g0[1], ti.g0[2],
+                 std::atan2(q[0], -q[2]) * R, std::atan2(q[1], -q[2]) * R, std::sqrt(q[0]*q[0] + q[1]*q[1] + q[2]*q[2]) / g_t.k,
+                 q[0] / g_t.k, q[1] / g_t.k, q[2] / g_t.k, ViewName[v], g_ms.w, g_ms.quad * 90);
+    lm = mode; li = id;
+}
+
 void TurnHook(CPU* c) {
     const u32 tr = Mapped(static_cast<u32>(TaskRenderPtr)) ? rd32(static_cast<u32>(TaskRenderPtr)) : 0;
     if (!Mapped(tr + CamSlot)) { Skip(0, c->r[0], 0); return; }
@@ -628,6 +653,7 @@ void TurnHook(CPU* c) {
     if (story && reset) { g_st.dismissed = true; g_st.on = story = reset = false; g_st.why = "R3"; g_story_on.store(false); }   // R3 in a scene: the table view till it ends (and nothing else: zoom and tilt stay)
     const bool scene = title || opening || story;
     g_scene_now.store(scene, std::memory_order_relaxed);
+    if (scene) MergeReset();   // MERGE2: nothing is held across a story scene or the title
     if (scene) reset = false;   // the player's table (zoom, tilt) is not touched while another view has the frame
     g_fpv_susp.store(scene);
     if (g_mode2 && g_fp.mode) FpvFrame(V, g_pose.p.centre_rot, g_pose.p.centre_pos, reset);   // FPV1
@@ -655,7 +681,8 @@ void TurnHook(CPU* c) {
             if (!GameView(T, N, g_st.mode == SceneLevel, ShotCloser(g_st.shot), g_st.k, 0.0, g_pose.p.centre_rot, g_pose.p.centre_pos)) { Skip(2, c->r[0], cam); return; }
             view_k = static_cast<float>(g_st.k);
         } else {
-            if (!Table(V, N, &ti, g_pose.p.centre_rot, g_pose.p.centre_pos)) { Skip(2, c->r[0], cam); return; }
+            float held[12]; const bool ms = !title && MergeFrame(V, held) && !g_fp.view;   // MERGE2 (in first person it only watches)
+            if (!Table(ms ? held : V, N, &ti, g_pose.p.centre_rot, g_pose.p.centre_pos)) { Skip(2, c->r[0], cam); return; }
             view_k = title ? static_cast<float>(g_tv.k) : g_fp.view ? static_cast<float>(g_fp.k) : g_cs.mode != CsOff ? static_cast<float>(g_cs.k) : g_t.k;   // CUT1; FPV1
         }
         const View v = title ? ViewTitle : opening ? ViewOpening : story ? ViewStory : g_fp.view ? ViewFirst : ViewTable;
@@ -665,6 +692,7 @@ void TurnHook(CPU* c) {
         else if (opening) std::snprintf(where, sizeof where, g_op.now ? "Demo10" : "Demo1");
         else std::snprintf(where, sizeof where, "area %u/%u", course, stage);
         ViewLog(v, where);
+        if (v == ViewTable || v == ViewFirst) MergeLog(cam, ti, N, v);
         {
             double g0[3] = {ti.g0[0], ti.g0[1], ti.g0[2]};
             SlideFrame(v, N, view_k, g_pose.p.centre_rot, g_pose.p.centre_pos, g0, where);
@@ -1146,4 +1174,12 @@ extern "C" void albw_vrcam_frame(void) {
                  g_mode2 ? " and 12FC20 (eye): 3 new hook slots of 64; the frustum (494EAC) and the culling (3FB1D0) are written by screen.cpp's existing hooks" : "",
                  g_live ? "stage 2b (live head pose)" : g_mode2 ? "stage 2a" : "PWR_ALBW_VR_CAM test");
     if (!g_on) g_mode2 = false;
+}
+// MERGE2: video.c's View + D-pad left / right. 1: taken (the switch is on)
+extern "C" int albw_vr_merge_switch(int turn) {
+    const int m = g_merge_mode.load();
+    if (m <= MergeOff) return 0;
+    g_merge_mode.store(turn ? MergeTurn : MergeHold);
+    std::fprintf(stderr, "vr merge: switched to %s (View + D-pad left / right)\n", turn ? "turn" : "steady");
+    return 1;
 }

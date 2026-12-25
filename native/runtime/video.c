@@ -1905,6 +1905,17 @@ static int combo_event(const SDL_Event *e) {   /* 1: a combo went off, the event
             return 1;
         }
     }
+    /* MERGE2 (PWR_ALBW_VR_MERGE; =0: nothing): View (Back) + D-pad left / right = the table steady / turned to Link's wall; neither button reaches the game */
+    if (e->type == SDL_CONTROLLERBUTTONDOWN && (e->cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_LEFT || e->cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) &&
+        (combo_held & input_combo_bit(SDL_CONTROLLER_BUTTON_BACK)) && !albw_menu_page()) {
+        extern int albw_vr_merge_switch(int turn);
+        if (albw_vr_merge_switch(e->cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) {
+            if (select_waiting) select_spent = 1;
+            input_pad_sdl(SDL_CONTROLLER_BUTTON_BACK, 0);
+            { extern void albw_pad_combo_fired(void); albw_pad_combo_fired(); }   /* (not the map's tap) */
+            return 1;
+        }
+    }
     for (int i = 0; i < COMBO_COUNT; i++) {
         const unsigned m = input_combo(i);
         if (!(m & bit) || (combo_held & m) != m || (combo_fired >> i & 1)) continue;
