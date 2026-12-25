@@ -696,7 +696,7 @@ void TurnHook(CPU* c) {
         {
             double g0[3] = {ti.g0[0], ti.g0[1], ti.g0[2]};
             SlideFrame(v, N, view_k, g_pose.p.centre_rot, g_pose.p.centre_pos, g0, where);
-            StoryTextFrame(story, N, view_k, g_pose.p.centre_rot, g_pose.p.centre_pos);   // CASES1
+            StoryTextFrame(story, title, N, view_k, g_pose.p.centre_rot, g_pose.p.centre_pos);   // CASES1
         }
     } else {
         const float cy = std::cos(g_yaw_deg * 3.14159265f / 180.f), sy = std::sin(g_yaw_deg * 3.14159265f / 180.f);
@@ -707,7 +707,7 @@ void TurnHook(CPU* c) {
             N[2*4+col] = -sy * x + cy * z - (col == 3 ? g_pivot : 0.f);
         }
     }
-    RoomEyeKeep(N, g_mode2 && (!scene || (story && swung)) && !fpv && !g_fp.view);   // ROOMWALL (STORYTILT: a swung shot looks over the front wall)
+    RoomEyeKeep(N, g_mode2 && (!scene || (story && swung)) && !g_fp.view);   // ROOMWALL (STORYTILT: a swung shot looks over the front wall)
     if (g_mode2) LightDirKeep(g_pose.id, V, N);
     std::memcpy(g_base, cur, sizeof g_base);
     for (int i = 0; i < 12; i++) { g_written[i] = W(N[i]); wr32(at + 4 * i, g_written[i]); }

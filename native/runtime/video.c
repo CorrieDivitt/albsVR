@@ -1768,6 +1768,7 @@ static int menu_event(const SDL_Event *e) {
     static double view_at = -1; static int view_dirty, trig[2]; static unsigned long long held, taken;
     if (!albw_menu_on()) return 0;
     if (e->type == SDL_CONTROLLERDEVICEREMOVED) {   /* (our map takes no key while it is up: it closes; a switch goes to play) */
+        if (!gc || pad_of(e->cdevice.which) != gc) return 0;   /* (only the pad in use: another one going changes nothing) */
         if (albw_menu_switching()) albw_menu_give_up();
         albw_menu_ask_close("the pad is gone");
         albw_map_key(255, 0); held = taken = 0; view_at = -1; trig[0] = trig[1] = 0; return 0;

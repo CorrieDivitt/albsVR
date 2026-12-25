@@ -3,6 +3,7 @@
 //     0       nothing here does anything: the table follows the game's merge camera, as before
 //     steady  while Link goes into a wall, is a painting or comes out, the table keeps the place and heading it had
 //     turn    steady, and the table is CUT by quarter turns (about Link; in a room that holds the table still, about the table's middle) so that the wall he is in faces the viewer (the game reads only the stick's left / right against the wall), and cut back as he leaves it
+//             Going in (or switching to turn while merged): at once, to a quarter turn that has the wall within 60 degrees. Sliding: a 45 degree piece changes nothing unless it faces away (more than 75 degrees).
 //   View + D-pad left / right: steady / turn while playing (video.c; not with =0).
 // Game facts (research\evidence\MERGE1, USA): action s16 at [[0x70FB60]+0x14]+0x42: 0x67 going in, 0x68 leaving, 0x69 out of energy, 0x6A thrown off (from albw-native, not seen here);
 // the wall's direction: 3 floats at Link+0x5B4 (with the wall's lean), Link = [[0x70FB60]+0x10].
@@ -25,11 +26,12 @@ struct MergeState {
     float R[12];                     // its rotation
     double e0[3], L0[3];             // its eye and Link then
     bool follow_only;                // an area border was crossed while merged: the old area's limits are gone
-    double lo[2], hi[2];             // what this area's camera was seen to stop at (x, z); NAN: not seen
+    double lo[2] = {NAN, NAN}, hi[2] = {NAN, NAN};   // what this area's camera was seen to stop at (x, z); NAN: not seen
     bool was_in; double w;           // 1 while merged, then down to 0
     double h[3], step[3];            // the held eye last frame; what is left of a jump of it, being smoothed away
     bool painted; int bare;          // turn: the table is turned only while he is a painting
     int quad, pend; double pend_t, d[3];
+    int mode_was; bool fresh;        // fresh: just gone in, or just switched to turn: the next wall direction is taken at once
     double L[3]; bool have_L; unsigned loads; u32 course, stage; int still;
 } g_ms{};
 float g_ms_last_R[12] = {1, 0, 0, 0,  0, 0.131f, -0.991f, 0,  0, 0.991f, 0.131f, 0};   // the last normal camera's rotation and height over Link (for a state loaded while merged)
@@ -38,7 +40,7 @@ double g_ms_last_up = 26.3;
 void MergeForgetLimits() { for (int a = 0; a < 2; a++) g_ms.lo[a] = g_ms.hi[a] = NAN; g_ms.still = 0; }
 void MergeReset() {
     if (g_ms.have && g_ms.w > 0) std::fprintf(stderr, "vr merge: the held table is dropped\n");
-    g_ms.have = false; g_ms.w = 0; g_ms.was_in = false; g_ms.painted = false; g_ms.quad = 0; g_ms.pend = -1; g_ms.follow_only = false; g_ms.have_L = false;
+    g_ms.have = false; g_ms.w = 0; g_ms.was_in = false; g_ms.painted = false; g_ms.quad = 0; g_ms.pend = -1; g_ms.follow_only = false; g_ms.have_L = false; g_ms.fresh = false;
 }
 // the camera's horizontal offset from Link when nothing holds it back: behind him by its height x the pitch's cotangent (measured: + 0.25)
 void MergeStd(const float R[12], double up, double out[2]) {
@@ -72,16 +74,21 @@ void MergeQuarter(int q, double v[3]) {
 void MergeWall(u32 l, int mode, bool entered, const double q[3], const double L[3], double dt) {
     double n[3]; for (int c = 0; c < 3; c++) n[c] = F(rd32(l + 0x5B4 + 4 * c));
     int want = g_ms.quad;
-    double wall = 0, err = 0;
-    if (mode != MergeTurn || !g_ms.painted) { want = 0; g_ms.pend = -1; }
+    double wall = 0, err = 0; bool away = false;
+    if (entered || (mode == MergeTurn && g_ms.mode_was != MergeTurn)) g_ms.fresh = true;
+    const bool switched = !entered && g_ms.fresh;
+    g_ms.mode_was = mode;
+    if (mode != MergeTurn || !g_ms.painted) { want = 0; g_ms.pend = -1; g_ms.fresh = false; }
     else if (std::sqrt(n[0] * n[0] + n[2] * n[2]) > 0.3) {
         // how far the table's heading (the view from before) has to turn to look straight into the wall
         wall = (std::atan2(-n[0], -n[2]) - std::atan2(static_cast<double>(-g_ms.R[8]), static_cast<double>(-g_ms.R[10]))) * 57.29577951308232;
         const int near = static_cast<int>(std::lround(wall / 90.0));
         err = wall - near * 90.0;
         const int k = near & 3;
-        if (std::fabs(err) > 30.0 || k == g_ms.quad) g_ms.pend = -1;   // (a 45 degree piece changes nothing)
-        else if (entered) want = k;
+        const double off = std::fabs(std::remainder(wall - g_ms.quad * 90.0, 360.0));   // how far from straight ahead at the held turn
+        away = std::fabs(err) > 30.0 && off > 75.0;
+        if (g_ms.fresh) { if (off > 60.0) want = k; g_ms.fresh = false; g_ms.pend = -1; }
+        else if (k == g_ms.quad || (std::fabs(err) > 30.0 && !away)) g_ms.pend = -1;   // (a 45 degree piece changes nothing while he can be seen)
         else if (g_ms.pend != k) { g_ms.pend = k; g_ms.pend_t = 0; }
         else if ((g_ms.pend_t += dt) >= 0.4) want = k;
     } else g_ms.pend = -1;
@@ -95,7 +102,7 @@ void MergeWall(u32 l, int mode, bool entered, const double q[3], const double L[
             if (mid[i]) p[a] = q[a] - g_t.pivot * g_ms.R[8 + a];   // the table's middle: the view's look point
         }
         std::fprintf(stderr, "vr merge: cut at %.2f s: the table turns from %d to %d deg (%s; wall %.2f %.2f %.2f; Link %.2f %.2f %.2f; about x: %s, z: %s)\n", albw_test_clock(0.0), g_ms.quad * 90, want * 90,
-                     !g_ms.painted ? "Link is out of the wall" : mode != MergeTurn ? "switched to steady" : entered ? "into the wall" : "the wall's direction changed", n[0], n[1], n[2], L[0], L[1], L[2],
+                     !g_ms.painted ? "Link is out of the wall" : mode != MergeTurn ? "switched to steady" : entered ? "into the wall" : switched ? "switched to turn" : away ? "the wall faced away" : "the wall's direction changed", n[0], n[1], n[2], L[0], L[1], L[2],
                      mid[0] ? "table's middle" : "Link", mid[1] ? "table's middle" : "Link");
         g_ms.quad = want; g_ms.pend = -1;
         // the view is turned about that point: from here on its eye is the held one plus this

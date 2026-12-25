@@ -439,14 +439,26 @@ void SlideFrame(int v, float N[12], float& view_k, const float Rh[9], const floa
 }
 
 // ---- CASES1: a story scene's text box clear of Link ----
-//   PWR_ALBW_VR_STORY_TEXT=1|0   default 1: where the game's text box, on the HUD panel, would lie over Link in a story scene (in bed at the start), the panel hangs just high enough to clear him, till the scene ends
+//   PWR_ALBW_VR_STORY_TEXT=1|0   default 1: where the game's text box, on the HUD panel, would lie over Link in a story scene (in bed at the start), the panel hangs just high enough to clear him, till the scene and its event are over
 // Measured flat on the panel of 1.2 m at 1.5 m: the box with its name tag lies 5 to 10 degrees below the panel's middle, about 13 degrees to each side.
 std::atomic<float> g_text_down{1000.f};   // pica_vk.c: the panel's angle below eye level at the most (1000: as it is)
-void StoryTextFrame(bool story, const float N[12], double k, const float Rh[9], const float ph[3]) {
+void StoryTextFrame(bool story, bool title, const float N[12], double k, const float Rh[9], const float ph[3]) {
     static const bool want = [] { const char* e = std::getenv("PWR_ALBW_VR_STORY_TEXT"); return !(e && *e == '0'); }();
     float dist, width, down; pica_vk_vr_hud(&dist, &width, &down);
     if (!want) return;
-    if (!story) { if (g_text_down.exchange(1000.f) < 999.f) std::fprintf(stderr, "vr story text: the panel is back in its place\n"); return; }
+    // the game's camera can go back before the text box does: the panel stays up while the same event runs (not after R3, an area change, a quick load or at the title)
+    static u32 ev_was = 0, area_was = 0; static unsigned loads_was = 0; static bool kept = false;
+    const u32 mgr = Rd(0x70B728), ev = mgr ? Rd(mgr + 0x44) : 0; u32 course, stage; AreaNow(course, stage);
+    const u32 area = course << 8 | stage; const unsigned loads = albw_state_loads();
+    if (!story) {
+        if (g_text_down.load() > 999.f) return;
+        if (ev && ev == ev_was && area == area_was && loads == loads_was && !g_st.dismissed && !title) {
+            if (!kept) std::fprintf(stderr, "vr story text: the scene's view has ended, its event goes on: the panel stays\n");
+            kept = true; return;
+        }
+        g_text_down.store(1000.f); kept = false; std::fprintf(stderr, "vr story text: the panel is back in its place\n"); return;
+    }
+    ev_was = ev; area_was = area; loads_was = loads; kept = false;
     double feet[3]; if (FpvPlace(feet) != nullptr) return;
     feet[1] += 0.8;
     const Frames f = SlideFrames(); double d[3], r; Seen(f, PoseOf(N, k, Rh, ph), feet, d, r);

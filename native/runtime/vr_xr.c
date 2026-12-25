@@ -1349,6 +1349,7 @@ static void *xr_thread(void *arg) {
         }
     }
     g_running = 0;   /* the main thread stops using the swapchains */
+    g_focus_state = -1;   /* the session is over, given up or closed: vibration goes by the window's focus again */
     if (g_pace) pace_print("total: ", &PC.tot);
     vlog("thread: exiting");
     return NULL;

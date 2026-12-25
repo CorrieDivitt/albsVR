@@ -261,7 +261,8 @@ extern "C" uint32_t albw_room_open(uint32_t* idx, uint32_t n, uint32_t vb, uint3
         {   // ROOMS2: nothing the game draws covers what lies above a big cave: its own camera never looks there
             const bool cave = s && s->rooms.empty() && CaveBlackOn() && fix2;
             static const RoomSet* told = nullptr; if (cave && told != s) { told = s; std::fprintf(stderr, "albw: cave black: %s: no small room, cleared black (unless it draws the sky dome)\n", s->area.c_str()); }
-            room_black.store(cave && swap - pica_sky_dome_swap > 3u ? 1 : 0);
+            const bool unread = !s && (word >> 24) >= 2 && (word >> 24) <= 5 && CaveBlackOn() && fix2;   // indoors, the area's data not read yet: black too, not a moment of blue
+            room_black.store((cave || unread) && swap - pica_sky_dome_swap > 3u ? 1 : 0);
         }
         if (s && !s->rooms.empty()) room_black.store(swap - pica_sky_dome_swap > 3u ? 1 : 0);   // (a room that draws the sky dome keeps the blue)
         static const char* test = std::getenv("PWR_ALBW_ROOM_OPEN_TEST");
