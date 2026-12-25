@@ -13,6 +13,7 @@
 //   PWR_ALBW_VR_MENU_PLACE=<distance m>,<width m>,<bottom edge, degrees above eye level>   default 1.11,1.0,-30.9 (the owner's, run 58)
 //   PWR_ALBW_VR_MENU_MOVE=0: while a page is open the right stick doesn't move the panel (default: up / down = higher / lower, right / left = nearer / further; kept for the session)
 //   PWR_ALBW_VR_MENU_TEST_FAIL=<s>   (a test) the panel "fails" at that time of the test clock
+//   PWR_ALBW_VR_MENU_TEST_STALL=<s>  (a test) with the map up, once from that time: the game's thread held 2 s, no panel frame counted meanwhile
 #include "albw.h"
 #include "cpu.h"
 #include <algorithm>
@@ -22,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 extern "C" {
 double albw_test_clock(double t0);
@@ -71,6 +73,7 @@ double g_opened, g_area_t = -100;
 uint32_t g_area = 0xFFFFFFFFu;
 bool g_area_running;
 double g_fail_at = -1;
+double g_stall_at = -1;
 
 double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 bool Heap(uint32_t a) { return a >= 0x00100000u && k_region_state(a); }
@@ -174,6 +177,12 @@ void MapLog() {
 }
 
 void CloseMap(CPU* c, const char* why);
+// a cancel while the map is still closing for Gear or Items: no page after it
+void NoPage(const char* why) {
+    if (!g_then) return;
+    g_then = 0;
+    std::fprintf(stderr, "menu: the switch is given up (%s): back to play\n", why);
+}
 #include "map_pad.inc"
 
 bool OpenMap(CPU* c, uint32_t ui, double now, const char* how) {
@@ -199,7 +208,7 @@ void SwitchEnd(int page) {
 // MAPPAD / MAPPAD2: each game frame between one page and the next
 void Switching(CPU* c, uint32_t ui, int page, double now) {
     g_switch_frames++;
-    if (g_give_up.exchange(false) && g_then) { g_then = 0; std::fprintf(stderr, "menu: the switch is given up (B, Select or Start): back to play\n"); }
+    if (g_give_up.exchange(false) && g_then) { g_then = 0; std::fprintf(stderr, "menu: the switch is given up (B, Select, Start or the pad gone): back to play\n"); }
     const char* const to = g_then == PageGear ? "Gear" : g_then == PageItems ? "Items" : g_then == PageMap ? "the map" : "play";
     const bool open = page == 3 || page == 4;
     if (g_leaving) {   // the game's page is still up: B, again if it was not taken (a page still opening)
@@ -273,7 +282,20 @@ void CloseMap(CPU* c, const char* why) {
 
 void Frame(CPU* c) {
     static unsigned loads_seen;
+    if (g_stall_at >= 0 && g_page.load() == PageMap && albw_test_clock(0) >= g_stall_at) {   // (a test)
+        g_stall_at = -1;
+        const double seen = g_shown.load();
+        std::fprintf(stderr, "menu: test: the game's thread held 2000 ms\n");
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        g_shown.store(seen);
+    }
     const double now = Now();
+    static double last_frame;
+    if (now - last_frame > 0.5) {   // after a stall the panel gets its 1.5 s again: the game may run before the headset's thread has sent a frame
+        if (last_frame > 0 && g_page.load() == PageMap) std::fprintf(stderr, "menu: %.1f s without a game frame, the map stays: the panel gets 1.5 s again\n", now - last_frame);
+        g_opened = now;
+    }
+    last_frame = now;
     MapLog();
     if (const unsigned l = g_loaded.load(); l != loads_seen) {   // a state was loaded: nothing of ours is in it
         loads_seen = l;
@@ -314,7 +336,7 @@ void Frame(CPU* c) {
             to = want_switch == PageGear ? "for Gear" : "for Items";
             if (g_live) g_pad.closing = to;
         }
-        if (close_asked && g_live) { if (!g_pad.closing) g_pad.closing = asked; }   // (MAPPAD: what runs is ended first)
+        if (close_asked && g_live) { NoPage(asked); if (!g_pad.closing) g_pad.closing = asked; }   // (MAPPAD: what runs is ended first)
         else if (close_asked) why = asked;
         if (!why && to && !g_live) why = to;
         if (why) {}
@@ -447,6 +469,7 @@ extern "C" void albw_menu_install(void) {
     if (const char* e = std::getenv("PWR_ALBW_VR_MAP_LIVE_LOG"); e && *e == '1') g_live_log = true;
     { const char* e = std::getenv("PWR_ALBW_VR_MENU_SWITCH"); g_switch_menu = !(e && *e == '0'); }
     if (const char* e = std::getenv("PWR_ALBW_VR_MENU_TEST_FAIL"); e && *e) g_fail_at = std::atof(e);
+    if (const char* e = std::getenv("PWR_ALBW_VR_MENU_TEST_STALL"); e && *e) g_stall_at = std::atof(e);
     if (rd32(kFreeze) != 0xE92D4070u || !rt_add_call_hook(kFrame, Frame)) {
         std::fprintf(stderr, "menu: the map is NOT available (not the code expected, or no hook left)\n");
         g_live = false;

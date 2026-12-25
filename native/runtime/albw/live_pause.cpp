@@ -46,7 +46,15 @@ uint32_t g_marked;
 unsigned g_loads;
 
 void PageStep(CPU* c) {
-    if (const unsigned l = albw_state_loads(); l != g_loads) { g_loads = l; g_marked = 0; }   // a loaded state has its own page
+    if (const unsigned l = albw_state_loads(); l != g_loads) {   // a loaded state has its own page
+        g_loads = l; g_marked = 0;
+        // a state saved with Items or Gear open carries our mark (+0x8C = 1, still opening): the page is marked again, so that its closing cleans it up
+        const uint32_t pages = rd32(kPages), page = Heap(pages) ? rd32(pages + 0x1434u) : 0;
+        if (Kind() > 0 && Heap(page) && rd8(page + 0x0Du) == 1 && rd8(page + 0x8Cu) == 1) {
+            g_marked = page;
+            std::fprintf(stderr, "live pause: the loaded state has the page %08x marked: it is ours to close (freeze kind %d)\n", page, Kind());
+        }
+    }
     if (Kind() == 0 && g_marked) {
         const uint32_t pages = rd32(kPages), page = Heap(pages) ? rd32(pages + 0x1434u) : 0, was = g_marked;
         g_marked = 0;

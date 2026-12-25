@@ -202,7 +202,7 @@ void PadTab() {
 void PadPlain(CPU* c, unsigned press, unsigned keys, float dt) {
     if (!g_pad.plain) { g_pad.plain = true; std::fprintf(stderr, "map: not the field's map (a dungeon's): pointer, A and B only\n"); }
     PadAct(g_pad.closing ? 0u : keys);
-    if (press & KeyB && !g_pad.closing) g_pad.closing = "B";
+    if (press & KeyB) { NoPage("B"); if (!g_pad.closing) g_pad.closing = "B"; }
     if (g_pad.closing) {   // (the touch is let go first)
         if (g_pad.act == ActNone) CloseMap(c, g_pad.closing);
         else { Lift(); g_pad.act = ActNone; }
@@ -254,6 +254,7 @@ void PadFrame(CPU* c) {
     }
 
     if (g_pad.closing) {   // Select, Start, B or the panel gone: end what runs, then release the freeze
+        if (press & KeyB) NoPage("B");
         if (g_pad.act == ActDrag) { const int t = g_touch.load(); g_pad.fx = t < 0 ? 22.f : static_cast<float>(t & 0xFFFF); g_pad.fy = t < 0 ? 137.f : static_cast<float>(t >> 16); PadStart(ActDragBack); std::fprintf(stderr, "map: pin cancelled (the map is closing)\n"); }
         const bool busy = g_pad.act != ActNone || g_pad.waiting_pin || g_pad.zoom_wait > 0 || zoom == 1 || zoom == 3 || ms == 1;
         if (!busy && ms == 3) PadTap(ActTapDismiss, 295.f, 60.f);

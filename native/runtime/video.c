@@ -1767,7 +1767,11 @@ static double now_s(void);
 static int menu_event(const SDL_Event *e) {
     static double view_at = -1; static int view_dirty, trig[2]; static unsigned long long held, taken;
     if (!albw_menu_on()) return 0;
-    if (e->type == SDL_CONTROLLERDEVICEREMOVED) { albw_map_key(255, 0); held = taken = 0; view_at = -1; trig[0] = trig[1] = 0; return 0; }
+    if (e->type == SDL_CONTROLLERDEVICEREMOVED) {   /* (our map takes no key while it is up: it closes; a switch goes to play) */
+        if (albw_menu_switching()) albw_menu_give_up();
+        albw_menu_ask_close("the pad is gone");
+        albw_map_key(255, 0); held = taken = 0; view_at = -1; trig[0] = trig[1] = 0; return 0;
+    }
     int button, down;
     if (e->type == SDL_CONTROLLERBUTTONDOWN || e->type == SDL_CONTROLLERBUTTONUP) { button = e->cbutton.button; down = e->type == SDL_CONTROLLERBUTTONDOWN; }
     else if (e->type == SDL_CONTROLLERAXISMOTION) {
@@ -1933,22 +1937,23 @@ static int combo_event(const SDL_Event *e) {   /* 1: a combo went off, the event
 }
 /* PWR_TEST_PAD=<s>:<buttons>,...: a virtual gamepad (SDL's) that holds those buttons from that run time on, e.g.
    "10:back,10.3:back+lb,10.8:none" (a b x y back guide start l3 r3 lb rb up down left right, lt rt pulled all the way,
-   sleft sright sup sdown the left stick pushed all the way): the pad's own events and state, for testing without one
+   sleft sright sup sdown the left stick pushed all the way, unplug: the pad is pulled out while it is listed): the pad's own events and state, for testing without one
    (the combos, 2026-11-14; the stick, 2026-11-17) */
 static double now_s(void);
 static void test_pad_frame(void) {
 #if SDL_VERSION_ATLEAST(2, 24, 0)
     static int state = -1; static SDL_Joystick *joy_t; static const char *script; static double t0; static unsigned held;
+    static SDL_VirtualJoystickDesc desc;
     if (state < 0) {
         state = 0;
         if (!(script = getenv("PWR_TEST_PAD"))) return;
         SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");   /* (tests run the window in the background) */
-        SDL_VirtualJoystickDesc d; SDL_zero(d);
-        d.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION; d.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER; d.name = "PWR_TEST_PAD";
-        d.naxes = SDL_CONTROLLER_AXIS_MAX; d.nbuttons = SDL_CONTROLLER_BUTTON_MAX;
-        if (getenv("PWR_TEST_PAD_NINTENDO")) { d.vendor_id = 0x057e; d.product_id = 0x2009; }   /* a Switch Pro Controller, by its ids */
-        d.axis_mask = (1u << SDL_CONTROLLER_AXIS_MAX) - 1; d.button_mask = (1u << SDL_CONTROLLER_BUTTON_MAX) - 1;
-        const int idx = SDL_JoystickAttachVirtualEx(&d);
+        SDL_zero(desc);
+        desc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION; desc.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER; desc.name = "PWR_TEST_PAD";
+        desc.naxes = SDL_CONTROLLER_AXIS_MAX; desc.nbuttons = SDL_CONTROLLER_BUTTON_MAX;
+        if (getenv("PWR_TEST_PAD_NINTENDO")) { desc.vendor_id = 0x057e; desc.product_id = 0x2009; }   /* a Switch Pro Controller, by its ids */
+        desc.axis_mask = (1u << SDL_CONTROLLER_AXIS_MAX) - 1; desc.button_mask = (1u << SDL_CONTROLLER_BUTTON_MAX) - 1;
+        const int idx = SDL_JoystickAttachVirtualEx(&desc);
         if (idx < 0 || !(joy_t = SDL_JoystickOpen(idx))) { fprintf(stderr, "native: PWR_TEST_PAD: %s\n", SDL_GetError()); return; }
         t0 = now_s(); state = 1;
     }
@@ -1965,6 +1970,7 @@ static void test_pad_frame(void) {
         for (p = end + 1; *p && *p != ','; ) {
             size_t n = strcspn(p, "+,");
             for (int b = 0; b < (int)(sizeof names / sizeof *names); b++) if (strlen(names[b]) == n && !strncmp(p, names[b], n)) want |= 1u << b;
+            if (n == 6 && !strncmp(p, "unplug", 6)) want |= 1u << 30;
             if (n == 2 && !strncmp(p, "lt", 2)) want |= 1u << 24;
             if (n == 2 && !strncmp(p, "rt", 2)) want |= 1u << 25;
             for (int k = 0; k < 4; k++) if (strlen(sticks[k]) == n && !strncmp(p, sticks[k], n)) want |= 1u << (26 + k);
@@ -1974,6 +1980,21 @@ static void test_pad_frame(void) {
         if (*p == ',') p++;
     }
     if (want == held) return;
+    if ((want ^ held) >> 30 & 1) {   /* unplug: the virtual pad is detached, and a new one attached when the word goes */
+        if (want >> 30 & 1) {
+            const SDL_JoystickID id = SDL_JoystickInstanceID(joy_t);
+            SDL_JoystickClose(joy_t); joy_t = NULL;
+            for (int i = 0; i < SDL_NumJoysticks(); i++) if (SDL_JoystickGetDeviceInstanceID(i) == id) { SDL_JoystickDetachVirtual(i); break; }
+            fprintf(stderr, "native: PWR_TEST_PAD at %.1f s: unplugged\n", t);
+            held = want;
+            return;
+        }
+        const int idx = SDL_JoystickAttachVirtualEx(&desc);
+        if (idx < 0 || !(joy_t = SDL_JoystickOpen(idx))) { fprintf(stderr, "native: PWR_TEST_PAD: %s\n", SDL_GetError()); state = 0; return; }
+        fprintf(stderr, "native: PWR_TEST_PAD at %.1f s: plugged in again\n", t);
+        held = 0;   /* (the new pad has nothing held) */
+    }
+    if (!joy_t) { held = want; return; }
     for (int b = 0; b < (int)(sizeof names / sizeof *names); b++) if ((want ^ held) >> b & 1) SDL_JoystickSetVirtualButton(joy_t, b, (want >> b & 1) ? SDL_PRESSED : SDL_RELEASED);
     /* (a trigger at rest is the axis' bottom: SDL reads the virtual pad's full-range axis as 0-32767, so 0 was half pulled
        and a trigger never came up) */
