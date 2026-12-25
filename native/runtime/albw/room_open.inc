@@ -2,6 +2,9 @@
 //   PWR_ALBW_ROOM_OPEN=1|0   default 1: indoors and in small caves (one model, at most 36 units wide), table view only; 0: nothing is read and nothing left out
 //   PWR_ALBW_ROOM_OPEN_TEST=<s>:<0|1>,...   a test: off and on at those seconds of this thread's clock
 //   PWR_ALBW_ROOM_BLACK=1|0   default 1 (H94): in a room this covers, what nothing is drawn over is cleared black, not the VR sky's blue (pica_vk.c)
+//   PWR_ALBW_CAVE_BLACK=1|0   default 1 (ROOMS2): the same black in houses and caves that hold no small room (big caves, caves of several rooms); 0: the blue strip above them
+//   PWR_ALBW_ROOM_NICHE=1|0   default 1 (ROOMS2): the bright niche behind a window or door is left out while it is seen round its wall's end or over its top; 0: it floats there
+//   PWR_ALBW_ROOMS2_TEST=<s>:<0|1>,...   a test: both ROOMS2 switches off and on at those seconds
 // The game draws a wall's inner face from one side only, so the wall nearest the viewer is already open. What stands in the way is the room model's wall TOP (a flat ring
 // around the room), its corner posts, and the door's and windows' niches with their glow. All of it belongs to a side of the room:
 //   side = the plane of tall upright faces with at least 90 % (a slanting one 98.5 %) of the floor on its inner side (the largest one per direction, 15-degree steps)
@@ -14,14 +17,24 @@ extern "C" unsigned g_gsp_top_swaps;
 extern "C" double albw_test_clock(double t0);
 extern "C" unsigned pica_sky_dome_swap;   // pica.c: the picture the sky dome was last drawn in
 namespace {
-struct RoomSide { float dx, dz, off, area; int deg; float s0, s1; };   // (s0..s1: how far it runs along itself)
-struct RoomMesh { uint32_t stride = 0; std::vector<uint8_t> verts; std::map<std::array<uint32_t, 3>, uint32_t> tri; std::string name; std::vector<uint32_t> at; bool told = false; };
-struct Room { std::vector<RoomSide> sides; std::vector<RoomMesh> meshes; int model = 0; };
+struct RoomSide { float dx, dz, off, area; int deg; float s0, s1, top; };   // (s0..s1: how far it runs along itself; top: how high)
+struct RoomNiche { size_t side; bool floor; std::vector<std::array<float, 3>> at; };   // ROOMS2: what lies behind a window or door, outside its side
+struct RoomMesh { uint32_t stride = 0; std::vector<uint8_t> verts; std::map<std::array<uint32_t, 3>, uint64_t> tri;   /* bits 0-31 the sides, 32-63 the niches */ std::string name; std::vector<uint32_t> at; bool told = false; };
+struct Room { std::vector<RoomSide> sides; std::vector<RoomNiche> niches; std::vector<RoomMesh> meshes; int model = 0; };
 struct RoomSet { std::string area; std::vector<Room> rooms; };
 std::atomic<RoomSet*> room_set{nullptr};
 std::atomic<uint32_t> room_want{0xFFFFFFFFu};   // the area in hand
 bool RoomOn() { static const bool v = [] { const char* e = std::getenv("PWR_ALBW_ROOM_OPEN"); const bool m = !(e && *e == '0');
                     std::fprintf(stderr, "albw: room open: %s (PWR_ALBW_ROOM_OPEN=1|0: the side of a small room nearest the viewer is left out)\n", m ? "on" : "off"); return m; }(); return v; }
+bool SwitchOn(const char* name, const char* what) { const char* e = std::getenv(name); const bool m = !(e && *e == '0'); std::fprintf(stderr, "albw: %s: %s\n", what, m ? "on" : "off"); return m; }
+bool CaveBlackOn() { static const bool v = SwitchOn("PWR_ALBW_CAVE_BLACK", "cave black (PWR_ALBW_CAVE_BLACK=1|0: black, not the VR sky's colour, in houses and caves without a small room)"); return v; }
+bool NicheOn() { static const bool v = SwitchOn("PWR_ALBW_ROOM_NICHE", "room niches (PWR_ALBW_ROOM_NICHE=1|0: a window's or door's bright niche seen round its wall's end is left out)"); return v; }
+bool RoomTestOn(const char* list) {   // "<s>:<0|1>,...": the last one reached; 1 before the first
+    if (!list) return true;
+    const double t = albw_test_clock(0); int want = 1;
+    for (const char* p = list; p && *p;) { char* q; const double at = std::strtod(p, &q); if (*q != ':') break; if (t >= at) want = std::atoi(q + 1); p = std::strchr(q, ','); if (p) p++; }
+    return want != 0;
+}
 bool RoomTrim(const char* m) { for (const char* w : {"deco", "arch", "window", "rock", "noise", "cover", "photo", "Pole", "scoop"}) if (std::strstr(m, w)) return true; return false; }
 using RoomTri = std::array<std::array<float, 3>, 3>;
 void RoomNormal(const RoomTri& t, float n[3], float& area) {
@@ -83,7 +96,7 @@ void RoomBuild(std::vector<uint8_t> raw, RoomSet& set) {
         if (fsum < 10.f || tops_y.empty()) continue;
         std::sort(tops_y.begin(), tops_y.end());
         const float top = tops_y[std::min(tops_y.size() - 1, static_cast<size_t>(static_cast<double>(tops_y.size()) * .98))];
-        struct Cand { float a = 0, o = 0, s0 = 1e9f, s1 = -1e9f; };
+        struct Cand { float a = 0, o = 0, s0 = 1e9f, s1 = -1e9f, y = -1e9f; };
         std::map<std::pair<int, long>, Cand> cand;
         for (const One& o : all) {
             if (std::strstr(o.mat, "shadow")) continue;
@@ -94,13 +107,13 @@ void RoomBuild(std::vector<uint8_t> raw, RoomSet& set) {
                 const float dx = std::cos(static_cast<float>(k) * 15.f * 0.01745329252f), dz = std::sin(static_cast<float>(k) * 15.f * 0.01745329252f);
                 const float off = ((t[0][0] + t[1][0] + t[2][0]) * dx + (t[0][2] + t[1][2] + t[2][2]) * dz) / 3.f;
                 Cand& c = cand[{k, std::lround(off * 4.f)}]; c.a += a; c.o += a * off;
-                for (const auto& p : t) { const float q = p[2] * dx - p[0] * dz; c.s0 = std::min(c.s0, q); c.s1 = std::max(c.s1, q); }
+                for (const auto& p : t) { const float q = p[2] * dx - p[0] * dz; c.s0 = std::min(c.s0, q); c.s1 = std::max(c.s1, q); c.y = std::max(c.y, p[1]); }
             }
         }
         std::map<int, RoomSide> best;
         for (const auto& [key, c] : cand) {
             if (c.a < top) continue;
-            RoomSide s; s.deg = key.first * 15; s.dx = std::cos(static_cast<float>(s.deg) * 0.01745329252f); s.dz = std::sin(static_cast<float>(s.deg) * 0.01745329252f); s.off = c.o / c.a; s.area = c.a; s.s0 = c.s0; s.s1 = c.s1;
+            RoomSide s; s.deg = key.first * 15; s.dx = std::cos(static_cast<float>(s.deg) * 0.01745329252f); s.dz = std::sin(static_cast<float>(s.deg) * 0.01745329252f); s.off = c.o / c.a; s.area = c.a; s.s0 = c.s0; s.s1 = c.s1; s.top = c.y;
             float in = 0;
             for (size_t i = 0; i < floor.size(); i++) { const RoomTri& t = floor[i]; if (((t[0][0] + t[1][0] + t[2][0]) * s.dx + (t[0][2] + t[1][2] + t[2][2]) * s.dz) / 3.f > s.off - .05f) in += fa[i]; }
             if (in < (key.first % 6 ? .985f : .9f) * fsum) continue;   // (a slanting one: all but all of it; the blacksmith's forge has a slanting step that is no side)
@@ -125,6 +138,7 @@ void RoomBuild(std::vector<uint8_t> raw, RoomSet& set) {
                 }
             }
             std::vector<uint32_t> mask(nt, 0);
+            std::vector<uint64_t> niche(nt, 0);
             const bool glow = std::strstr(o.mat, "ight") != nullptr;   // beams of light reach far out of a room: they stay
             for (size_t j = 0; !glow && j < room.sides.size() && j < 32; j++) {
                 const RoomSide& s = room.sides[j];
@@ -135,8 +149,33 @@ void RoomBuild(std::vector<uint8_t> raw, RoomSet& set) {
                     if ((c < -.05f || (back < -.05f && in < .35f)) && y >= .55f) mask[i] |= 1u << j;
                     if (trim) { const auto [it, first] = piece.try_emplace(UfFind(par, i), in, y); if (!first) { it->second.first = std::max(it->second.first, in); it->second.second = std::max(it->second.second, y); } }
                 }
+                if (trim) {   // ROOMS2: a piece of the trim that reaches .7 and more behind this side and hangs on it: what of it lies behind is a niche
+                    std::map<uint32_t, float> deep; std::map<uint32_t, size_t> made;   // (deep: how far behind; a corner post, past the side's end, is marked 1e9: no niche)
+                    for (uint32_t i = 0; i < nt; i++) for (const auto& p : o.t[i]) { const float q = p[2] * s.dx - p[0] * s.dz; if (q < s.s0 || q > s.s1) deep[UfFind(par, i)] = 1e9f; }
+                    for (uint32_t i = 0; i < nt; i++) for (const auto& p : o.t[i]) if (const auto end = deep.find(UfFind(par, i)); end == deep.end() || end->second < 1e8f) { const auto [it, first] = deep.try_emplace(UfFind(par, i), 0.f); it->second = std::min(it->second, p[0] * s.dx + p[2] * s.dz - s.off); }
+                    for (uint32_t i = 0; i < nt; i++) {
+                        const uint32_t root = UfFind(par, i); const float dp = deep[root]; const auto& pc = piece[root];
+                        if (dp > -.7f || dp < -2.f || pc.first > .8f || pc.second <= .55f || pc.second > s.top) continue;
+                        float c = 0, q = 0; for (const auto& p : o.t[i]) { c += (p[0] * s.dx + p[2] * s.dz - s.off) / 3.f; q += (p[2] * s.dx - p[0] * s.dz) / 3.f; }
+                        if (c > -.05f || q < s.s0 || q > s.s1) continue;
+                        auto it = made.find(root);
+                        if (it == made.end()) { if (room.niches.size() >= 32) continue; it = made.emplace(root, room.niches.size()).first; room.niches.push_back({j, false, {}}); }
+                        niche[i] |= 1ull << (32 + it->second);
+                        for (const auto& p : o.t[i]) room.niches[it->second].at.push_back(p);
+                    }
+                }
                 if (trim) for (uint32_t i = 0; i < nt; i++) { const auto& p = piece[UfFind(par, i)]; if (p.first < .8f && p.second > .55f) mask[i] |= 1u << j; }
             }
+            if (std::strstr(o.mat, "FloorEntrance"))   // ROOMS2: the lit floor in a doorway, outside its side: out like a niche, but kept once the side itself is out (it marks the door, as before)
+                for (size_t j = 0; j < room.sides.size() && room.niches.size() < 32; j++) {
+                    const RoomSide& s = room.sides[j]; RoomNiche nc{j, true, {}}; const uint64_t bit = 1ull << (32 + room.niches.size());
+                    for (uint32_t i = 0; i < nt; i++) {
+                        float c = 0, q = 0; for (const auto& p : o.t[i]) { c += (p[0] * s.dx + p[2] * s.dz - s.off) / 3.f; q += (p[2] * s.dx - p[0] * s.dz) / 3.f; }
+                        if (c > -.05f || q < s.s0 || q > s.s1) continue;
+                        niche[i] |= bit; for (const auto& p : o.t[i]) nc.at.push_back(p);
+                    }
+                    if (!nc.at.empty()) room.niches.push_back(std::move(nc));
+                }
             for (size_t i = 0; i < nt; i++) {   // behind two sides but beside only one (a door's niche between slanting sides): that one's
                 if (!mask[i]) continue;
                 const RoomTri& t = o.t[i]; const float x = (t[0][0] + t[1][0] + t[2][0]) / 3.f, z = (t[0][2] + t[1][2] + t[2][2]) / 3.f;
@@ -158,7 +197,7 @@ void RoomBuild(std::vector<uint8_t> raw, RoomSet& set) {
                 }
                 if (!over) mask[i] = 0xFFFFFFFFu;
             }
-            for (size_t i = 0; i < nt; i++) if (mask[i]) { rm.tri[o.ix[i]] |= mask[i]; out++; }
+            for (size_t i = 0; i < nt; i++) if (mask[i] || niche[i]) { rm.tri[o.ix[i]] |= mask[i] | niche[i]; out++; }
             if (rm.tri.empty()) continue;
             const uint8_t* vb = raw.data() + (o.m->vertices - bf.data);
             rm.verts.assign(vb, vb + static_cast<size_t>(o.m->vertex_count) * o.m->stride);
@@ -166,8 +205,8 @@ void RoomBuild(std::vector<uint8_t> raw, RoomSet& set) {
         }
         std::string text; char b[64];
         for (const RoomSide& s : room.sides) { std::snprintf(b, sizeof b, " %d:%.2f", s.deg, s.off); text += b; }
-        std::fprintf(stderr, "albw: room open: %s: a room %.1f x %.1f, %zu sides (inward degrees:place)%s; %zu of %zu triangles belong to a side, in %zu meshes\n",
-                     set.area.c_str(), hi[0] - lo[0], hi[2] - lo[2], room.sides.size(), text.c_str(), out, seen, room.meshes.size());
+        std::fprintf(stderr, "albw: room open: %s: a room %.1f x %.1f, %zu sides (inward degrees:place)%s; %zu of %zu triangles belong to a side, in %zu meshes; %zu niches\n",
+                     set.area.c_str(), hi[0] - lo[0], hi[2] - lo[2], room.sides.size(), text.c_str(), out, seen, room.meshes.size(), room.niches.size());
         set.rooms.push_back(std::move(room));
     }
     bch_free(&bf);
@@ -208,22 +247,25 @@ extern "C" uint32_t albw_room_open(uint32_t* idx, uint32_t n, uint32_t vb, uint3
         if (course >= 2 && course <= 5 && !areas_state.exchange(1)) { std::fprintf(stderr, "albw: room open: indoors before the areas were read: reading them now\n"); std::thread(ReadAreas).detach(); }
         return n;
     }
-    static unsigned swap = 0xFFFFFFFFu; static uint32_t area = 0xFFFFFFFFu, hidden[8] = {0}; static bool live = false;
+    static unsigned swap = 0xFFFFFFFFu; static uint32_t area = 0xFFFFFFFFu, hidden[8] = {0}, nout[8] = {0}; static bool live = false;
     if (swap != g_gsp_top_swaps) {   // once a picture
         swap = g_gsp_top_swaps;
         const uint32_t sm = k_region_state(0x709DF8) ? rd32(0x709DF8) : 0;
         const uint32_t word = sm && k_region_state(sm) && k_region_state(sm + 0x1F) ? (rd32(sm + 0x18) & 0xFF) << 24 | (rd32(sm + 0x1C) & 0xFFFFFF) : 0xFFFFFFFEu;
-        if (word != area) { area = word; room_want.store(word); room_set.store(nullptr); for (uint32_t& h : hidden) h = 0; if ((word >> 24) >= 2 && (word >> 24) <= 5) std::thread(RoomArea, word).detach(); }
+        if (word != area) { area = word; room_want.store(word); room_set.store(nullptr); for (uint32_t& h : hidden) h = 0; for (uint32_t& h : nout) h = 0; if ((word >> 24) >= 2 && (word >> 24) <= 5) std::thread(RoomArea, word).detach(); }
         const RoomSet* s = room_set.load(std::memory_order_acquire);
         float e[3]; const bool eye = s && !s->rooms.empty() && albw_vr_room_eye(e) != 0;
         live = eye;
-        room_black.store(s && !s->rooms.empty() && swap - pica_sky_dome_swap > 3u ? 1 : 0);   // (a room that draws the sky dome keeps the blue)
-        static const char* test = std::getenv("PWR_ALBW_ROOM_OPEN_TEST");
-        if (live && test) {
-            const double t = albw_test_clock(0); int want = 1;
-            for (const char* p = test; p && *p;) { char* q; const double at = std::strtod(p, &q); if (*q != ':') break; if (t >= at) want = std::atoi(q + 1); p = std::strchr(q, ','); if (p) p++; }
-            live = want != 0;
+        static const char* test2 = std::getenv("PWR_ALBW_ROOMS2_TEST");
+        const bool fix2 = RoomTestOn(test2);
+        {   // ROOMS2: nothing the game draws covers what lies above a big cave: its own camera never looks there
+            const bool cave = s && s->rooms.empty() && CaveBlackOn() && fix2;
+            static const RoomSet* told = nullptr; if (cave && told != s) { told = s; std::fprintf(stderr, "albw: cave black: %s: no small room, cleared black (unless it draws the sky dome)\n", s->area.c_str()); }
+            room_black.store(cave && swap - pica_sky_dome_swap > 3u ? 1 : 0);
         }
+        if (s && !s->rooms.empty()) room_black.store(swap - pica_sky_dome_swap > 3u ? 1 : 0);   // (a room that draws the sky dome keeps the blue)
+        static const char* test = std::getenv("PWR_ALBW_ROOM_OPEN_TEST");
+        if (live && test) live = RoomTestOn(test);
         if (live)
             for (size_t r = 0; r < s->rooms.size() && r < 8; r++) {
                 uint32_t h = 0;
@@ -232,13 +274,26 @@ extern "C" uint32_t albw_room_open(uint32_t* idx, uint32_t n, uint32_t vb, uint3
                     if (d < 0.f || (d < .3f && (hidden[r] >> j & 1))) h |= 1u << j;
                 }
                 if (h != hidden[r]) { static int told = 0; if (told++ < 60) std::fprintf(stderr, "albw: room open: %s room %zu: sides out %x -> %x, eye %.2f %.2f %.2f (picture %u)\n", s->area.c_str(), r, hidden[r], h, e[0], e[1], e[2], swap); hidden[r] = h; }
+                uint32_t nh = 0;   // ROOMS2: a niche is out while the line from the eye to any point of it crosses its side past the wall's end or over its top (.35 early for the two eyes, back .35 later)
+                for (size_t j = 0; j < s->rooms[r].niches.size() && NicheOn() && fix2; j++) {
+                    const RoomNiche& nc = s->rooms[r].niches[j]; const RoomSide& w = s->rooms[r].sides[nc.side]; const float de = e[0] * w.dx + e[2] * w.dz - w.off, m = nout[r] >> j & 1 ? .7f : .35f;
+                    bool gone = de <= 0.f && !nc.floor;
+                    if (nc.floor && (hidden[r] >> nc.side & 1)) continue;
+                    for (const auto& p : nc.at) {
+                        if (gone) break;
+                        const float dp = std::min(p[0] * w.dx + p[2] * w.dz - w.off, 0.f), f = de / (de - dp), qe = e[2] * w.dx - e[0] * w.dz, qp = p[2] * w.dx - p[0] * w.dz, q = qe + f * (qp - qe), y = e[1] + f * (p[1] - e[1]);
+                        gone = q < w.s0 + m || q > w.s1 - m || y > w.top - m;
+                    }
+                    if (gone) nh |= 1u << j;
+                }
+                if (nh != nout[r]) { static int told = 0; if (told++ < 60) std::fprintf(stderr, "albw: room niches: %s room %zu: out %x -> %x, eye %.2f %.2f %.2f (picture %u)\n", s->area.c_str(), r, nout[r], nh, e[0], e[1], e[2], swap); nout[r] = nh; }
             }
     }
     if (!live) return n;
     RoomSet* s = room_set.load(std::memory_order_acquire);
     if (!s) return n;
     for (size_t r = 0; r < s->rooms.size() && r < 8; r++) {
-        const uint32_t h = hidden[r];
+        const uint64_t h = hidden[r] | static_cast<uint64_t>(nout[r]) << 32;
         if (!h) continue;
         for (RoomMesh& m : s->rooms[r].meshes) {
             const uint32_t len = static_cast<uint32_t>(m.verts.size());
