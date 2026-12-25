@@ -52,6 +52,17 @@ constexpr KeepRect kMoatRows[] = {
 // away: before the blue sky they are loose strips under the bridge on Death Mountain. The game's own model of Link's area is not touched
 struct CloudOut { int area; int mesh; };
 constexpr CloudOut kCloudOut[] = {{4, 23}, {4, 25}, {4, 26}};
+// EDGES1 (2026-12-25), PWR_ALBW_EAST_SLOPE (default on; =0: as before): the "east slope" row of FieldLight3 above keeps a cliff block (x 32..39, z -120..-103, up to y 26)
+// that stands on FieldLight4's own, lower land there (y 18..21). With Link in FieldLight4 the table view's head comes to stand right behind it and half the view is that
+// cliff; the game itself does not draw it then. So while Link is in FieldLight4 only the low ledges north of it are kept; from anywhere else it is as it was
+constexpr KeepRect kEastSlope4 = {3, 32, 56, -130, -121, 4, 50};
+bool IsEastSlope(const KeepRect& r) { return r.area == 3 && r.x0 == 32 && r.x1 == 56; }
+bool EastSlopeOn() {
+    static const bool v = [] { const char* e = std::getenv("PWR_ALBW_EAST_SLOPE"); const bool on = !(e && *e == '0');
+        std::fprintf(stderr, "albw: east slope: PWR_ALBW_EAST_SLOPE=%d (1: with Link in FieldLight4 our copy of FieldLight3 leaves out its cliff that stands on FieldLight4's land)\n", on ? 1 : 0); return on; }();
+    return v;
+}
+std::atomic<bool> link_in_4{false};   // (the frame hook sets it, the reading worker reads it)
 bool WestEndOn() {
     static const bool v = [] { const char* e = std::getenv("PWR_ALBW_WEST_END"); const bool on = !(e && *e == '0');
         std::fprintf(stderr, "albw: west end: PWR_ALBW_WEST_END=%d (1: the kept land at the mountain's west edge ends at z -68)\n", on ? 1 : 0); return on; }();

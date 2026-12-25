@@ -812,7 +812,7 @@ uint32_t UfFind(std::vector<uint32_t>& p, uint32_t x) { while (p[x] != x) x = p[
 #include "tree_fill_nb.inc"   // TREEFILL
 #include "wall_end.inc"       // WALLEND
 #include "keep_land.inc"      // GEOMFIX
-int CutToSquare(std::vector<uint8_t>& raw, const Area& a) {
+int CutToSquare(std::vector<uint8_t>& raw, const Area& a, bool in4) {   // (in4: EDGES1, Link in FieldLight4)
     BchFile bf;
     std::memset(&bf, 0, sizeof bf);
     if (bch_load(&bf, raw.data(), raw.size()) != 0) { std::fprintf(stderr, "albw: neighbours: %s: %s\n", a.model.c_str(), bf.error); bch_free(&bf); return -1; }
@@ -823,7 +823,7 @@ int CutToSquare(std::vector<uint8_t>& raw, const Area& a) {
     std::vector<const KeepRect*> rects;
     if (KeepLandOn()) {
         for (const KeepRect& r : kKeepLand)
-            if (r.area == AreaNumber(a)) rects.push_back(r.area == kWestEnd.area && r.x0 == kWestEnd.x0 && WestEndOn() ? &kWestEnd : &r);
+            if (r.area == AreaNumber(a)) rects.push_back(r.area == kWestEnd.area && r.x0 == kWestEnd.x0 && WestEndOn() ? &kWestEnd : in4 && IsEastSlope(r) ? &kEastSlope4 : &r);
         for (const KeepRect& r : kMoatRows)   // SPOTFIX
             if (r.area == AreaNumber(a) && MoatKeepOn()) rects.push_back(&r);
     }
@@ -1239,7 +1239,7 @@ std::shared_ptr<ObjData> MakeObjData(const Area& a, const std::vector<uint8_t>& 
     obj_cache[a.archive] = d;
     return d;
 }
-struct Prepared { std::vector<uint8_t> bch; int dropped = 0; double ms = 0; uint32_t trees = 0, trees_end = 0; int parts = 0; std::vector<int> counts; bool straight = false; };   // (trees: where their points are in it; parts: NATIVE2)
+struct Prepared { std::vector<uint8_t> bch; int dropped = 0; double ms = 0; uint32_t trees = 0, trees_end = 0; int parts = 0; std::vector<int> counts; bool straight = false, in4 = false; };   // (trees: where their points are in it; parts: NATIVE2)
 // NATIVE2 (PWR_ALBW_NATIVE_NB, default off; native_nb_game.inc, included before FrameHook)
 bool NnArea(const std::string& archive);
 std::vector<size_t> NnFindBoxes(const std::vector<uint8_t>& raw, const Area& a, int* indices, std::vector<int>* counts, int model = 0);
@@ -1261,6 +1261,7 @@ void FindTrees(Prepared& p) {
 Prepared ReadTerrain(const Area& a, bool force_uncut = false) {
     Prepared r;
     r.straight = StraightOn();   // STRAIGHT2: set before any way out, or a read that fails would count as stale and be asked for every frame
+    r.in4 = AreaNumber(a) == 3 && link_in_4;   // EDGES1
     const double t0 = Ms();
     // World/MapActor/<model>.bch from Archive/<area>.szs
     const std::vector<uint8_t> szs = RomFile("Archive/" + a.archive + ".szs");
@@ -1279,7 +1280,7 @@ Prepared ReadTerrain(const Area& a, bool force_uncut = false) {
     if (a.wood >= 0) {
         r.dropped = MakeWood(r.bch, a);
         if (r.dropped < 0) r.bch.clear();
-    } else r.dropped = (uncut || force_uncut) ? 0 : CutToSquare(r.bch, a);
+    } else r.dropped = (uncut || force_uncut) ? 0 : CutToSquare(r.bch, a, r.in4);
     if (!r.bch.empty() && a.wood < 0) MakeTwoSided(r.bch, a);   // GEOMFIX
     if (!r.bch.empty()) FindTrees(r);
     if (!r.bch.empty() && !nn_boxes.empty()) NnOpenBoxes(r.bch, nn_boxes);   // (NATIVE2: every part drawn, so all of it is recorded)
@@ -1733,6 +1734,7 @@ bool TakePrepared(int ai, Prepared& out) {
     if (!prep_started) { prep_started = true; std::thread(PrepWorker).detach(); }
     const auto it = prepared.find(ai);
     if (it != prepared.end() && it->second.straight != StraightOn()) prepared.erase(it);   // STRAIGHT2: read before the switch
+    else if (it != prepared.end() && it->second.in4 != (link_in_4 && ai < static_cast<int>(areas.size()) && AreaNumber(areas[ai]) == 3)) prepared.erase(it);   // EDGES1: read before Link crossed
     else if (it != prepared.end()) { out = std::move(it->second); prepared.erase(it); return true; }
     if (!prep_busy.count(ai)) { prep_busy.insert(ai); prep_queue.push_back(ai); prep_cv.notify_one(); }
     return false;
@@ -2972,6 +2974,10 @@ void FrameHook(CPU* c) {
         log_left = dbg > 0 ? 120 : 0; log_n = 0;
         if (dbg > 0) std::fprintf(stderr, "albw: neighbours: xing: area change at frame %u: the game's area is now %s%d (hold %u frames: %s)\n", frame_no, course ? "FieldDark" : "FieldLight", scene + 1,
                                   hold_frames, hold_frames && held_area >= 0 ? "on" : "off");
+    }
+    if (const bool in4 = course == 0 && scene == 3 && EastSlopeOn(); in4 != link_in_4) {   // EDGES1: our copy of FieldLight3 is another one while Link is in FieldLight4
+        link_in_4 = in4;
+        for (int i = 0; i < kSlots; i++) { const int ai = ReadSlot(i).area; if (ai >= 0 && ai < static_cast<int>(areas.size()) && AreaNumber(areas[ai]) == 3) SlotFree(at, i, "Link went in or out of FieldLight4"); }
     }
     CheckFrame(area_changed_now, lx, lz);
     if (frame_no % 60 == 0) BankLog("periodic");
