@@ -1751,6 +1751,8 @@ extern void albw_menu_ask_map(void), albw_menu_ask_close(const char *why), albw_
 extern void input_sticks(int *lx, int *ly, int *rx, int *ry);
 extern int albw_map_live(void), albw_map_pointer(float *x, float *y);   /* MAPPAD */
 extern void albw_map_key(unsigned bit, int down), albw_menu_ask_switch(int gear);
+extern int albw_menu_switching(void), albw_menu_switch_on(void);   /* MAPPAD2 */
+extern void albw_menu_ask_leave(int left), albw_menu_give_up(void);
 static unsigned map_key_bit(int button) {   /* albw/map_pad.inc's bits */
     switch (button) {
     case SDL_CONTROLLER_BUTTON_A: return 1;            case SDL_CONTROLLER_BUTTON_B: return 2;
@@ -1798,6 +1800,18 @@ static int menu_event(const SDL_Event *e) {
     }
     held |= bit;
     if (g_input_none || albw_overlay_visible() || albw_overlay_capturing() || albw_overlay_launcher_mode()) { view_at = -1; return 0; }
+    if (albw_menu_switching()) {   /* MAPPAD2: between two pages: no button goes on; B, Select or Start: to play instead */
+        if (button == SDL_CONTROLLER_BUTTON_B || button == SDL_CONTROLLER_BUTTON_BACK || button == SDL_CONTROLLER_BUTTON_START) albw_menu_give_up();
+        view_at = -1;
+        taken |= bit;
+        return 1;
+    }
+    if (trigger && (albw_menu_page() == 1 || albw_menu_page() == 2) && albw_menu_switch_on()) {   /* MAPPAD2: Items, Gear (RT is not the game's Select here, LT not the Gear touch) */
+        albw_menu_ask_leave(button == PAD_TRIGGER_LEFT);
+        view_at = -1;
+        taken |= bit;
+        return 1;
+    }
     if (albw_menu_page() == 3 && albw_map_live()) {   /* MAPPAD: the map is up and live: every button is ours */
         if (button == SDL_CONTROLLER_BUTTON_BACK) albw_menu_ask_close("Select");
         else if (button == SDL_CONTROLLER_BUTTON_START) albw_menu_ask_close("Start");

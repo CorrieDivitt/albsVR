@@ -20,7 +20,7 @@ enum { ActNone, ActHold, ActTapZoom, ActTapChoice, ActTapDismiss, ActDrag, ActDr
 struct Pad {
     int act, frame, from_zoom, choice, menu_sel, stick_dir;
     float tx, ty, fx, fy, saved_x, saved_y, scroll_x, scroll_y;
-    bool menu, waiting_pin, scrolling;
+    bool menu, waiting_pin, scrolling, plain;
     int zoom_tries;
     unsigned later;   // X or Y pressed while a touch was still running: done right after it (the last one counts)
     float pins[20][2];
@@ -173,7 +173,7 @@ void PadMove(uint32_t map, unsigned keys, float dt) {
     float px = g_px, py = g_py;
     float nx = px + vx * dt, ny = py - vy * dt;
     // (no scrolling while A holds: that touch drags, and the game has its own say then)
-    const bool zoomed = static_cast<int8_t>(rd8(map + 0x15Cu)) == 2 && g_pad.act == ActNone;
+    const bool zoomed = map && static_cast<int8_t>(rd8(map + 0x15Cu)) == 2 && g_pad.act == ActNone;
     bool scrolled = false;
     if (zoomed && vx < 0 && py <= 191.f && px >= 63.f && nx < 63.f && Scroll(map, 0, -vx * 1.6f * dt)) { nx = 63.f; scrolled = true; }
     if (zoomed && vx > 0 && py <= 191.f && nx > 227.f && Scroll(map, 0, -vx * 1.6f * dt)) { nx = 227.f; scrolled = true; }
@@ -189,6 +189,32 @@ void PadMove(uint32_t map, unsigned keys, float dt) {
     }
 }
 
+// A pressed with the pointer on the row under the map. With the bell (bit 0 of u8 lower screen +0x176: 13 in play, 12 without) the row has the bell first, and Gear begins at about x 57 and
+// ends at about 188 (read off the panel's picture); without it Gear is the left half. The bell's own page (the flights) isn't opened from here: its touch would hand the pad to a page we don't work
+void PadTab() {
+    const uint32_t ui = Ui();
+    const bool bell = Heap(ui) && (rd8(ui + 0x176u) & 1u) != 0;
+    if (bell && g_px < 57.f) { std::fprintf(stderr, "map: the bell is not rung from the panel (A on its tab does nothing)\n"); return; }
+    g_want_switch = g_px < (bell ? 188.f : 160.f) ? PageGear : PageItems;
+}
+
+// MAPPAD2: another map than the field's (a dungeon's floors: another class at lower screen +0x154): the pointer, A and the close buttons only; no zoom, pins or scroll
+void PadPlain(CPU* c, unsigned press, unsigned keys, float dt) {
+    if (!g_pad.plain) { g_pad.plain = true; std::fprintf(stderr, "map: not the field's map (a dungeon's): pointer, A and B only\n"); }
+    PadAct(g_pad.closing ? 0u : keys);
+    if (press & KeyB && !g_pad.closing) g_pad.closing = "B";
+    if (g_pad.closing) {   // (the touch is let go first)
+        if (g_pad.act == ActNone) CloseMap(c, g_pad.closing);
+        else { Lift(); g_pad.act = ActNone; }
+        return;
+    }
+    PadMove(0, keys, dt);
+    if (press & (KeyX | KeyY)) std::fprintf(stderr, "map: %s: not on this map\n", press & KeyX ? "zoom" : "pin");
+    if (g_pad.act != ActNone || !(press & KeyA)) return;
+    if (g_py >= 213.f) PadTab();
+    else { PadStart(ActHold); Touch(g_px, g_py); }
+}
+
 // each game frame while the map is up
 void PadFrame(CPU* c) {
     const double now = Now();
@@ -198,7 +224,7 @@ void PadFrame(CPU* c) {
     unsigned press = g_presses.exchange(0);
     const unsigned keys = g_keys.load();
     const uint32_t map = Map(), menu = PinMenu();
-    if (!map) { if (g_pad.closing) CloseMap(c, g_pad.closing); return; }
+    if (!map) { PadPlain(c, press, keys, dt); return; }
     static const char* const kChoice[4] = {"remove", "red", "blue", "yellow"};
     const int ms = MenuState(menu), zoom = static_cast<int8_t>(rd8(map + 0x15Cu));
 
@@ -287,7 +313,7 @@ void PadFrame(CPU* c) {
             Touch(22.f, 137.f);
         }
     } else if ((press & KeyA) && g_py >= 213.f) {   // on a tab (no touch of ours there: the same way as LT / RT)
-        g_want_switch = g_px < 160.f ? PageGear : PageItems;
+        PadTab();
     } else if (press & KeyA) {
         PadStart(ActHold);
         Touch(g_px, g_py);

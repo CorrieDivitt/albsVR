@@ -7,6 +7,8 @@
 //   *(*0x70B728 + 0x44) = the running event. Area: u8 *0x709DF8 + 0x18 (course), u32 + 0x1C (area); 0x4EF004 ends a transition.
 //   PWR_ALBW_VR_MAP_LIVE (default on; 0: the paused picture only, as before): the game's own map goes on while the freeze holds the world, all by gamepad (map_pad.inc).
 //   PWR_ALBW_VR_MAP_LIVE_LOG=1 (a test): the map's fields four times a second.
+//   PWR_ALBW_VR_MENU_SWITCH (default on; 0: LT / RT in Items and Gear as before): in Items RT = the map, LT = Gear; in Gear LT = the map, RT = Items (the button that opens a page leaves
+//   it for the map, the other goes to the other page). The page is closed the game's own way (B, given to the game by us), then the map is opened or the tab touched. No pad button reaches the game meanwhile.
 // Everything that changes the game runs on the game's thread (the hook at 0x14B610, which also runs during a freeze); input only leaves requests.
 //   PWR_ALBW_VR_MENU_PLACE=<distance m>,<width m>,<bottom edge, degrees above eye level>   default 1.11,1.0,-30.9 (the owner's, run 58)
 //   PWR_ALBW_VR_MENU_MOVE=0: while a page is open the right stick doesn't move the panel (default: up / down = higher / lower, right / left = nearer / further; kept for the session)
@@ -51,6 +53,13 @@ std::atomic<int> g_tap_x{112};
 int g_then, g_switch_frames;
 bool g_switch_tapped;
 double g_switch_at;
+// MAPPAD2: from Items or Gear onwards (LT / RT): the page is closed by the game's own B first
+std::atomic<int> g_want_leave{0};         // 1 + (LT) asked for
+std::atomic<bool> g_press_b{false};       // the B made here (input.c)
+std::atomic<bool> g_give_up{false};       // B / Select / Start while switching: to play
+bool g_leaving, g_switch_menu = true;
+int g_leave_frames, g_closed_frames;
+double g_tapped_at;
 std::atomic<const char*> g_close_why{nullptr};
 std::atomic<bool> g_frozen{false};        // our freeze is on (or being set)
 std::atomic<double> g_tap_until{0}, g_shown{0};
@@ -167,6 +176,72 @@ void MapLog() {
 void CloseMap(CPU* c, const char* why);
 #include "map_pad.inc"
 
+bool OpenMap(CPU* c, uint32_t ui, double now, const char* how) {
+    g_mgr = Ptr(kFreezeMgr); g_ui = ui; g_opened = now; g_then = 0;
+    g_frozen.store(true);   // (before the call: a quick save in between is refused)
+    albw_game_freeze(c, 1);
+    if (Kind(g_mgr) != 1) { g_frozen.store(false); std::fprintf(stderr, "menu: map refused: the freeze did not take (kind %d)\n", Kind(g_mgr)); return false; }
+    MapLive(true);
+    if (g_live) PadReset();
+    Publish(PageMap);
+    std::fprintf(stderr, "menu: map opened (%s), the game is paused (freeze kind 1)\n", how);
+    return true;
+}
+
+// MAPPAD2: a switch is over (arrived, or given up): what is still held stays hidden from the game until it comes up
+void SwitchEnd(int page) {
+    g_switching = false; g_leaving = false; g_then = 0;
+    g_press_b = false; g_give_up = false;
+    g_closes.fetch_add(1);
+    Publish(page);
+}
+
+// MAPPAD / MAPPAD2: each game frame between one page and the next
+void Switching(CPU* c, uint32_t ui, int page, double now) {
+    g_switch_frames++;
+    if (g_give_up.exchange(false) && g_then) { g_then = 0; std::fprintf(stderr, "menu: the switch is given up (B, Select or Start): back to play\n"); }
+    const char* const to = g_then == PageGear ? "Gear" : g_then == PageItems ? "Items" : g_then == PageMap ? "the map" : "play";
+    const bool open = page == 3 || page == 4;
+    if (g_leaving) {   // the game's page is still up: B, again if it was not taken (a page still opening)
+        if (open) {
+            g_press_b = g_leave_frames++ % 24 < 6;
+            if (now - g_switch_at > 1.5) { std::fprintf(stderr, "menu: switch to %s refused: the page did not close\n", to); SwitchEnd(page == 4 ? PageItems : PageGear); }
+            return;
+        }
+        g_press_b = false; g_leaving = false; g_closed_frames = 0; g_switch_at = now;
+        std::fprintf(stderr, "menu: the page closed %d frames after the press, on to %s\n", g_switch_frames, to);
+    }
+    if (open) {
+        if (!g_then) { g_leaving = true; g_leave_frames = 0; g_switch_at = now; return; }   // (given up after the tab was touched: close it again)
+        std::fprintf(stderr, "menu: the %s page opened %d frames (%.0f ms) after the last one closed\n", page == 4 ? "Items" : "Gear", g_switch_frames, (now - g_switch_at) * 1000.0);
+        SwitchEnd(page == 4 ? PageItems : PageGear);
+        return;
+    }
+    if (!g_then) {
+        if (!g_switch_tapped || now - g_switch_at > 0.7) SwitchEnd(PageNone);
+        return;
+    }
+    const char* why = Refusal(false);
+    // (live_pause.cpp has to see the freeze gone once. The paused picture (not live) also waits for the Gear / Items row to be back: frozen at once it would keep the half-closed page)
+    if (++g_closed_frames < (!g_live && g_then == PageMap ? 40 : 4) && !why) why = "the last page is only just closed";
+    if (g_then == PageMap) {
+        if (!why) {
+            std::fprintf(stderr, "menu: back to the map, %d frames after the press\n", g_switch_frames);
+            SwitchEnd(OpenMap(c, ui, now, "from the game's page") ? PageMap : PageNone);
+            return;
+        }
+    } else if (!why && (!g_switch_tapped || now - g_tapped_at > 0.2)) {   // (a tab just after a page's closing is not always taken: touched again)
+        g_tapped_at = now;
+        g_tap_x = g_then == PageGear ? 112 : 240;
+        g_tap_until.store(now + 0.12);
+        g_switch_tapped = true;
+    }
+    if (now - g_switch_at > 1.5) {
+        std::fprintf(stderr, "menu: switch to %s refused: %s\n", to, g_switch_tapped ? "the game did not open it" : why ? why : "not possible here");
+        SwitchEnd(PageNone);
+    }
+}
+
 void CloseMap(CPU* c, const char* why) {
     if (g_page.load() != PageMap) return;
     if (g_live) {
@@ -190,6 +265,7 @@ void CloseMap(CPU* c, const char* why) {
     g_frozen.store(false);
     if (g_then) {
         g_switching = true; g_switch_tapped = false; g_switch_frames = 0; g_switch_at = Now();
+        g_leaving = false; g_give_up = false; g_closed_frames = 3;
         return;
     }
     Publish(PageNone);
@@ -204,6 +280,7 @@ void Frame(CPU* c) {
         g_area = 0xFFFFFFFFu; g_area_running = false;
         g_want_map = 0; g_want_gear = 0; g_kept_n = 0;
         g_switching = false; g_then = 0;
+        g_leaving = false; g_press_b = false; g_want_leave = 0; g_give_up = false;
         PadReset();
     }
     const uint32_t st = Ptr(kStage);
@@ -219,27 +296,14 @@ void Frame(CPU* c) {
     const uint32_t ui = Ui();
     const int page = ui ? rd8(ui + 0x78u) : 0;
 
-    const int want_switch = g_want_switch.exchange(0);
-    if (g_page.load() == PageMap && g_switching) {
-        g_switch_frames++;
-        const char* const to = g_then == PageGear ? "Gear" : "Items";
-        if (page == 3 || page == 4) {
-            std::fprintf(stderr, "map: the %s page opened %d frames (%.0f ms) after the freeze was released\n", to, g_switch_frames, (now - g_switch_at) * 1000.0);
-            g_switching = false; g_then = 0;
-            Publish(page == 4 ? PageItems : PageGear);
-            return;
-        }
-        const char* why = g_switch_tapped ? nullptr : Refusal(false);
-        if (!g_switch_tapped && !why) {
-            g_tap_x = g_then == PageGear ? 112 : 240;
-            g_tap_until.store(now + 0.12);
-            g_switch_tapped = true;
-        }
-        if (now - g_switch_at > 1.5) {
-            std::fprintf(stderr, "map: %s refused: %s\n", to, why ? why : "the game did not open it");
-            g_switching = false; g_then = 0;
-            Publish(PageNone);
-        }
+    const int want_switch = g_want_switch.exchange(0), want_leave = g_want_leave.exchange(0);
+    if (g_switching) { Switching(c, ui, page, now); return; }
+    if (want_leave && (page == 3 || page == 4)) {   // MAPPAD2: LT / RT on the game's page
+        const bool left = want_leave == 2;
+        g_then = page == 4 ? (left ? PageGear : PageMap) : (left ? PageMap : PageItems);   // (page 4 Items, 3 Gear)
+        Publish(page == 4 ? PageItems : PageGear);
+        g_switching = true; g_leaving = true; g_give_up = false; g_switch_tapped = false; g_switch_frames = g_leave_frames = 0; g_switch_at = now;
+        std::fprintf(stderr, "menu: %s in %s: on to %s\n", left ? "LT" : "RT", page == 4 ? "Items" : "Gear", g_then == PageMap ? "the map" : g_then == PageGear ? "Gear" : "Items");
         return;
     }
     if (g_page.load() == PageMap) {
@@ -274,16 +338,7 @@ void Frame(CPU* c) {
     }
     if (want_map) {
         if (const char* why = Refusal(false)) std::fprintf(stderr, "menu: map refused: %s\n", why);
-        else {
-            g_mgr = Ptr(kFreezeMgr); g_ui = ui; g_opened = now; g_then = 0;
-            g_frozen.store(true);   // (before the call: a quick save in between is refused)
-            albw_game_freeze(c, 1);
-            if (Kind(g_mgr) != 1) { g_frozen.store(false); std::fprintf(stderr, "menu: map refused: the freeze did not take (kind %d)\n", Kind(g_mgr)); return; }
-            MapLive(true);
-            if (g_live) PadReset();
-            Publish(PageMap);
-            std::fprintf(stderr, "menu: map opened (Select tap), the game is paused (freeze kind 1)\n");
-        }
+        else OpenMap(c, ui, now, "Select tap");
     }
 }
 }  // namespace
@@ -307,6 +362,11 @@ extern "C" int albw_menu_tap(int* x, int* y) {
 extern "C" int albw_map_live(void) { return g_live ? 1 : 0; }
 extern "C" void albw_menu_ask_switch(int gear) { if (g_page.load() == PageMap) g_want_switch = gear ? PageGear : PageItems; }
 extern "C" int albw_menu_switching(void) { return g_switching.load() ? 1 : 0; }
+// MAPPAD2: video.c asks (LT / RT on the game's page; B / Select / Start during a switch), input.c gives the game the B made here
+extern "C" int albw_menu_switch_on(void) { return g_switch_menu ? 1 : 0; }
+extern "C" void albw_menu_ask_leave(int left) { g_want_leave = left ? 2 : 1; }
+extern "C" void albw_menu_give_up(void) { g_give_up = true; }
+extern "C" int albw_menu_press_b(void) { return g_press_b.load() ? 1 : 0; }
 extern "C" void albw_map_key(unsigned bit, int down) {
     if (down) { g_keys.fetch_or(bit); g_presses.fetch_or(bit); }
     else g_keys.fetch_and(~bit);
@@ -329,6 +389,7 @@ extern "C" void albw_menu_state_loaded(void) {
     if (g_page.load() == PageMap) { g_closes.fetch_add(1); std::fprintf(stderr, "menu: map closed (a state was loaded): our freeze forgotten, nothing written to the game\n"); }
     g_frozen.store(false);
     g_switching = false;
+    g_press_b = false;
     g_page.store(PageNone);
     g_close_why.store(nullptr);
     g_loaded.fetch_add(1);
@@ -384,12 +445,15 @@ extern "C" void albw_menu_install(void) {
     { const char* e = std::getenv("PWR_ALBW_VR_MAP_LIVE"); g_live = !(e && *e == '0'); }
     std::fprintf(stderr, g_live ? "map live: on, the map by gamepad (PWR_ALBW_VR_MAP_LIVE=0: off)\n" : "map live: off (PWR_ALBW_VR_MAP_LIVE=0): the map is a paused picture\n");
     if (const char* e = std::getenv("PWR_ALBW_VR_MAP_LIVE_LOG"); e && *e == '1') g_live_log = true;
+    { const char* e = std::getenv("PWR_ALBW_VR_MENU_SWITCH"); g_switch_menu = !(e && *e == '0'); }
     if (const char* e = std::getenv("PWR_ALBW_VR_MENU_TEST_FAIL"); e && *e) g_fail_at = std::atof(e);
     if (rd32(kFreeze) != 0xE92D4070u || !rt_add_call_hook(kFrame, Frame)) {
         std::fprintf(stderr, "menu: the map is NOT available (not the code expected, or no hook left)\n");
         g_live = false;
+        g_switch_menu = false;
         return;
     }
+    std::fprintf(stderr, g_switch_menu ? "menu: LT / RT in Items and Gear lead to the map and the other page (PWR_ALBW_VR_MENU_SWITCH=0: off)\n" : "menu: LT / RT in Items and Gear as before (PWR_ALBW_VR_MENU_SWITCH=0)\n");
     rt_add_call_hook(kAreaEnd, [](CPU*) { g_area_running = false; });
     std::fprintf(stderr, "menu: on (PWR_ALBW_VR_MENU=0: off): RT items, LT gear, Select tap the map\n");
 }

@@ -485,6 +485,7 @@ void input_update(void) {
     if (map_up) { btn = 0; cx = cy = 0; }
     if (td) btn |= B_TOUCH;
     { extern void albw_menu_hold(uint32_t *b); albw_menu_hold(&btn); }   /* MENUPANEL1: buttons held when the map closed stay hidden until released */
+    { extern int albw_menu_press_b(void); if (albw_menu_press_b()) btn |= B_B; }   /* MAPPAD2: LT / RT on Items or Gear: the page is closed by B */
     uint64_t now = k_ticks();
     /* pad ring */
     uint32_t idx = (rd32(base + 0x10) + 1) & 7;
