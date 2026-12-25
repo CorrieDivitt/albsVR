@@ -12,6 +12,7 @@
 #include <SDL.h>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +27,16 @@ extern "C" {
 int albw_overlay_visible(void);   // overlay_host.cpp
 unsigned albw_state_loads(void);  // state.c: the save states loaded so far
 uint32_t k_region_state(uint32_t addr);   // kernel.c
+int vr_xr_world(void);            // vr_xr.c (MERGEFX)
+int vr_xr_fake(void);
+int vr_xr_focus(void);
+int albw_menu_page(void);         // menu_panel.cpp
+int albw_frame_play(void);        // screen.cpp
+int albw_touch_dimmed(void);
+int albw_vr_scene_view(void);     // vr_camera.cpp
+int albw_vr_link_painted(void);
+int input_move_held(void);        // input.c
+double albw_test_clock(double t0);
 }
 
 namespace {
@@ -73,6 +84,7 @@ void Init() {
     rumble_set_level(level.load());
     rumble_hooks_set_low_hp(heartbeat.load());
 }
+#include "merge_rumble.inc"   // MERGEFX: wall merging on the pad, in VR (PWR_ALBW_MERGE_RUMBLE)
 }  // namespace
 
 extern "C" int albw_rumble_level(void) { return level.load(); }
@@ -106,20 +118,30 @@ extern "C" void albw_rumble_frame(void) {
         loads = albw_state_loads();
         rumble_hard_stop(true);
         rumble_hooks_reset();
+        MergeFeelStop("a quick load", false);
+        MergeMotorLog();
     }
     static bool paused = false;
     static const bool trace = std::getenv("ALBW_RUMBLE_TRACE") != nullptr;   // (a test: the cues logged, a pad or not, in front or not)
-    const bool pause = !trace && (albw_overlay_visible() || SDL_GetKeyboardFocus() == nullptr);   // the settings, or another window in front
+    const int headset = MergeHeadset();   // MERGEFX: -1 as before
+    const char* why = headset >= 0 ? MergeStopReason(headset) : albw_overlay_visible() ? "the settings are open" : SDL_GetKeyboardFocus() == nullptr ? "another window is in front" : nullptr;
+    const bool pause = !trace && why;   // as before: the settings, or another window in front
     if (pause != paused) {
+        if (pause) MergeFeelStop(why);
+        if (MergeRumbleLog()) std::fprintf(stderr, "merge rumble: %.2f vibration %s%s%s (desktop window %s focus)\n", albw_test_clock(0.0), pause ? "stopped: " : "runs again", pause ? why : "", "",
+                                           SDL_GetKeyboardFocus() ? "has" : "without");
         paused = pause;
         rumble_set_paused(pause);
         if (!pause) dt = 16.6667f;
     }
-    if (!rumble_is_active_target() && !trace) {
+    const bool unfelt = MergeRumbleLog() && !pause && rumble_get_master() > 0.f;   // (the test's log: a pad with no motors will do)
+    if (!rumble_is_active_target() && !trace && !unfelt) {
         sfx_on = false;
         { std::lock_guard<std::mutex> g(sfx_lock); sfx.clear(); }
         rumble_hooks_reset();
+        MergeFeelStop(pause ? why : "no rumble pad, or vibration off");
         rumble_tick(dt);
+        MergeMotorLog();
         return;
     }
     sfx_on = true;
@@ -129,7 +151,18 @@ extern "C" void albw_rumble_frame(void) {
         for (const auto& s : got) rumble_hooks_sfx_name(s.c_str());
     }
     rumble_hooks_tick(dt);
+    if (headset >= 0) MergeFeelTick();
     rumble_tick(dt);
+    MergeMotorLog();
+}
+
+// main.c, at closing (MERGEFX): the motors off
+extern "C" void albw_rumble_stop(void) {
+    if (!inited) return;
+    MergeFeelStop("closing");
+    rumble_hard_stop(true);
+    MergeMotorLog();
+    if (MergeRumbleLog()) std::fprintf(stderr, "merge rumble: closing: motors stopped\n");
 }
 
 // screen.cpp (at the start): the sound hook, where the game's code is as albw-native knows it

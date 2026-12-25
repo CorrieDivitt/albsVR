@@ -409,7 +409,7 @@ uint32_t rumble_play(const RumblePreset *p, float gain) {
 }
 
 uint32_t rumble_play_cue(RumbleCue c, float gain) {
-    { static int tr = -1; if (tr < 0) tr = getenv("ALBW_RUMBLE_TRACE") != NULL;   /* (aLinkBetweenScreens: a test, each cue) */
+    { static int tr = -1; if (tr < 0) tr = getenv("ALBW_RUMBLE_TRACE") != NULL || getenv("PWR_ALBW_MERGE_RUMBLE_LOG") != NULL;   /* (aLinkBetweenScreens: a test, each cue) */
       if (tr) fprintf(stderr, "rumble: cue %d gain %.2f\n", (int)c, gain); } return rumble_play(rumble_preset(c), gain); }
 
 void rumble_stop(uint32_t handle) {

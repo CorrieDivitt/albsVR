@@ -1351,6 +1351,7 @@ int main(int argc, char **argv) {
     { extern void albw_state_finish(void); albw_state_finish(); }     /* a quick save still being written lands first */
     { extern void pica_vk_saves_wait(void); pica_vk_saves_wait(); }   /* a shader cache save under way lands first */
     if (vk_diag_lost_where()) gpu_lost_end(how, 1);   /* (no shutdown: the driver may never let go of it) */
+    { extern void albw_rumble_stop(void); albw_rumble_stop(); }   /* no motor left running (albw/rumble_glue.cpp) */
     video_shutdown();
     albw_discord_stop();   /* the Discord presence cleared */
     { extern void albw_coop_stop(void); albw_coop_stop(); }   /* out of the co-op room, its connections closed */

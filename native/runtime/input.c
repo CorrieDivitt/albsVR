@@ -339,6 +339,8 @@ void input_pad_release(void) {
 }
 
 void input_pad_stick(int x, int y) { pthread_mutex_lock(&I); pad_x = x; pad_y = y; pthread_mutex_unlock(&I); }
+/* MERGEFX (albw/rumble_glue.cpp): the player pushes left or right: the pad's stick more than half way, or the circle pad's keys */
+int input_move_held(void) { pthread_mutex_lock(&I); const int v = abs(pad_x) > 16000 || (stick_r || pad_cr) != (stick_l || pad_cl); pthread_mutex_unlock(&I); return v; }
 /* the pad's sticks as they are (-32768..32767, up +): albw/screen.cpp's pointer */
 void input_sticks(int *lx, int *ly, int *rx, int *ry) { *lx = pad_x; *ly = pad_y; *rx = rs_x; *ry = rs_y; }
 

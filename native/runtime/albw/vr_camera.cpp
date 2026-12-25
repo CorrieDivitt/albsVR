@@ -1029,6 +1029,7 @@ extern "C" int albw_vr_fpv_toggle(void) {
 extern "C" int albw_vr_fpv_rstick(void) { return g_fpv_rstick.load() && g_fpv_on.load() && !g_fpv_susp.load() && albw_play_sticks(); }   // input.c: 1 = the right stick is not the game's
 extern "C" float albw_vr_fpv_stick(void) { return g_fpv_on.load() && !g_fpv_susp.load() && albw_play_sticks() ? g_fpv_stick.load() : 0.f; }   // input.c: turn the left stick by this
 extern "C" int albw_vr_zoom_take(void) { return albw_menu_page() ? 0 : g_zoom_take.load(std::memory_order_relaxed); }   // input.c (ZOOMLIVE)
+extern "C" int albw_vr_link_painted(void) { const u32 l = FpvLink(); return l && FpvPainted(l) ? 1 : 0; }   // MERGEFX: rumble_glue.cpp
 extern "C" int albw_vr_scene_view(void) { return g_scene_now.load(std::memory_order_relaxed) ? 1 : 0; }   // menu_panel.cpp
 extern "C" int albw_vr_stick_tilt_consume(void) { return g_tilt_consume.load(std::memory_order_relaxed); }   // input.c: 1 = the right stick's up/down is not the game's
 extern "C" int albw_vr2_slider_owned(void) { return g_slider_owned ? 1 : 0; }   // gsp.c: leave the 3D slider word alone

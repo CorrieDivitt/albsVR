@@ -11,6 +11,7 @@ int vr_xr_stage(void);     /* PWR_ALBW_VR: 0, 1 (quads), 2 (projection layer, fi
 int vr_xr_live(void);      /* PWR_ALBW_VR=3: every game frame is drawn for a recent head pose and its layer is submitted with that pose (the made-up head of PWR_ALBW_VR_FAKEPOSE=1 without OpenXR) */
 int vr_xr_fake(void);      /* PWR_ALBW_VR_FAKEPOSE=1: stage 2's maths with a made-up head pose, no OpenXR */
 int vr_xr_world(void);     /* the VR presentation is forced (3DS view, game stereo on): enabled or fake */
+int vr_xr_focus(void);     /* the OpenXR session: -1 none (never made, or closed), 0 without the focus, 1 focused (MERGEFX) */
 
 /* Stage 2a: the head pose and fields of view the game is drawn for and the layer is submitted with. Fixed once (the first valid
    xrLocateViews after the session has focus, or the made-up pose of PWR_ALBW_VR_FAKEPOSE) and never changed afterwards. Tracking space = the

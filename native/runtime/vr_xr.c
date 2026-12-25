@@ -113,6 +113,8 @@ int vr_xr_fake(void) {
 static int fake_base(void) { static int v = -1; if (v < 0) { const char *e = getenv("PWR_ALBW_VR_FAKEPOSE"); v = e && !strcmp(e, "base"); } return v; }
 /* PWR_ALBW_VR_FAKEPOSE=1 never opens OpenXR (the flat check without a headset), whatever PWR_ALBW_VR says */
 int vr_xr_enabled(void) { return vr_xr_stage() >= 1 && !vr_xr_fake(); }
+static volatile int g_focus_state = -1;
+int vr_xr_focus(void) { return g_focus_state; }
 int vr_xr_world(void) { return vr_xr_stage() >= 1 || vr_xr_fake() || fake_base(); }   /* the VR presentation is forced (3DS view, the game's stereo on) */
 
 /* ---------------- the fixed head pose and the fields of view the game is drawn for (stage 2a) ---------------- */
@@ -1219,6 +1221,7 @@ static void *xr_thread(void *arg) {
                 const XrEventDataSessionStateChanged *c = (const XrEventDataSessionStateChanged *)&ev;
                 vlog("session state -> %s (%d)", state_name((int)c->state), (int)c->state);
                 if (c->state == XR_SESSION_STATE_FOCUSED && !focused) { focused = 1; focus_t = now_s(); }
+                g_focus_state = c->state == XR_SESSION_STATE_EXITING || c->state == XR_SESSION_STATE_LOSS_PENDING ? -1 : c->state == XR_SESSION_STATE_FOCUSED;
                 if (c->state == XR_SESSION_STATE_READY) {
                     XrSessionBeginInfo bi = { XR_TYPE_SESSION_BEGIN_INFO }; bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                     xq_lock(); XrResult r = xrBeginSession(g_sess, &bi); xq_unlock();
