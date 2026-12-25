@@ -5,12 +5,15 @@
 //   ui = *(*0x7142C8 + 0x80), vtable 0x6F1690; u8 ui+0x78 = the page (0 map / walking, 3 Gear, 4 Items), u8 ui+0x9C its step.
 //   freeze manager *0x712468, s8 +0x22 = the freeze's KIND (0 none): we freeze only from 0 and release only our own.
 //   *(*0x70B728 + 0x44) = the running event. Area: u8 *0x709DF8 + 0x18 (course), u32 + 0x1C (area); 0x4EF004 ends a transition.
+//   PWR_ALBW_VR_MAP_LIVE (default on; 0: the paused picture only, as before): the game's own map goes on while the freeze holds the world, all by gamepad (map_pad.inc).
+//   PWR_ALBW_VR_MAP_LIVE_LOG=1 (a test): the map's fields four times a second.
 // Everything that changes the game runs on the game's thread (the hook at 0x14B610, which also runs during a freeze); input only leaves requests.
 //   PWR_ALBW_VR_MENU_PLACE=<distance m>,<width m>,<bottom edge, degrees above eye level>   default 1.11,1.0,-30.9 (the owner's, run 58)
 //   PWR_ALBW_VR_MENU_MOVE=0: while a page is open the right stick doesn't move the panel (default: up / down = higher / lower, right / left = nearer / further; kept for the session)
 //   PWR_ALBW_VR_MENU_TEST_FAIL=<s>   (a test) the panel "fails" at that time of the test clock
 #include "albw.h"
 #include "cpu.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -41,6 +44,13 @@ const char* const kName[] = {"none", "items", "gear", "map"};
 
 std::atomic<int> g_page{PageNone};
 std::atomic<int> g_want_map{0}, g_want_gear{0};
+// MAPPAD: from the map to the game's Gear or Items page (LT / RT, or A on a tab): the map is closed, then the tab is touched. The page stays "map" meanwhile: the panel stays, no button reaches the game
+std::atomic<int> g_want_switch{0};        // PageGear / PageItems asked for
+std::atomic<bool> g_switching{false};     // the freeze is released, the game's page not open yet
+std::atomic<int> g_tap_x{112};
+int g_then, g_switch_frames;
+bool g_switch_tapped;
+double g_switch_at;
 std::atomic<const char*> g_close_why{nullptr};
 std::atomic<bool> g_frozen{false};        // our freeze is on (or being set)
 std::atomic<double> g_tap_until{0}, g_shown{0};
@@ -86,23 +96,115 @@ void Publish(int page) {
     input_pad_recount();   // held D-pad: the zoom's or the game's
 }
 
+// MAPLIVE1: the map itself goes on (zoom, scroll, pins, pin menu) while our freeze holds the game.
+// The game's two gates (USA, read off code.bin), both by the freeze kind (manager +0x22):
+//   input: 0x19ADE8(*0x7124F0, channel) clears channels 0 and 1 while the kind isn't 0; channel 3 always gets the pad and the touch. A page reads the channel in its u8 +0x70.
+//   step:  0x12E878 steps a page of the list only with kind 0 or bit 0x40 of its +0x18.
+// The game's own Items page passes them with +0x18 |= 0x40, +0x70 = 3 (0x43CFFC) and gives both back at its closing (0x43CFA8). The same is done here, for the lower screen, the pin's
+// menu (scene +0xA0) and the three dragged pins (scene +0xA4..), which are pages of their own; what they had before is kept and put back.
+// The pages the zoom opens (scene +0x90..+0x9C the edge arrows, +0xB0..+0xD4) only get the step: zoomed in, the map takes the zoom button only once +0xB0 has finished opening (0x58D8C8, asked at 0x44B758).
+struct Kept { uint32_t at; uint8_t channel; bool flag; } g_kept[19];
+int g_kept_n;
+bool g_live, g_live_log;
+
+void MapLive(bool on) {
+    if (!g_live) return;
+    if (!on) {
+        for (int i = 0; i < g_kept_n; i++) {
+            const Kept& k = g_kept[i];
+            if (!Heap(k.at)) continue;
+            if (!k.flag) wr32(k.at + 0x18u, rd32(k.at + 0x18u) & ~0x40u);
+            if (k.channel != 3 && rd8(k.at + 0x70u) == 3) wr8(k.at + 0x70u, k.channel);
+        }
+        g_kept_n = 0;
+        return;
+    }
+    const uint32_t scene = Ptr(kScene);
+    g_kept_n = 0;
+    for (uint32_t o = 0x8Cu; o <= 0xD4u; o += 4) {   // (0x8C stands for the lower screen itself, +0x80)
+        const uint32_t a = o == 0x8Cu ? g_ui : Ptr(scene + o);
+        if (!Heap(a)) continue;
+        const bool input = o == 0x8Cu || (o >= 0xA0u && o <= 0xACu);
+        g_kept[g_kept_n++] = {a, static_cast<uint8_t>(rd8(a + 0x70u)), (rd32(a + 0x18u) & 0x40u) != 0};
+        if (g_live_log) std::fprintf(stderr, "map live: scene +%x page %08x (table %08x) channel %u%s, flags %x\n", o, a, rd32(a), rd8(a + 0x70u), input ? " -> 3" : "", rd32(a + 0x18u));
+        wr32(a + 0x18u, rd32(a + 0x18u) | 0x40u);
+        if (input) wr8(a + 0x70u, 3);
+    }
+    std::fprintf(stderr, "map live: %d pages go on during the freeze\n", g_kept_n);
+}
+
+float F(uint32_t at) { const uint32_t w = rd32(at); float v; std::memcpy(&v, &w, 4); return v; }
+extern std::atomic<float> g_px, g_py;
+void MapLog() {
+    static double next;
+    const double t = albw_test_clock(0);
+    if (!g_live_log || t < next) return;
+    next = t + 0.25;
+    const uint32_t scene = Ptr(kScene), ui = Ui(), m = Heap(ui) ? Ptr(ui + 0x154u) : 0, touch = Ptr(0x0070B850u);
+    if (!Heap(m) || !Heap(touch)) return;
+    const uint32_t n = rd32(touch + 0x18u), top = n && n < 64 ? Ptr(Ptr(touch + 0x20u) + 4 * (n - 1)) : 0;
+    std::fprintf(stderr, "map log: pointer %.1f %.1f\n", g_px.load(), g_py.load());
+    std::fprintf(stderr, "map log: t %.2f kind %d page %u step %u | map %08x state %d (was %d) pins left %d scroll %.1f %.1f target %.1f %.1f | touch pages %u top %08x ch %u | pin menu %u %u drag", t, Kind(Ptr(kFreezeMgr)),
+                 rd8(ui + 0x78u), rd8(ui + 0x9Cu), m, static_cast<int8_t>(rd8(m + 0x15Cu)), static_cast<int8_t>(rd8(m + 0x15Du)), static_cast<int8_t>(rd8(m + 0x208u)), F(m + 0x248u), F(m + 0x24Cu), F(m + 0x250u), F(m + 0x254u),
+                 n, top, Heap(top) ? rd8(top + 0x70u) : 99, rd8(Ptr(scene + 0xA0u) + 0x0Du), rd8(Ptr(scene + 0xA0u) + 0x0Eu));
+    for (int i = 0; i < 3; i++) std::fprintf(stderr, " %d", static_cast<int8_t>(rd8(Ptr(scene + 0xA4u + 4 * i) + 0xB4u)));
+    std::fprintf(stderr, " | arrows"); for (int i = 0; i < 4; i++) std::fprintf(stderr, " %u%u", rd8(Ptr(m + 0x188u + 4 * i) + 0x0Du), rd8(Ptr(m + 0x188u + 4 * i) + 0x0Eu));
+    if (const uint32_t z = Ptr(scene + 0xB0u); Heap(z)) std::fprintf(stderr, " b0 %u%u", rd8(z + 0x0Du), rd8(z + 0x0Eu));
+    const uint32_t b = Ptr(m + 0x20Cu), ba = Heap(b) ? Ptr(b + 0x14u) : 0;
+    if (Heap(ba)) std::fprintf(stderr, " | zoom button on %u hold %u done %u area %08x %04x | touch at %.0f %.0f", rd8(b + 0x5Du), rd8(b + 0x5Eu), rd8(b + 0x5Fu), rd32(ba + 4), rd16(ba + 0x16u), F(touch + 0x10u), F(touch + 0x14u));
+    const uint32_t count = rd32(m + 0x1ACu), list = Ptr(m + 0x1B4u);
+    for (uint32_t i = 0; i < count && i < 20 && Heap(list); i++) {
+        const uint32_t p = Ptr(list + 4 * i);
+        if (Heap(p) && rd8(p + 0x6Cu)) std::fprintf(stderr, " | pin %u state %u at %.1f %.1f colour %u", i, rd8(p + 0x6Cu), F(p + 0x90u), F(p + 0x94u), rd8(p + 0x98u));
+    }
+    for (uint32_t i = 0; i < 40; i++) {
+        const uint32_t p = scene + 0x136u + 6 * i;
+        if (rd16(p + 4) & 0xFFu) std::fprintf(stderr, " | stored %u: %d %d %u", i, static_cast<int16_t>(rd16(p)), static_cast<int16_t>(rd16(p + 2)), rd16(p + 4) & 0xFFu);
+    }
+    std::fputc('\n', stderr);
+}
+
+void CloseMap(CPU* c, const char* why);
+#include "map_pad.inc"
+
 void CloseMap(CPU* c, const char* why) {
     if (g_page.load() != PageMap) return;
+    if (g_live) {
+        std::fprintf(stderr, "map: longest frame gap while it was up %.0f ms\n", g_pad.gap * 1000.0);
+        PadReset();
+    }
     const uint32_t mgr = Ptr(kFreezeMgr);
     g_closes.fetch_add(1);   // (before the game runs again)
+    if (g_live && g_ui && Ui() == g_ui && rd8(g_ui + 0x78u) != 0) {   // MAPLIVE1: the game's own page was opened from the live map: the freeze and the page's channel are its own from here
+        g_kept[0].at = 0;
+        MapLive(false);
+        g_then = 0;
+        std::fprintf(stderr, "menu: map closed: the game's own page %u takes over (freeze kind %d)\n", rd8(g_ui + 0x78u), Kind(mgr));
+        g_frozen.store(false);
+        Publish(PageNone);
+        return;
+    }
+    MapLive(false);
     if (g_frozen.load() && mgr == g_mgr && Kind(mgr) == 1) { albw_game_freeze(c, 0); std::fprintf(stderr, "menu: map closed (%s), the game goes on (freeze kind %d)\n", why, Kind(mgr)); }
-    else std::fprintf(stderr, "menu: map closed (%s), the freeze is not ours any more and is left alone (kind %d)\n", why, Kind(mgr));
+    else g_then = 0, std::fprintf(stderr, "menu: map closed (%s), the freeze is not ours any more and is left alone (kind %d)\n", why, Kind(mgr));
     g_frozen.store(false);
+    if (g_then) {
+        g_switching = true; g_switch_tapped = false; g_switch_frames = 0; g_switch_at = Now();
+        return;
+    }
     Publish(PageNone);
 }
 
 void Frame(CPU* c) {
     static unsigned loads_seen;
     const double now = Now();
+    MapLog();
     if (const unsigned l = g_loaded.load(); l != loads_seen) {   // a state was loaded: nothing of ours is in it
         loads_seen = l;
         g_area = 0xFFFFFFFFu; g_area_running = false;
-        g_want_map = 0; g_want_gear = 0;
+        g_want_map = 0; g_want_gear = 0; g_kept_n = 0;
+        g_switching = false; g_then = 0;
+        PadReset();
     }
     const uint32_t st = Ptr(kStage);
     if (Heap(st)) {
@@ -117,29 +219,70 @@ void Frame(CPU* c) {
     const uint32_t ui = Ui();
     const int page = ui ? rd8(ui + 0x78u) : 0;
 
+    const int want_switch = g_want_switch.exchange(0);
+    if (g_page.load() == PageMap && g_switching) {
+        g_switch_frames++;
+        const char* const to = g_then == PageGear ? "Gear" : "Items";
+        if (page == 3 || page == 4) {
+            std::fprintf(stderr, "map: the %s page opened %d frames (%.0f ms) after the freeze was released\n", to, g_switch_frames, (now - g_switch_at) * 1000.0);
+            g_switching = false; g_then = 0;
+            Publish(page == 4 ? PageItems : PageGear);
+            return;
+        }
+        const char* why = g_switch_tapped ? nullptr : Refusal(false);
+        if (!g_switch_tapped && !why) {
+            g_tap_x = g_then == PageGear ? 112 : 240;
+            g_tap_until.store(now + 0.12);
+            g_switch_tapped = true;
+        }
+        if (now - g_switch_at > 1.5) {
+            std::fprintf(stderr, "map: %s refused: %s\n", to, why ? why : "the game did not open it");
+            g_switching = false; g_then = 0;
+            Publish(PageNone);
+        }
+        return;
+    }
     if (g_page.load() == PageMap) {
         const char* why = nullptr;
-        if (close_asked) why = asked;
+        const char* to = nullptr;
+        if (want_switch && !close_asked && !g_pad.closing) {
+            g_then = want_switch;
+            to = want_switch == PageGear ? "for Gear" : "for Items";
+            if (g_live) g_pad.closing = to;
+        }
+        if (close_asked && g_live) { if (!g_pad.closing) g_pad.closing = asked; }   // (MAPPAD: what runs is ended first)
+        else if (close_asked) why = asked;
+        if (!why && to && !g_live) why = to;
+        if (why) {}
         else if (Ptr(kFreezeMgr) != g_mgr || ui != g_ui) why = "the game's manager or lower screen changed";
         else if ((why = Refusal(true)) != nullptr) {}
-        else if (now - g_opened > 1.5 && now - g_shown.load() > 1.5) why = "the panel is not showing (failed, or the headset session ended)";
-        if (why) CloseMap(c, why);
+        else if (now - g_opened > 1.5 && now - g_shown.load() > 1.5) {
+            const char* gone = "the panel is not showing (failed, or the headset session ended)";
+            if (!g_live) why = gone;
+            else if (!g_pad.closing) g_pad.closing = gone;
+        }
+        if (why) {
+            if (why != to) g_then = 0;   // (closed for another reason: no page after it)
+            CloseMap(c, why);
+        } else if (g_live) PadFrame(c);
         return;
     }
     Publish(page == 4 ? PageItems : page == 3 ? PageGear : PageNone);
     if (want_gear) {
         if (const char* why = Refusal(false)) std::fprintf(stderr, "menu: gear refused: %s\n", why);
-        else { g_tap_until.store(now + 0.12); std::fprintf(stderr, "menu: gear asked for (LT): a touch on the game's Gear button\n"); }
+        else { g_tap_x = 112; g_tap_until.store(now + 0.12); std::fprintf(stderr, "menu: gear asked for (LT): a touch on the game's Gear button\n"); }
     }
     if (want_map) {
         if (const char* why = Refusal(false)) std::fprintf(stderr, "menu: map refused: %s\n", why);
         else {
-            g_mgr = Ptr(kFreezeMgr); g_ui = ui; g_opened = now;
+            g_mgr = Ptr(kFreezeMgr); g_ui = ui; g_opened = now; g_then = 0;
             g_frozen.store(true);   // (before the call: a quick save in between is refused)
             albw_game_freeze(c, 1);
             if (Kind(g_mgr) != 1) { g_frozen.store(false); std::fprintf(stderr, "menu: map refused: the freeze did not take (kind %d)\n", Kind(g_mgr)); return; }
+            MapLive(true);
+            if (g_live) PadReset();
             Publish(PageMap);
-            std::fprintf(stderr, "menu: map opened (View tap), the game is paused (freeze kind 1)\n");
+            std::fprintf(stderr, "menu: map opened (Select tap), the game is paused (freeze kind 1)\n");
         }
     }
 }
@@ -157,7 +300,26 @@ extern "C" void albw_menu_ask_gear(void) { g_want_gear = 1; }
 extern "C" void albw_menu_ask_close(const char* why) { if (g_page.load() == PageMap) g_close_why.store(why); }
 extern "C" int albw_menu_tap(int* x, int* y) {
     if (Now() >= g_tap_until.load()) return 0;
-    *x = 112; *y = 225;   // the Gear button, in both of the row's layouts (albw/screen.cpp)
+    *x = g_tap_x.load(); *y = 225;   // the Gear button (112) or the Items button (240), in both of the row's layouts (albw/screen.cpp)
+    return 1;
+}
+// MAPPAD: video.c gives the pad's buttons (map_pad.inc's bits), input.c takes the touch, video.c draws the pointer
+extern "C" int albw_map_live(void) { return g_live ? 1 : 0; }
+extern "C" void albw_menu_ask_switch(int gear) { if (g_page.load() == PageMap) g_want_switch = gear ? PageGear : PageItems; }
+extern "C" int albw_menu_switching(void) { return g_switching.load() ? 1 : 0; }
+extern "C" void albw_map_key(unsigned bit, int down) {
+    if (down) { g_keys.fetch_or(bit); g_presses.fetch_or(bit); }
+    else g_keys.fetch_and(~bit);
+}
+extern "C" int albw_map_touch(int* x, int* y) {
+    const int t = g_touch.load();
+    if (t < 0) return 0;
+    *x = t & 0xFFFF; *y = t >> 16;
+    return 1;
+}
+extern "C" int albw_map_pointer(float* x, float* y) {
+    if (!g_live || g_page.load() != PageMap || g_switching) return 0;
+    *x = g_px.load(); *y = g_py.load();
     return 1;
 }
 extern "C" void albw_menu_panel_shown(void) { g_shown.store(Now()); }
@@ -166,6 +328,7 @@ extern "C" int albw_menu_panel_broken(void) { return g_fail_at >= 0 && albw_test
 extern "C" void albw_menu_state_loaded(void) {
     if (g_page.load() == PageMap) { g_closes.fetch_add(1); std::fprintf(stderr, "menu: map closed (a state was loaded): our freeze forgotten, nothing written to the game\n"); }
     g_frozen.store(false);
+    g_switching = false;
     g_page.store(PageNone);
     g_close_why.store(nullptr);
     g_loaded.fetch_add(1);
@@ -218,11 +381,15 @@ extern "C" void albw_menu_place(float aspect, float* dist, float* width, float* 
 extern "C" void albw_menu_install(void) {
     if (vr_xr_stage() < 2) return;
     if (!albw_menu_on()) { std::fprintf(stderr, "menu: off (PWR_ALBW_VR_MENU=0)\n"); return; }
+    { const char* e = std::getenv("PWR_ALBW_VR_MAP_LIVE"); g_live = !(e && *e == '0'); }
+    std::fprintf(stderr, g_live ? "map live: on, the map by gamepad (PWR_ALBW_VR_MAP_LIVE=0: off)\n" : "map live: off (PWR_ALBW_VR_MAP_LIVE=0): the map is a paused picture\n");
+    if (const char* e = std::getenv("PWR_ALBW_VR_MAP_LIVE_LOG"); e && *e == '1') g_live_log = true;
     if (const char* e = std::getenv("PWR_ALBW_VR_MENU_TEST_FAIL"); e && *e) g_fail_at = std::atof(e);
     if (rd32(kFreeze) != 0xE92D4070u || !rt_add_call_hook(kFrame, Frame)) {
         std::fprintf(stderr, "menu: the map is NOT available (not the code expected, or no hook left)\n");
+        g_live = false;
         return;
     }
     rt_add_call_hook(kAreaEnd, [](CPU*) { g_area_running = false; });
-    std::fprintf(stderr, "menu: on (PWR_ALBW_VR_MENU=0: off): RT items, LT gear, View tap the paused map\n");
+    std::fprintf(stderr, "menu: on (PWR_ALBW_VR_MENU=0: off): RT items, LT gear, Select tap the map\n");
 }

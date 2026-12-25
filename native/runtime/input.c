@@ -463,6 +463,10 @@ void input_update(void) {
     if (albw_footer_input(&btn, dpad, &take_dpad, &cx, &cy, &tx, &ty)) td = 1;   /* Samus Returns: the menus' touch buttons on the D-pad */
     else if (albw_injected_touch(&btn, &tx, &ty)) td = injected = 1;   /* the pointer's touches (albw/screen.cpp) */
     if (albw_pointer_stick() == 2) cx = cy = 0;   /* the touch screen pulled up: the sticks move its pointer */
+    /* MAPPAD (albw/map_pad.inc): the live map is up: its own touches, and no button or stick for the game (its pages read the pad now) */
+    extern int albw_map_live(void), albw_menu_page(void), albw_menu_switching(void), albw_map_touch(int *x, int *y);
+    const int map_up = (albw_map_live() && albw_menu_page() == 3) || albw_menu_switching();   /* (switching: on the way from the map to Gear / Items) */
+    if (map_up && albw_map_touch(&tx, &ty)) td = injected = 1;
     /* (an injected touch keeps its place: the mouse's last one took it over the menus, where the pointer is the right
        stick's, and in play, where Gear is touched) */
     if (injected) ;
@@ -478,6 +482,7 @@ void input_update(void) {
         if (cx > 0x28) btn |= B_CRIGHT; if (cx < -0x28) btn |= B_CLEFT;
         if (cy > 0x28) btn |= B_CUP;    if (cy < -0x28) btn |= B_CDOWN;
     }
+    if (map_up) { btn = 0; cx = cy = 0; }
     if (td) btn |= B_TOUCH;
     { extern void albw_menu_hold(uint32_t *b); albw_menu_hold(&btn); }   /* MENUPANEL1: buttons held when the map closed stay hidden until released */
     uint64_t now = k_ticks();

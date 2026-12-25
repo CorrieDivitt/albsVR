@@ -1749,12 +1749,23 @@ static int select_waiting, select_spent;    /* Select is down, its action left f
 extern int albw_menu_on(void), albw_menu_page(void), albw_menu_panel_broken(void);   /* MENUPANEL1 (albw/menu_panel.cpp) */
 extern void albw_menu_ask_map(void), albw_menu_ask_close(const char *why), albw_menu_panel_shown(void), albw_menu_place(float aspect, float *dist, float *width, float *down);
 extern void input_sticks(int *lx, int *ly, int *rx, int *ry);
+extern int albw_map_live(void), albw_map_pointer(float *x, float *y);   /* MAPPAD */
+extern void albw_map_key(unsigned bit, int down), albw_menu_ask_switch(int gear);
+static unsigned map_key_bit(int button) {   /* albw/map_pad.inc's bits */
+    switch (button) {
+    case SDL_CONTROLLER_BUTTON_A: return 1;            case SDL_CONTROLLER_BUTTON_B: return 2;
+    case SDL_CONTROLLER_BUTTON_X: return 4;            case SDL_CONTROLLER_BUTTON_Y: return 8;
+    case SDL_CONTROLLER_BUTTON_DPAD_LEFT: return 16;   case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: return 32;
+    case SDL_CONTROLLER_BUTTON_DPAD_UP: return 64;     case SDL_CONTROLLER_BUTTON_DPAD_DOWN: return 128;
+    default: return 0;
+    }
+}
 static double now_s(void);
-/* MENUPANEL1: a short View (Back) tap asks for the paused map; while it is up B, View or Start close it. 1: the event goes no further (not to the combos, not to the game) */
+/* MENUPANEL1: a short Select (Back) tap asks for the map; while it is up B, Select or Start close it (map live: the pad works the map, albw/map_pad.inc). 1: the event goes no further (not to the combos, not to the game) */
 static int menu_event(const SDL_Event *e) {
     static double view_at = -1; static int view_dirty, trig[2]; static unsigned long long held, taken;
     if (!albw_menu_on()) return 0;
-    if (e->type == SDL_CONTROLLERDEVICEREMOVED) { held = taken = 0; view_at = -1; trig[0] = trig[1] = 0; return 0; }
+    if (e->type == SDL_CONTROLLERDEVICEREMOVED) { albw_map_key(255, 0); held = taken = 0; view_at = -1; trig[0] = trig[1] = 0; return 0; }
     int button, down;
     if (e->type == SDL_CONTROLLERBUTTONDOWN || e->type == SDL_CONTROLLERBUTTONUP) { button = e->cbutton.button; down = e->type == SDL_CONTROLLERBUTTONDOWN; }
     else if (e->type == SDL_CONTROLLERAXISMOTION) {
@@ -1773,12 +1784,13 @@ static int menu_event(const SDL_Event *e) {
     const int trigger = button == PAD_TRIGGER_LEFT || button == PAD_TRIGGER_RIGHT;
     if (!down) {
         held &= ~bit;
+        albw_map_key(map_key_bit(button), 0);
         const int was_taken = (taken & bit) != 0; taken &= ~bit;
         if (button == SDL_CONTROLLER_BUTTON_BACK && view_at >= 0) {
             int lx, ly, rx, ry; input_sticks(&lx, &ly, &rx, &ry);
             const double len = now_s() - view_at;
             const char *no = view_dirty == 1 ? "another button was used with it" : view_dirty || abs(rx) >= 12000 || abs(ry) >= 12000 ? "the right stick was used with it" : len >= 0.8 ? "held too long (0.8 s or more)" : NULL;
-            fprintf(stderr, "menu: View released after %.2f s: %s\n", len, no ? no : "a tap, the map is asked for");
+            fprintf(stderr, "menu: Select released after %.2f s: %s\n", len, no ? no : "a tap, the map is asked for");
             if (!no) albw_menu_ask_map();
             view_at = -1;
         }
@@ -1786,9 +1798,18 @@ static int menu_event(const SDL_Event *e) {
     }
     held |= bit;
     if (g_input_none || albw_overlay_visible() || albw_overlay_capturing() || albw_overlay_launcher_mode()) { view_at = -1; return 0; }
+    if (albw_menu_page() == 3 && albw_map_live()) {   /* MAPPAD: the map is up and live: every button is ours */
+        if (button == SDL_CONTROLLER_BUTTON_BACK) albw_menu_ask_close("Select");
+        else if (button == SDL_CONTROLLER_BUTTON_START) albw_menu_ask_close("Start");
+        else if (trigger) albw_menu_ask_switch(button == PAD_TRIGGER_LEFT);
+        else albw_map_key(map_key_bit(button), 1);
+        taken |= bit;
+        return 1;
+    }
     if (albw_menu_page() == 3) {   /* the map is up */
-        const char *why = button == SDL_CONTROLLER_BUTTON_B ? "B" : button == SDL_CONTROLLER_BUTTON_BACK ? "View" : button == SDL_CONTROLLER_BUTTON_START ? "Start" : NULL;
+        const char *why = button == SDL_CONTROLLER_BUTTON_B ? "B" : button == SDL_CONTROLLER_BUTTON_BACK ? "Select" : button == SDL_CONTROLLER_BUTTON_START ? "Start" : NULL;
         if (why) albw_menu_ask_close(why);
+        if (trigger) albw_menu_ask_switch(button == PAD_TRIGGER_LEFT);   /* MAPPAD: from the paused picture too */
         if (why || trigger || button == SDL_CONTROLLER_BUTTON_Y) { taken |= bit; return 1; }
         return 0;
     }
@@ -2323,6 +2344,30 @@ extern void pica_vk_vr_hud(float *, float *, float *);
 extern float pica_fade(void);
 int video_vr_lower_wanted(void) { const int m = video_vr_lower(); return m == 2 || (m == 1 && albw_vr_title_live()) || (albw_menu_on() && albw_menu_page()); }
 static Img low_img;
+/* MAPPAD: the map's pointer, a ring with a dot: white between black, in cells of half a lower-screen pixel; (x, y) lower-screen pixels */
+static void map_pointer_draw(float x, float y) {
+    const int cell = LOW_W / 640, cx = (int)(x * LOW_W / 320.f), cy = (int)(y * LOW_H / 240.f);
+    for (int colour = 0; colour < 2; colour++) {
+        VkClearRect cr[256]; uint32_t n = 0;
+        for (int j = -18; j <= 18; j++) {
+            int from = 0, run = 0;
+            for (int i = -18; i <= 19; i++) {
+                const int d = i * i + j * j;   /* half pixels */
+                const int white = d <= 9 || (d >= 108 && d <= 205), black = !white && (d <= 31 || (d >= 65 && d <= 328));
+                const int on = i <= 18 && (colour ? white : black);
+                if (on && !run) { from = i; run = 1; }
+                if (!on && run) {
+                    run = 0;
+                    const int x0 = cx + from * cell, y0 = cy + j * cell, w = (i - from) * cell;
+                    if (x0 >= 0 && y0 >= 0 && x0 + w <= LOW_W && y0 + cell <= LOW_H && n < 256) cr[n++] = (VkClearRect){ { { x0, y0 }, { (uint32_t)w, (uint32_t)cell } }, 0, 1 };
+                }
+            }
+        }
+        const float v = colour ? 1.f : 0.f;
+        const VkClearAttachment ca = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0, .clearValue.color.float32 = { v, v, v, 1.f } };
+        if (n) vkCmdClearAttachments(cmdbuf, 1, &ca, n, cr);
+    }
+}
 /* 1: low_img holds this frame's panel (its first *uh rows). sb: the touch screen at the internal resolution, or NULL */
 static int lower_frame(const ScreenSource *bs, const Img *sb, uint32_t *uh, float size[2], float rect[2][4], float pos[3], float q[4]) {
     static int was = -9, dead; float box[4] = { 0, 0, 0, 0 };
@@ -2366,6 +2411,7 @@ static int lower_frame(const ScreenSource *bs, const Img *sb, uint32_t *uh, floa
         const VkRect2D sc = { { (int)x, y > 0 ? (int)y : 0 }, { (uint32_t)bw, (uint32_t)bh } }; vkCmdSetScissor(cmdbuf, 0, 1, &sc);
         gpu_quad(pipe_rgba, &ui_layer, (Rect){ x - box[0] * k, y - box[1] * k, (float)ui_layer.w * k, (float)ui_layer.h * k, 1 }, LOW_W, LOW_H, 1, 1, NULL);
     } else gpu_quad(pipe_rgba, src, show == 1 ? (Rect){ -96 * 10.f, -100 * 10.f, 3200, 2400, 1 } : (Rect){ 0, 0, LOW_W, LOW_H, 1 }, LOW_W, LOW_H, 1, 0, NULL);
+    { float px, py; if (show == 5 && page == 3 && albw_map_pointer(&px, &py)) map_pointer_draw(px, py); }
     end_pass();
     barrier_img(low_img.img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     return 1;
