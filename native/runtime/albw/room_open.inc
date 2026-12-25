@@ -4,6 +4,7 @@
 //   PWR_ALBW_ROOM_BLACK=1|0   default 1 (H94): in a room this covers, what nothing is drawn over is cleared black, not the VR sky's blue (pica_vk.c)
 //   PWR_ALBW_CAVE_BLACK=1|0   default 1 (ROOMS2): the same black in houses and caves that hold no small room (big caves, caves of several rooms); 0: the blue strip above them
 //   PWR_ALBW_ROOM_NICHE=1|0   default 1 (ROOMS2): the bright niche behind a window or door is left out while it is seen round its wall's end or over its top; 0: it floats there
+//   PWR_ALBW_ROOM_RIM=1|0   default 1 (FAULTS4): a piece of the wall's decorated top that hangs over no floor goes with the side it lies on; 0: with any side (holes at the blacksmith's)
 //   PWR_ALBW_ROOMS2_TEST=<s>:<0|1>,...   a test: both ROOMS2 switches off and on at those seconds
 // The game draws a wall's inner face from one side only, so the wall nearest the viewer is already open. What stands in the way is the room model's wall TOP (a flat ring
 // around the room), its corner posts, and the door's and windows' niches with their glow. All of it belongs to a side of the room:
@@ -29,6 +30,7 @@ bool RoomOn() { static const bool v = [] { const char* e = std::getenv("PWR_ALBW
 bool SwitchOn(const char* name, const char* what) { const char* e = std::getenv(name); const bool m = !(e && *e == '0'); std::fprintf(stderr, "albw: %s: %s\n", what, m ? "on" : "off"); return m; }
 bool CaveBlackOn() { static const bool v = SwitchOn("PWR_ALBW_CAVE_BLACK", "cave black (PWR_ALBW_CAVE_BLACK=1|0: black, not the VR sky's colour, in houses and caves without a small room)"); return v; }
 bool NicheOn() { static const bool v = SwitchOn("PWR_ALBW_ROOM_NICHE", "room niches (PWR_ALBW_ROOM_NICHE=1|0: a window's or door's bright niche seen round its wall's end is left out)"); return v; }
+bool RimOn() { static const bool v = SwitchOn("PWR_ALBW_ROOM_RIM", "room rim (PWR_ALBW_ROOM_RIM=1|0: a wall top over no floor goes with the side it lies on, not with any side)"); return v; }
 bool RoomTestOn(const char* list) {   // "<s>:<0|1>,...": the last one reached; 1 before the first
     if (!list) return true;
     const double t = albw_test_clock(0); int want = 1;
@@ -196,6 +198,11 @@ void RoomBuild(std::vector<uint8_t> raw, RoomSet& set) {
                     if (u >= -.001f && v >= -.001f && u + v <= 1.001f) { over = true; break; }
                 }
                 if (!over) mask[i] = 0xFFFFFFFFu;
+                if (!over && std::strstr(o.mat, "deco") && RimOn()) {   // FAULTS4: where a wall stands further in for a stretch (the blacksmith's left wall), its top is that side's, not every side's
+                    size_t jn = 0; float dn = 1e9f;
+                    for (size_t j = 0; j < room.sides.size() && j < 32; j++) { const RoomSide& s = room.sides[j]; const float d = std::fabs(x * s.dx + z * s.dz - s.off); if (d < dn) { dn = d; jn = j; } }
+                    if (dn < .5f) mask[i] = 1u << jn;
+                }
             }
             for (size_t i = 0; i < nt; i++) if (mask[i] || niche[i]) { rm.tri[o.ix[i]] |= mask[i] | niche[i]; out++; }
             if (rm.tri.empty()) continue;
