@@ -213,6 +213,8 @@ void albw_state_quick_save(void) {
     if (k_freeze(1000)) { say("Not saved: the game is busy, try again"); return; }
     { extern int albw_menu_freeze_ours(void);   /* MENUPANEL1: a state saved with the map's pause on could leave the loaded game stuck */
       if (albw_menu_freeze_ours()) { k_thaw(); say("Not saved: close the map first"); return; } }
+    { extern int albw_settings_save_wait(void);   /* SETPAUSE: the settings' own freeze ends first, the save follows (albw_state_save_waiting) */
+      if (albw_settings_save_wait()) { k_thaw(); return; } }
     if (gsp_quiesce(1000)) { gsp_release(); k_thaw(); say("Not saved: the GPU is busy, try again"); return; }
     dsp_pause(1);
     SaveJob *j = calloc(1, sizeof *j);
@@ -233,6 +235,16 @@ void albw_state_quick_save(void) {
     say("Saving...");
     if (pthread_create(&save_thread, NULL, save_job, j) == 0) save_running = 1;
     else save_job(j);
+}
+
+/* SETPAUSE, the main loop: the quick save that waited, now the game runs again */
+void albw_state_save_waiting(void) {
+    extern int albw_settings_save_due(void); extern void albw_settings_save_done(void);
+    const int due = albw_settings_save_due();
+    if (due < 0) say("Not saved: the game is busy, try again");
+    if (due <= 0) return;
+    albw_state_quick_save();
+    albw_settings_save_done();
 }
 
 /* the settings overlay's Quick load */

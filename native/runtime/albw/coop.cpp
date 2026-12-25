@@ -1501,6 +1501,7 @@ extern "C" void albw_coop_install(void) {
     else { Share::Install(); Foes::Install(); Objects::Install(); }
 }
 extern "C" void albw_coop_stop(void) { CoopNet::Shutdown(); }
+extern "C" int albw_coop_busy(void) { return CoopNet::Active() ? 1 : 0; }   // SETPAUSE (menu_panel.cpp): in a room, or getting into one
 uint32_t Coop::CallGame(uint32_t pc, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) { return Call(pc, a0, a1, a2, a3); }
 
 // tunic_colors.cpp: whose tunic a texture in this file's block is (1 to 3; 0: not there)

@@ -164,7 +164,7 @@ static const char *pad_name(int b) {
     switch (b) {
     case SDL_CONTROLLER_BUTTON_A: return "A"; case SDL_CONTROLLER_BUTTON_B: return "B";
     case SDL_CONTROLLER_BUTTON_X: return "X"; case SDL_CONTROLLER_BUTTON_Y: return "Y";
-    case SDL_CONTROLLER_BUTTON_BACK: return "Back"; case SDL_CONTROLLER_BUTTON_GUIDE: return "Guide";
+    case SDL_CONTROLLER_BUTTON_BACK: return "Select"; case SDL_CONTROLLER_BUTTON_GUIDE: return "Guide";
     case SDL_CONTROLLER_BUTTON_START: return "Start"; case SDL_CONTROLLER_BUTTON_LEFTSTICK: return "L3";
     case SDL_CONTROLLER_BUTTON_RIGHTSTICK: return "R3"; case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: return "LB";
     case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return "RB"; case SDL_CONTROLLER_BUTTON_DPAD_UP: return "D-pad up";

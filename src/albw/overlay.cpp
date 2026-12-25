@@ -1307,7 +1307,7 @@ void Overlay::DrawHint(float scale, float width, float height) {
     }
     // aLinkBetweenScreens: the title's own "Press A to Start!" is on the touch screen, which is not shown: the hint says it, with
     // the button of the device in use (ButtonGlyphs::Keys: Enter on the keyboard)
-    const std::string hint = ButtonGlyphs::Keys("Press {Choose} to start        F1 or Back + Start: settings");
+    const std::string hint = ButtonGlyphs::Keys("Press {Choose} to start        F1 or Select + Start: settings");
     const char* label = hint.c_str();
     const float size = 22.f * scale;
     const ImVec2 text = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.f, label);
@@ -1444,7 +1444,7 @@ bool Overlay::DrawCoopTab(PlayerSettings& p, const LauncherSnapshot& l, float la
                                : "This is your normal save: nothing of your friends' progress touches it.");
         }
         ImGui::Spacing();
-        if (in_launcher) { Note("Host or join a room from this tab in the game: F1, or Back + Start."); return changed; }
+        if (in_launcher) { Note("Host or join a room from this tab in the game: F1, or Select + Start."); return changed; }
         if (ImGui::Button("Host a room", button)) CoopNet::Host(settings());
         if (p.online_mode != 2) {
             row("Show my room in the public list");
@@ -1849,7 +1849,7 @@ void Overlay::DrawControls(float scale, float label_width,
     } else {
         reference = {
             "Action: A        Sword: B        Items: X, Y        Items menu: Select        The map: ZL        Gear: LT",
-            "Settings: F1 or Back + Start        Fullscreen: F11",
+            "Settings: F1 or Select + Start        Fullscreen: F11",
         };
     }
     const auto bind_row = [&](const ControlsSnapshot::Row& row) {

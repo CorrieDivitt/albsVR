@@ -33,6 +33,9 @@ unsigned albw_state_loads(void);
 int albw_frame_play(void);
 int albw_touch_dimmed(void);
 int albw_overlay_visible(void);
+int albw_overlay_naming(void);
+int albw_overlay_launcher_mode(void);
+int albw_coop_busy(void);
 int albw_vr_scene_view(void);
 float pica_fade(void);
 void input_pad_recount(void);
@@ -85,10 +88,10 @@ uint32_t Ui() {
 int Kind(uint32_t mgr) { return Heap(mgr) ? static_cast<int>(static_cast<int8_t>(rd8(mgr + 0x22u))) : -1; }
 
 // why the map and Gear may not open now (nullptr: they may). ours: the map is up, its own freeze is no reason
-const char* Refusal(bool ours) {
+const char* Refusal(bool ours, bool over_settings = false) {   // over_settings: asked for the settings' own pause
     const uint32_t ui = Ui(), mgr = Ptr(kFreezeMgr);
     if (!ui || !albw_frame_play()) return "not in normal play";
-    if (albw_overlay_visible()) return "the settings are open";
+    if (!over_settings && albw_overlay_visible()) return "the settings are open";
     if (rd8(ui + 0x78u) != 0 || rd8(ui + 0x9Cu) != 0) return "a page of the lower screen is open or changing";
     if (Kind(mgr) != (ours ? 1 : 0)) return "the game is paused or frozen";
     const uint32_t ev = Ptr(kEvents);
@@ -280,6 +283,75 @@ void CloseMap(CPU* c, const char* why) {
     Publish(PageNone);
 }
 
+// SETPAUSE: in VR the game stands still while the port's settings menu (Select + Start, F1) is open, by the same freeze as the map's: the world is still drawn and follows the head.
+//   PWR_ALBW_VR_SETTINGS_PAUSE=1 (default in VR) | 0: the game runs on under the menu, as before.
+// Only from normal play and only from no freeze (the reasons the map may not open, a fade, a co-op room; the name box and the launcher are not the settings); the one we set is the one we release.
+// It stays until the menu closes, also with the pad pulled out or the headset out of focus (the player can't react then); F1 and a pad plugged in again still close the menu.
+// A quick save asked for while it is on releases it first and is made a few game frames later, so no state is saved frozen.
+std::atomic<bool> g_set_frozen{false};    // our freeze for the menu is on (or being set)
+std::atomic<int> g_save{0};               // a quick save waiting: 1 asked for, 2 the game is running again, make it
+std::atomic<double> g_save_at{0};
+bool g_set_pause;
+uint32_t g_set_mgr;
+
+void SettingsPause(CPU* c) {
+    static const char *latch, *told;
+    static int ready;
+    if (!g_set_pause) return;
+    const bool open = albw_overlay_visible() && !albw_overlay_naming() && !albw_overlay_launcher_mode();
+    if (!open) { latch = told = nullptr; ready = 0; }
+    const bool saving = g_save.load() != 0;
+    if (g_set_frozen.load()) {
+        const char* why = !open ? "the menu closed" : albw_coop_busy() ? "a co-op room" : saving ? "a quick save is wanted" : nullptr;
+        const uint32_t mgr = Ptr(kFreezeMgr);
+        if (mgr != g_set_mgr || Kind(mgr) != 1) {
+            std::fprintf(stderr, "settings pause: the freeze is not ours any more and is left alone (kind %d)\n", Kind(mgr));
+            g_set_frozen.store(false);
+        } else if (why) {
+            albw_game_freeze(c, 0);
+            std::fprintf(stderr, "settings pause: released (%s), the game goes on (freeze kind %d)\n", why, Kind(mgr));
+            g_set_frozen.store(false);
+            ready = 0;
+        }
+        return;
+    }
+    if (g_save.load() == 1) {   // a few game frames without the freeze, then the state is taken
+        static int frames;
+        if (++frames >= 4) { frames = 0; g_save.store(2); }
+    }
+    if (!open || saving) return;
+    const char* why = latch;
+    if (!why && albw_coop_busy()) why = "in a co-op room";
+    if (!why && (g_page.load() != PageNone || g_switching.load())) why = "a page or the map is up";
+    if (!why) why = Refusal(false, true);
+    if (!why && pica_fade() > 0.02f) why = "a fade";
+    if (why) {
+        ready = 0;
+        if (why != told) std::fprintf(stderr, "settings pause: not frozen: %s\n", why);
+        told = why;
+        return;
+    }
+    if (++ready < 4) return;   // (after a page or the map: the game, and live_pause.cpp, see the freeze gone first)
+    ready = 0;
+    told = nullptr;
+    g_set_mgr = Ptr(kFreezeMgr);
+    g_set_frozen.store(true);   // (before the call: a quick save in between waits)
+    albw_game_freeze(c, 1);
+    if (Kind(g_set_mgr) != 1) { g_set_frozen.store(false); latch = "the freeze did not take"; std::fprintf(stderr, "settings pause: the freeze did not take (kind %d)\n", Kind(g_set_mgr)); return; }
+    std::fprintf(stderr, "settings pause: the settings menu is open, the game is paused (freeze kind 1)\n");
+}
+
+// the game's area changes, for the refusals
+void AreaWatch(double now) {
+    const uint32_t st = Ptr(kStage);
+    if (Heap(st)) {
+        const uint32_t area = rd8(st + 0x18u) << 8 | (rd32(st + 0x1Cu) & 0xFFu);
+        if (g_area != 0xFFFFFFFFu && area != g_area) { g_area_running = true; g_area_t = now; }
+        g_area = area;
+    }
+    if (g_area_running && now - g_area_t > 2.0) g_area_running = false;
+}
+
 void Frame(CPU* c) {
     static unsigned loads_seen;
     if (g_stall_at >= 0 && g_page.load() == PageMap && albw_test_clock(0) >= g_stall_at) {   // (a test)
@@ -305,13 +377,8 @@ void Frame(CPU* c) {
         g_leaving = false; g_press_b = false; g_want_leave = 0; g_give_up = false;
         PadReset();
     }
-    const uint32_t st = Ptr(kStage);
-    if (Heap(st)) {
-        const uint32_t area = rd8(st + 0x18u) << 8 | (rd32(st + 0x1Cu) & 0xFFu);
-        if (g_area != 0xFFFFFFFFu && area != g_area) { g_area_running = true; g_area_t = now; }
-        g_area = area;
-    }
-    if (g_area_running && now - g_area_t > 2.0) g_area_running = false;
+    AreaWatch(now);
+    SettingsPause(c);
     const bool close_asked = g_close_why.load() != nullptr;
     const char* asked = g_close_why.exchange(nullptr);
     const bool want_map = g_want_map.exchange(0) != 0, want_gear = g_want_gear.exchange(0) != 0;
@@ -408,6 +475,8 @@ extern "C" void albw_menu_panel_shown(void) { g_shown.store(Now()); }
 extern "C" int albw_menu_panel_broken(void) { return g_fail_at >= 0 && albw_test_clock(0) >= g_fail_at; }
 // state.c, with every guest thread parked: the loaded game has its own freeze state; ours is forgotten and nothing is written to the game
 extern "C" void albw_menu_state_loaded(void) {
+    g_set_frozen.store(false);   // SETPAUSE: the same for the settings' freeze, and a quick save still waiting is dropped
+    g_save.store(0);
     if (g_page.load() == PageMap) { g_closes.fetch_add(1); std::fprintf(stderr, "menu: map closed (a state was loaded): our freeze forgotten, nothing written to the game\n"); }
     g_frozen.store(false);
     g_switching = false;
@@ -461,9 +530,41 @@ extern "C" void albw_menu_place(float aspect, float* dist, float* width, float* 
     *dist = d; *width = w;
     *down = -std::atan2(std::tan(b * 0.0174532925f) * d + 0.5f * w * aspect, d) * 57.29578f;
 }
+// SETPAUSE: state.c (the quick save), the game's threads parked: 1 = our freeze is on, the save is made later (albw_settings_save_due)
+extern "C" int albw_settings_save_wait(void) {
+    if (!g_set_frozen.load()) return 0;
+    g_save_at.store(Now());
+    g_save.store(1);
+    std::fprintf(stderr, "settings pause: a quick save waits for the game to run again\n");
+    return 1;
+}
+// state.c, each of the main loop's frames: 1 make the save now (then albw_settings_save_done), -1 give it up, 0 nothing
+extern "C" int albw_settings_save_due(void) {
+    const int s = g_save.load();
+    if (s == 2) return 1;
+    if (s == 1 && Now() - g_save_at.load() > 3.0) { g_save.store(0); return -1; }
+    return 0;
+}
+extern "C" void albw_settings_save_done(void) { g_save.store(0); }
+
+namespace {
+void SettingsFrame(CPU* c) {   // PWR_ALBW_VR_MENU=0: the settings' pause alone
+    static unsigned loads_seen;
+    if (const unsigned l = g_loaded.load(); l != loads_seen) { loads_seen = l; g_area = 0xFFFFFFFFu; g_area_running = false; }
+    AreaWatch(Now());
+    SettingsPause(c);
+}
+}  // namespace
+
 extern "C" void albw_menu_install(void) {
     if (vr_xr_stage() < 2) return;
-    if (!albw_menu_on()) { std::fprintf(stderr, "menu: off (PWR_ALBW_VR_MENU=0)\n"); return; }
+    { const char* e = std::getenv("PWR_ALBW_VR_SETTINGS_PAUSE"); g_set_pause = !(e && *e == '0'); }
+    std::fprintf(stderr, g_set_pause ? "settings pause: on, the game stands still under the settings menu (PWR_ALBW_VR_SETTINGS_PAUSE=0: off)\n" : "settings pause: off (PWR_ALBW_VR_SETTINGS_PAUSE=0)\n");
+    if (!albw_menu_on()) {
+        std::fprintf(stderr, "menu: off (PWR_ALBW_VR_MENU=0)\n");
+        if (g_set_pause && (rd32(kFreeze) != 0xE92D4070u || !rt_add_call_hook(kFrame, SettingsFrame))) { g_set_pause = false; std::fprintf(stderr, "settings pause: NOT available (not the code expected, or no hook left)\n"); }
+        return;
+    }
     { const char* e = std::getenv("PWR_ALBW_VR_MAP_LIVE"); g_live = !(e && *e == '0'); }
     std::fprintf(stderr, g_live ? "map live: on, the map by gamepad (PWR_ALBW_VR_MAP_LIVE=0: off)\n" : "map live: off (PWR_ALBW_VR_MAP_LIVE=0): the map is a paused picture\n");
     if (const char* e = std::getenv("PWR_ALBW_VR_MAP_LIVE_LOG"); e && *e == '1') g_live_log = true;
@@ -472,6 +573,8 @@ extern "C" void albw_menu_install(void) {
     if (const char* e = std::getenv("PWR_ALBW_VR_MENU_TEST_STALL"); e && *e) g_stall_at = std::atof(e);
     if (rd32(kFreeze) != 0xE92D4070u || !rt_add_call_hook(kFrame, Frame)) {
         std::fprintf(stderr, "menu: the map is NOT available (not the code expected, or no hook left)\n");
+        if (g_set_pause) std::fprintf(stderr, "settings pause: NOT available either\n");
+        g_set_pause = false;
         g_live = false;
         g_switch_menu = false;
         return;

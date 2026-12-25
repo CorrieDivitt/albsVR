@@ -472,7 +472,7 @@ inline std::string Keys(std::string_view text) {
             if (t == "Choose" || t == "MenuChoose") return Rename("A", shown.load());
             if (t == "Back" || t == "MenuBack") return Rename("B", shown.load());
             if (t == "Tabs") return "LB / RB";
-            if (t == "Close") return "Back + Start or F1";
+            if (t == "Close") return "Select + Start or F1";
             if (t == "Beams") return "ZR (right trigger)";
             if (t == "Morph") return "ZL (left trigger)";
             return std::string(t);

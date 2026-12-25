@@ -3353,6 +3353,7 @@ int video_frame(void) {
     last_dw = dw; last_dh = dh;
     stage_set(STAGE_MAIN, "the settings overlay's actions");
     albw_overlay_frame();   /* the settings overlay's actions: before an image is acquired, as V-Sync rebuilds the swapchain */
+    { extern void albw_state_save_waiting(void); albw_state_save_waiting(); }   /* SETPAUSE: a quick save that waited for the settings' freeze to end */
     {   /* save states: "Saved", "Loaded"... where the layout label goes */
         const char *m = albw_state_message();
         if (m) { static char shown[64]; snprintf(shown, sizeof shown, "%s", m); toast_text = shown; toast_until = now_s() + 2.0; toast_dirty = 1; }

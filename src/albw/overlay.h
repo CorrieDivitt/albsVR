@@ -508,6 +508,11 @@ public:
     void Toggle() {
         SetVisible(!Visible());
     }
+    /// SETPAUSE: the game's name box is up (it is not the settings menu).
+    bool Naming() const {
+        return name_state.load() != 0;
+    }
+
     /// A text field is being typed in (the last frame's): keys bound to the game (Select is Backspace) are its
     bool Typing() const {
         return visible.load() && typing.load();

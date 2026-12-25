@@ -633,6 +633,10 @@ extern "C" int albw_overlay_visible(void) {
     return O().Visible();
 }
 
+extern "C" int albw_overlay_naming(void) {   // SETPAUSE
+    return O().Naming();
+}
+
 extern "C" float albw_overlay_fps_bottom(void) {
     return O().FpsBottom();
 }
