@@ -2970,20 +2970,24 @@ void pica_light_test_step(int dir) {
 }
 /* the two vec4 after the tint in a draw's fragment uniforms, from the draw's own registers (fsu starts with 0x040..0x1DF): also for our recorded land (pica_vk_native.inc) */
 void pica_light_test_apply(uint8_t *fsu) {
-    extern int albw_vr2_light_dir(float d[3], float *ipd), pica_vr_draw_eye(void);
+    extern int albw_vr2_light_dir(float d[3], float *ipd), pica_vr_draw_eye(void), albw_vr_notice(int *a, int *b);
     float *o = (float *)(fsu + 104 * 16) + 104;
     memset(o, 0, 8 * sizeof(float));
-    if (!pica_light_test_on()) return;
+    int na = 0, nb = 0;
+    const int note = albw_vr_notice(&na, &nb), test = pica_light_test_on();   /* (the notice: STORYTILT's limit, TABLEBACK's distance) */
+    if (!test && !note) return;
     const uint32_t *r = (const uint32_t *)fsu - 0x40;
     float d[3], ipd;
     if (f24(r[0x041]) != 120.f || f24(r[0x043]) != 200.f || (r[0x11E] & 0x7ff) != 240 || ((r[0x11E] >> 12) & 0x3ff) + 1 != 400 || !(r[0x107] & 1) || !albw_vr2_light_dir(d, &ipd)) return;
+    o[2] = (pica_vr_draw_eye() ? 0.5f : -0.5f) * ipd;
+    if (note) { o[3] = (float)na; o[7] = (float)nb; }
+    if (!test) return;
     static const uint32_t bits[6] = { 0, 4, 1, 2, 8, 16 };
     uint32_t b = bits[lt_mode];
     /* B leaves what blends and writes no depth (water and the like) as it is: its look comes from the view */
     if (b == 4 && (r[0x100] >> 8 & 1) && (r[0x101] >> 16 & 0xff) != 0x01 && !(r[0x107] >> 12 & 1)) b = 0;
     o[0] = (float)b;
     o[1] = lt_now() < lt_show_until ? (float)(lt_mode + 1) : 0.f;
-    o[2] = (pica_vr_draw_eye() ? 0.5f : -0.5f) * ipd;
     o[4] = d[0]; o[5] = d[1]; o[6] = d[2];
 }
 static struct { float d, w, dn; int on; float sx, sy; int mode; } vrh = { 1.5f, 1.2f, 10.f, -1, 1.f, -1.f, 1 };   /* mode 1 world, 0 head */   /* sx, sy: the sign of clip x (down the screen) and y (across) against the image's up and right */
@@ -3547,6 +3551,7 @@ static void pica_vk_draw_(const Vtx *vcache, const uint32_t *vlist_index, const 
             float vrsky[3]; const int vr_sky = cur_c->w == 240 && cur_c->h == 400 && vr_sky_clear(vrsky);   /* (VR draws the world outside albw_single's block above: world_wide_seen stays 0) */
             if ((world_wide_seen || vr_sky) && !off) {
                 rc->clear = cur_d && cur_d->w == cur_c->w && cur_d->h == cur_c->h ? 2 : 1;
+                if (vr_sky) { extern int albw_room_black(void); if (albw_room_black()) vrsky[0] = vrsky[1] = vrsky[2] = 0.f; }   /* (H94, albw/room_open.inc: black round a small room) */
                 if (vr_sky) for (int k = 0; k < 3; k++) rc->clear_rgba[k] = vrsky[k]; else for (int k = 0; k < 3; k++) rc->clear_rgba[k] = cur_c->clear_px[k] / 255.f;
                 rc->clear_rgba[3] = 1.f;
                 rc->clear_z = 1.f;   /* (the far plane, as the game fills it elsewhere: 0xFFFFFF) */

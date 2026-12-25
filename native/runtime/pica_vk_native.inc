@@ -20,7 +20,7 @@ extern int albw_nn_live(int slot, uint32_t stamp);
 extern int albw_nn_held(int slot, uint32_t stamp);
 extern int albw_nn_guarded(int slot);
 extern int albw_nn_counts(int slot, int *out, int max);
-extern uint32_t albw_nn_relight(int slot); extern void albw_nn_relit(int slot, uint32_t stamp);   /* LIGHT3 */
+extern uint32_t albw_nn_relight(int slot); extern void albw_nn_relit(int slot, uint32_t stamp, int left);   /* LIGHT3 */
 extern uint32_t pica_nb_va(void);
 extern uint32_t g_dd_listn;   /* pica.c: the command list in hand */
 extern int pica_vr_draw_eye(void), pica_overlay_replaying(void);
@@ -54,7 +54,7 @@ static const char *const nn_why_name[NN_WHYS] = { "", "pipeline not ready", "tex
     "no camera yet in the list", "interpreter shader", "vertex or index form", "refused by the guard" };
 #define NN_PEND 64
 typedef struct { int slot, parts, frozen, quiet, n, cap; uint32_t stamp; NnRec *r; char name[40];
-    struct { uint32_t key[4], nidx; int why; } pend[NN_PEND]; int npend, pover; int relight, relists; } NnSet;
+    struct { uint32_t key[4], nidx; int why; } pend[NN_PEND]; int npend, pover; int relight, relists; uint32_t later; } NnSet;   /* later: the last list that left some of its draws for the next (CROSSCOST) */
 
 static int nn_mode_v = -1, nn_repeat = 1, nn_seq_left;
 static float nn_shift[3] = { 0.f, 0.02f, 0.f };
@@ -328,9 +328,28 @@ static void nn_log_missing(const NnSet *s) {
     if (miss) fprintf(stderr, "pica_vk: native: %s (slot %d): %d of the model's %d meshes were never submitted by the game (index counts:%s)\n", s->name, s->slot, miss, n, b);
 }
 static int nn_interp_on(void);   /* FLASHFIX, below */
+/* CROSSCOST (2026-12-24): PWR_ALBW_REC_SPREAD (default on; 0 = off). The copy of the area just left is recorded at every crossing, all in one list (25 to 35 ms of it):
+   which uniforms a mesh's program reads was found by running it over all its vertices on this thread. Kept by content now; and while no more than two copies are being
+   recorded, a list records for NN_REC_MS at most and leaves the rest to the next (not drawn till then: the game still draws its own of the area just left). PWR_ALBW_REC_COST=1: a line for each list over 2 ms. */
+#define NN_REC_MS 3.0
+static struct { uint64_t ns, rows, tex, put; int n, left, open; } nn_cost;
+static int nn_spread(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("PWR_ALBW_REC_SPREAD"); v = !(e && *e == '0'); fprintf(stderr, "pica_vk: native: a crossing's records are spread over lists: %s (PWR_ALBW_REC_SPREAD=0: off)\n", v ? "ON" : "off"); }
+    return v;
+}
+static void nn_cost_list(void) {
+    static int log = -1; if (log < 0) { const char *e = getenv("PWR_ALBW_REC_COST"); log = e && *e == '1'; }
+    if (log && nn_cost.ns > 2000000) fprintf(stderr, "pica_vk: native: record cost: list %u, frame %u: %d records in %.1f ms (rows read %.1f, textures %.1f, store %.1f), %d left for later, %d copies open\n",
+        nl.list, albw_neighbour_frame(), nn_cost.n, nn_cost.ns / 1e6, nn_cost.rows / 1e6, nn_cost.tex / 1e6, nn_cost.put / 1e6, nn_cost.left, nn_cost.open);
+    memset(&nn_cost, 0, sizeof nn_cost);
+    for (int i = 0; i < nn_nset; i++) nn_cost.open += !nn_set[i].frozen && albw_nn_held(nn_set[i].slot, nn_set[i].stamp);
+}
 static void nn_relight_list(void);   /* LIGHT3, below */
 static void nn_list_start(void) {
     if (nl.list == g_dd_listn) return;
+    const uint32_t before = nl.list;   /* CROSSCOST */
+    nn_cost_list();
     nl.list = g_dd_listn;
     nn_interp_on();   /* (its log line, once) */
     while (nn_nold) free(nn_old[--nn_nold]);
@@ -338,6 +357,7 @@ static void nn_list_start(void) {
     for (int i = 0; i < nn_nset; i++) {
         NnSet *s = &nn_set[i];
         if (s->frozen || !s->n || !nl.lands) continue;
+        if (s->later && s->later == before) { s->quiet = 0; continue; }   /* CROSSCOST */
         int drawn = 0; for (int j = 0; j < s->n; j++) drawn += (int)s->r[j].nidx;
         if (albw_nn_guarded(s->slot)) { s->quiet = 0; continue; }   /* (the scene guard holds some of it back: not submitted, not missing) */
         ++s->quiet;
@@ -470,7 +490,28 @@ static int nn_guard(const NnRec *r, const NnSet *s, int mesh) {
     return 1;
 }
 static uint32_t nn_fill_tree_vb(int slot, const NbLd *ld);   /* TREEFILL */
+/* the uniform rows the draw's program reads; by content (vertices, indices, program, all uniforms but the float rows, entry) once found */
+static void nn_rows(NnRec *r, const NnDraw *d) {
+    static struct { uint64_t h; uint32_t rows[3]; } kept[4096]; static int n, at;
+    const uint64_t t0 = prof_ns(); uint64_t h = 0;
+    if (nn_spread()) {
+#define NN_MIX(v) (h = (h ^ (uint64_t)(v)) * 0x100000001B3ull + 0x9E3779B97F4A7C15ull)
+        NN_MIX(nn_prog_hash()); NN_MIX(R(0x2BA) & 0xffff); NN_MIX(d->nvlist); NN_MIX(d->nidx);
+        NN_MIX(hash_bytes(d->vsu + 96 * 16, VS_UBO_SIZE - 96 * 16)); NN_MIX(hash_bytes((const uint8_t *)r->ishadow, d->nidx * 4));
+        for (int l = 0; l < 12; l++) if (d->ld[l].used) { NN_MIX(l); NN_MIX(d->ld[l].roff); NN_MIX(hash_bytes(r->vshadow + d->ld[l].roff, d->ld[l].len)); }
+#undef NN_MIX
+        for (int i = 0; i < n; i++) if (kept[i].h == h) { memcpy(r->rows, kept[i].rows, sizeof r->rows); nn_cost.rows += prof_ns() - t0; return; }
+    }
+    pica_nn_rows_read(d->vi, d->nvlist, r->rows);
+    if (nn_spread()) { kept[at].h = h; memcpy(kept[at].rows, r->rows, sizeof r->rows); at = (at + 1) % 4096; if (n < 4096) n++; }
+    nn_cost.rows += prof_ns() - t0;
+}
+static int nn_record_(NnRec *r, const NnSet *s, const uint32_t key[4], const NnDraw *d);
 static int nn_record(NnRec *r, const NnSet *s, const uint32_t key[4], const NnDraw *d) {
+    const uint64_t t0 = prof_ns(); const int v = nn_record_(r, s, key, d);
+    nn_cost.ns += prof_ns() - t0; nn_cost.n++; return v;
+}
+static int nn_record_(NnRec *r, const NnSet *s, const uint32_t key[4], const NnDraw *d) {
     Pipe *e = pipe_get(d->k, 0, 0);
     if (!e || !atomic_load_explicit(&e->ready, memory_order_acquire) || e->p != d->p) return NN_PIPE;   /* (a generic pipeline for now: a later list) */
     memset(r, 0, sizeof *r);
@@ -490,26 +531,30 @@ static int nn_record(NnRec *r, const NnSet *s, const uint32_t key[4], const NnDr
     for (int u = 0; u < 3; u++) {
         r->samp[u] = d->ii[u].sampler; r->view[u] = white.view;
         if (!(r->tex_on >> u & 1)) continue;
+        const uint64_t tt = prof_ns();
         nn_tex_src(u, &r->tex[u]);
         if (!r->tex[u].w) continue;
         r->view[u] = nn_tex_own(&r->tex[u]);
+        nn_cost.tex += prof_ns() - tt;
         if (!r->view[u]) return NN_TEX;   /* (no room in the upload ring: a later list) */
     }
     r->vp = *d->vp; r->sc = *d->sc; memcpy(r->bc, d->bc, 16); r->ds = *d->ds;
     {   const uint32_t bl = R(0x101);
         r->blended = (uint8_t)(d->k->blend_on && !((bl >> 16 & 15) == 1 && (bl >> 20 & 15) == 0)); }
-    pica_nn_rows_read(d->vi, d->nvlist, r->rows);
     r->cw = cur_c->w; r->ch = cur_c->h; r->nidx = d->nidx; r->nvlist = d->nvlist; r->asize = d->asize;
     memcpy(r->ld, d->ld, sizeof r->ld);
     r->tree_vb = nn_fill_tree_vb(s->slot, d->ld);   /* TREEFILL */
     r->vshadow = malloc(d->asize); r->ishadow = malloc((size_t)d->nidx * 4);
     for (int l = 0; l < 12; l++) if (d->ld[l].used) memcpy(r->vshadow + d->ld[l].roff, g_mem + d->ld[l].src, d->ld[l].len);
     for (uint32_t i = 0; i < d->nidx; i++) r->ishadow[i] = d->fastmap[d->slots[i]];
+    nn_rows(r, d);
     if (nn_guard(r, s, s->n)) {   /* GLITCH3 (a template model's: not recorded, asked for again) */
         r->bad = 1; r->tree_vb = 0;
         if (s->slot < 0) { free(r->vshadow); free(r->ishadow); nn_drop = 1; albw_nn_bad(-1, 0); return NN_BAD; }
     }
+    const uint64_t tp = prof_ns();
     r->voff = nn_put(r->vshadow, d->asize); r->ioff = nn_put(r->ishadow, (VkDeviceSize)d->nidx * 4);
+    nn_cost.put += prof_ns() - tp;
     r->phash = nn_prog_hash(); r->lmask = nn_lut_mask(); r->lhash = nn_lut_hash(r->lmask);
     {   static uint64_t ph[NN_PROGS]; static VkDeviceSize po[NN_PROGS]; int i = 0; while (i < nn_nprog && ph[i] != r->phash) i++;
         if (i == nn_nprog) { if (nn_nprog >= nn_max_prog) { free(r->vshadow); free(r->ishadow); return NN_TABLES; } ph[nn_nprog] = r->phash; po[nn_nprog++] = nn_put(pica_vs_prog, sizeof pica_vs_prog); }
@@ -648,7 +693,7 @@ static void nn_relight_list(void) {
         int left = 0; for (int j = 0; j < s->n; j++) left += !s->r[j].relit && !s->r[j].bad;
         if (left && ++s->relists < 60) continue;
         fprintf(stderr, "pica_vk: native: %s (slot %d): colours taken again: %d of %d draws, %d lists\n", s->name, s->slot, s->n - left, s->n, s->relists);
-        s->relight = 0; nn_gen++; albw_nn_relit(s->slot, ask);
+        s->relight = 0; nn_gen++; albw_nn_relit(s->slot, ask, left);
     }
 }
 /* a land draw of a selected area: recorded if new, else (check) compared */
@@ -669,6 +714,7 @@ static void nn_land(const NnDraw *d, uint32_t va) {
     const int better = r && !r->own && d->own && r->lights;
     if (!r || better) {
         if (!r && s->frozen) { nst.norec++; return; }
+        if (!r && nn_spread() && nn_cost.open <= 2 && nn_cost.ns > (uint64_t)(NN_REC_MS * 1e6)) { s->later = nl.list; nn_cost.left++; nn_drop = 1; return; }   /* CROSSCOST (not drawn either: the guard has not looked at it; the game still draws the area itself) */
         static NnRec tmp;
         const int why = nn_record(&tmp, s, key, d);
         if (why) { if (!r) nn_pend(s, key, d->nidx, why); return; }

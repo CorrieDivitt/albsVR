@@ -1978,6 +1978,14 @@ static void pad_axes(void) {
         rx = na > r0 ? joy_axis[r0] : 0; ry = na > r0 + 1 ? -joy_axis[r0 + 1] : 0;
     } else return;
     input_pad_stick(x, y);
+    {   /* TABLEBACK: View held + the right stick up / down slides the VR table (albw/vr_camera.cpp); the game, the tilt and View's own tap do not get it */
+        extern int albw_vr_table_stick(int view, int ry); extern void albw_pad_combo_fired(void);
+        const int view = gc && SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_BACK);
+        if (albw_vr_table_stick(view, ry)) {
+            if (view) { if (select_waiting) select_spent = 1; input_pad_sdl(SDL_CONTROLLER_BUTTON_BACK, 0); albw_pad_combo_fired(); }
+            ry = 0;
+        }
+    }
     input_pad_rstick(rx, ry);   /* the D-pad when the Aeion abilities are on the right stick (input.c) */
     freelook_stick(rx, ry);
 }
@@ -2984,6 +2992,11 @@ int video_frame(void) {
                     input_pad_sdl(c, down);   /* the pad's state stays true; the game sees none of it while blocked */
                     break;
                 }
+            }
+            if (e.type == SDL_CONTROLLERBUTTONDOWN && (e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP || e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_DOWN) &&
+                !SDL_GameControllerGetButton(pad_of(e.cbutton.which), SDL_CONTROLLER_BUTTON_BACK)) {   /* STORYTILT: in a VR story scene D-pad up / down is how steeply the shot is shown (albw/vr_camera.cpp) */
+                extern int albw_vr_story_steep_step(int dir);
+                if (albw_vr_story_steep_step(e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP ? 1 : -1)) break;
             }
             if (opt_select_layout == 1 && input_pad_control_now(e.cbutton.button) == C_SELECT) {
                 if (select_acts(e.cbutton.button, e.type == SDL_CONTROLLERBUTTONDOWN)) next_layout(); break; }

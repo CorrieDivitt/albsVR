@@ -273,7 +273,9 @@ constexpr uint32_t kNobjBase = kBlock + kBlockSize - kModelTailSize - kNobjSize;
 constexpr uint32_t kNobjKeep = kBlock + 0xC00u, kNobjMagic = 0x4A424F4Eu;                    // {magic, model, resource, heap}: in the block, so a save state brings it
 uint32_t NobjReserve() { return ObjAllOn() ? kNobjSize + kModelTailSize : 0u; }              // (BlockEnd: the slots' heaps stay below)
 
-struct NobjState { int state = 0, got = 0, meshes = 0; unsigned tries = 0; int32_t base = -1; bool had = false; uint32_t lights = 0; };
+struct AlVals { bool ok = false; int set[3] = {0, 0, 0}; uint8_t col[3][16] = {}; float dir[3][3] = {}, amb[3][3] = {}; };   // CROSSCOST (area_light.inc)
+AlVals AlValsOf(int32_t base); bool AlSame(const AlVals& a, const AlVals& b); void AlValsLog(const char* what, const AlVals& a); bool AlKeep(); bool LightLog();
+struct NobjState { int state = 0, got = 0, meshes = 0; unsigned tries = 0; int32_t base = -1; bool had = false; uint32_t lights = 0; AlVals vals; };
 bool AreaLightOn(); uint32_t AlHash(int32_t base);   // LIGHT3 (area_light.inc)   // (had: recorded before)   // state: 0 wanted, 1 recorded, 2 given up
 NobjState nobj_state[kNobjN];
 int nobj_loaded = -1;                  // the kind whose template model is up
@@ -445,6 +447,7 @@ bool NobjLoad(const CPU& at, int k, int32_t light, float lx, float lz) {
     nobj_since = frame_no;
     st.base = light;
     st.lights = AreaLightOn() ? AlHash(light) : 0;   // LIGHT3
+    st.vals = AreaLightOn() ? AlValsOf(light) : AlVals{};
     return true;
 }
 
@@ -677,6 +680,11 @@ void NobjFrame(const CPU& at, float lx, float lz) {
             const int32_t b = NobjWantBase(k, terrain);
             if (!now.count(b)) now[b] = AlHash(b);
             if (!now[b] || now[b] == st.lights || !before.count(b) || before[b] != now[b]) continue;
+            if (AlKeep()) {   // CROSSCOST: other words, the same light
+                const AlVals v = AlValsOf(b); const bool same = AlSame(v, st.vals);
+                if (LightLog()) { AlValsLog((std::string(kNobjKinds[k].name) + " base " + std::to_string(st.base) + ", recorded with").c_str(), st.vals); AlValsLog((std::string(same ? "SAME" : "OTHER") + ", now base " + std::to_string(b)).c_str(), v); }
+                if (same) { st.lights = now[b]; continue; }
+            }
             st.state = 0; st.had = true; again++;
         }
         before.swap(now);

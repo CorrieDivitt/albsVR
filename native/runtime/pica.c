@@ -589,9 +589,11 @@ static void sky_dome_draw(int indexed) {
     memcpy(m, keep, sizeof keep);
 }
 
+unsigned pica_sky_dome_swap = 0x80000000u;   /* the picture the sky dome was last drawn in (albw/room_open.inc) */
 void pica_neighbour_depth(float range[2]) {
     int dome = 0;
     if (vr_xr_stage() >= 2 && (regs[0x2BA] & 0xffff) == 0x107 && regs[0x228] == 168) { dome = sky_dome(); sky_note(dome); }
+    if (dome) { extern unsigned g_gsp_top_swaps; pica_sky_dome_swap = g_gsp_top_swaps; }
     if (dome && sky_far_on()) {
         static unsigned n; static const float eps = 2e-6f;
         const uint32_t fn = regs[0x107] >> 4 & 7, test = regs[0x107] & 1;

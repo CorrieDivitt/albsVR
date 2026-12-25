@@ -75,6 +75,7 @@ static XrGraphicsRequirementsVulkan2KHR g_req;
 static int g_loaded, g_active;   /* g_active: set once init succeeded, cleared on abort */
 static pthread_t g_thr;
 static volatile int g_thr_started, g_stop, g_running;   /* g_running: xrBeginSession done, not yet stopping */
+static int g_pace;   /* PWR_ALBW_VR_PACE_LOG=1: count how long each game picture stayed on the headset (pace_* below). Set once in vr_xr_init; 0 = none of it runs */
 
 static int g_gv;    /* main thread only: it holds the game's queue lock (swapchains made or destroyed) */
 static int g_xh;    /* main thread only: it holds xr_queue_lock */
@@ -577,6 +578,8 @@ static void list_switches(void) {   /* F0 lesson 10: stale switches confounded r
 }
 
 int vr_xr_init(void) {
+    { const char *e = getenv("PWR_ALBW_VR_PACE_LOG"); g_pace = e && !strcmp(e, "1"); }
+    if (g_pace) fprintf(stderr, "vr pace: log on (PWR_ALBW_VR_PACE_LOG=1)\n");
     if (!vr_xr_enabled()) return -1;
     if (g_active) return 0;
     list_switches();
@@ -710,6 +713,7 @@ static struct {
     int pose_ok, pose_fallback; XrPosef pose; double pose_t0;   /* XR thread */
     int offered_logged, first_layers_logged;
     uint32_t label_id;   /* under xr_queue_lock: the pose id of the pair released last (0: unlabelled) */
+    unsigned pace_serial;   /* under xr_queue_lock: pairs released so far (PWR_ALBW_VR_PACE_LOG only) */
     pthread_mutex_t mx;   /* the counters below */
     unsigned copies[2], skips[VR_SKIP_N], layer_frames, releases_total, layer_total, proj_frames, proj_total;
     double iw_sum, iw_max; unsigned iw_n;
@@ -922,6 +926,7 @@ void vr_xr_pic_release(void) {   /* main thread, after the submit and the fence 
         pthread_mutex_lock(&P.mx); P.copies[e]++; P.releases_total++; pthread_mutex_unlock(&P.mx);
     }
     if (nrel == 2) P.label_id = g_pair_id;   /* the label travels with the images: the XR thread builds its layer under this same lock, from the last pair released */
+    if (g_pace && nrel == 2) P.pace_serial++;
     xqh_unlock();
 }
 
@@ -1083,6 +1088,36 @@ static int pic_build_proj(XrCompositionLayerProjection *pl, XrCompositionLayerPr
     return 1;
 }
 
+/* ---------------- PWR_ALBW_VR_PACE_LOG=1: how evenly the pictures reach the headset (measurement only; XR thread only) ----------------
+   A picture = one released eye pair (P.pace_serial). Its hold = from the display time of the first XR frame whose layer showed it to that of the first
+   frame showing a newer one, in headset refreshes (predictedDisplayPeriod), so a refresh we sent no frame for counts too. */
+typedef struct { unsigned held[4], never, longw, even; double wmax; } pace_t;   /* held: 1, 2, 3, 4 or more refreshes */
+static struct { pace_t win, tot; unsigned serial, run_win, run_tot; XrTime first; } PC;   /* serial: the picture on the headset now (0: none) */
+static void pace_wait(double ms) {
+    pace_t *a[2] = { &PC.win, &PC.tot };
+    for (int i = 0; i < 2; i++) { if (ms > 12.0) a[i]->longw++; if (ms > a[i]->wmax) a[i]->wmax = ms; }
+}
+static void pace_break(void) { PC.serial = 0; PC.run_win = PC.run_tot = 0; }   /* a frame without a picture, or the session stopped: the hold in progress is not counted */
+static void pace_shown(unsigned serial, XrTime disp, XrDuration period) {   /* a layer with this picture was accepted by xrEndFrame for this display time */
+    if (serial == PC.serial) return;
+    if (PC.serial && period > 0) {
+        long long n = ((long long)(disp - PC.first) + (long long)period / 2) / (long long)period;
+        const int k = n <= 1 ? 0 : n >= 4 ? 3 : (int)n - 1;
+        const unsigned skipped = serial - PC.serial - 1;   /* released, then replaced before any XR frame took them */
+        PC.win.held[k]++; PC.tot.held[k]++;
+        if (k == 1) {
+            if (++PC.run_win > PC.win.even) PC.win.even = PC.run_win;
+            if (++PC.run_tot > PC.tot.even) PC.tot.even = PC.run_tot;
+        } else PC.run_win = PC.run_tot = 0;
+        if (skipped) { PC.win.never += skipped; PC.tot.never += skipped; PC.run_win = PC.run_tot = 0; }
+    }
+    PC.serial = serial; PC.first = disp;
+}
+static void pace_print(const char *what, const pace_t *c) {
+    fprintf(stderr, "vr pace: %sheld 1:%u 2:%u 3:%u 4+:%u, never shown %u, long waits %u (max %.1f ms), longest even run %u\n",
+            what, c->held[0], c->held[1], c->held[2], c->held[3], c->never, c->longw, c->wmax, c->even);
+}
+
 /* ---------------- the XR thread ---------------- */
 static const char *state_name(int s) {
     static const char *n[] = { "UNKNOWN", "IDLE", "READY", "SYNCHRONIZED", "VISIBLE", "FOCUSED", "STOPPING", "LOSS_PENDING", "EXITING" };
@@ -1189,6 +1224,7 @@ static void *xr_thread(void *arg) {
                 } else if (c->state == XR_SESSION_STATE_STOPPING) {
                     running = 0; g_running = 0;
                     xq_lock(); XrResult r = xrEndSession(g_sess); xq_unlock();
+                    if (g_pace) pace_break();
                     vlog("xrEndSession: %s", rs(r));
                     if (exit_asked) done = 1;
                 } else if (c->state == XR_SESSION_STATE_EXITING || c->state == XR_SESSION_STATE_LOSS_PENDING) {
@@ -1209,7 +1245,8 @@ static void *xr_thread(void *arg) {
         if (done) break;
         if (!running) { struct timespec ts = { 0, 5 * 1000000L }; nanosleep(&ts, NULL); continue; }
         XrFrameWaitInfo wi = { XR_TYPE_FRAME_WAIT_INFO }; XrFrameState fs = { XR_TYPE_FRAME_STATE };
-        double tw0 = now_s(); XrResult r = xrWaitFrame(g_sess, &wi, &fs); tm_add(0, (now_s() - tw0) * 1000.0);
+        double tw0 = now_s(); XrResult r = xrWaitFrame(g_sess, &wi, &fs); const double tw_ms = (now_s() - tw0) * 1000.0; tm_add(0, tw_ms);
+        if (g_pace && r == XR_SUCCESS) pace_wait(tw_ms);
         if (r == XR_SUCCESS) {
             XrFrameBeginInfo bi = { XR_TYPE_FRAME_BEGIN_INFO };
             xq_lock(); double tb1 = now_s(); r = xrBeginFrame(g_sess, &bi); double tb2 = now_s(); xq_unlock();
@@ -1249,6 +1286,10 @@ static void *xr_thread(void *arg) {
                 if (nl) { ei.layerCount = (uint32_t)nl; ei.layers = lp; }
                 double te1 = now_s(); r = xrEndFrame(g_sess, &ei); double te2 = now_s();
                 if (has_low && !XR_SUCCEEDED(r)) lower_fail("xrEndFrame with the panel's layer", r);
+                if (g_pace) {   /* still under xr_queue_lock: pace_serial is the pair this layer shows */
+                    if (!nl) pace_break();
+                    else if (XR_SUCCEEDED(r)) pace_shown(P.pace_serial, fs.predictedDisplayTime, fs.predictedDisplayPeriod);
+                }
                 if (nl && XR_SUCCEEDED(r)) {
                     pthread_mutex_lock(&P.mx); P.layer_frames++; P.layer_total++; if (is_proj) { P.proj_frames++; P.proj_total++; } pthread_mutex_unlock(&P.mx);
                     if (is_proj && CAP.on) {
@@ -1297,10 +1338,12 @@ static void *xr_thread(void *arg) {
                  fwn ? fws / fwn : 0.0, fwm, fwn, fwt);
             memset(P.tm, 0, sizeof P.tm);
             if (vr_xr_live()) label_stats_print("OpenXR, per 300 XR frames", t - last_log);
+            if (g_pace) { pace_print("", &PC.win); memset(&PC.win, 0, sizeof PC.win); PC.run_win = 0; }
             xr_frames = 0; last_game = g; last_pres = p; last_log = t;
         }
     }
     g_running = 0;   /* the main thread stops using the swapchains */
+    if (g_pace) pace_print("total: ", &PC.tot);
     vlog("thread: exiting");
     return NULL;
 }

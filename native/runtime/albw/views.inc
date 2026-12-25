@@ -158,6 +158,50 @@ struct {
     char name[64] = "", running[64] = ""; const char* why = "";
 } g_st;
 std::atomic<bool> g_story_on{false};   // R3 (video.c) asks
+
+// ---- STORYTILT: a story shot steeper than a limit is shown at the limit ----
+//   PWR_ALBW_VR_STORY_STEEP=<degrees down, 30..90>   default 30; 90 = as the game has it; off (or 0) = none of this, and the D-pad stays the game's
+// In a story scene D-pad up / down changes the limit 5 degrees at a time (30..90), kept for the rest of the session. The eye moves on the arc about the shot's subject
+// (the shot's convergence depth): same distance, same side, so the subject stays in the middle and the same size. No roll is added. Level-listed scenes are left alone.
+struct {
+    bool enabled = true; std::atomic<int> want{30}; std::atomic<bool> live{false};   // live: a story view has the frame (the D-pad is ours)
+    double now = 30.0;   // the limit in use: eased towards `want`
+} g_ss;
+// how steeply a shot of steepness s is shown under limit L: s up to L - 5, L from L + 5, a smooth bend between (no kink when a camera move passes it)
+double SteepShown(double s, double L) {
+    if (L >= 90.0 || s <= L - 5.0) return s;
+    return s >= L + 5.0 ? L : s - (s - L + 5.0) * (s - L + 5.0) / 20.0;
+}
+double SteepOf(const float V[12]) {   // degrees the camera looks down
+    double U[3] = {g_t.up[0], g_t.up[1], g_t.up[2]}; if (!Norm(U)) return 0.0;
+    const double s = V[8] * U[0] + V[9] * U[1] + V[10] * U[2];   // (row 2 is the camera's back: its rise is the look's fall)
+    return std::asin(std::fmax(-1.0, std::fmin(1.0, s))) * 57.29577951308232;
+}
+// V -> T: the camera swung about the point D game units along its look, until it looks down no more steeply than the limit allows. Returns the degrees swung (0: T = V)
+double StorySteep(const float V[12], float T[12], double D) {
+    std::memcpy(T, V, 12 * sizeof(float));
+    if (!g_ss.enabled) return 0.0;
+    const double s = SteepOf(V), turn = s - SteepShown(s, g_ss.now);
+    if (turn < 0.01) return 0.0;
+    double U[3] = {g_t.up[0], g_t.up[1], g_t.up[2]}; Norm(U);
+    double w[3] = {-V[8], -V[9], -V[10]}, a[3];
+    Cross(w, U, a);   // the camera's level right-hand axis
+    if (std::sqrt(Dot(a, a)) < 0.02) { const double q = V[0] * U[0] + V[1] * U[1] + V[2] * U[2]; for (int c = 0; c < 3; c++) a[c] = V[c] - q * U[c]; }   // straight down: the camera's own right
+    if (!Norm(a)) return 0.0;
+    const double r = turn * 0.017453292519943295, co = std::cos(r), si = std::sin(r);
+    double row[3][3], eye[3], P[3];
+    for (int i = 0; i < 3; i++) {
+        double v[3] = {V[i*4], V[i*4+1], V[i*4+2]}, x[3]; Cross(a, v, x); const double av = Dot(a, v);
+        for (int c = 0; c < 3; c++) row[i][c] = v[c] * co + x[c] * si + a[c] * av * (1.0 - co);
+    }
+    for (int c = 0; c < 3; c++) { eye[c] = -(V[c] * V[3] + V[4+c] * V[7] + V[8+c] * V[11]); P[c] = eye[c] + D * w[c]; }
+    for (int c = 0; c < 3; c++) eye[c] = P[c] + D * row[2][c];   // back from the subject along the new back axis
+    for (int i = 0; i < 3; i++) {
+        for (int c = 0; c < 3; c++) T[i*4+c] = static_cast<float>(row[i][c]);
+        T[i*4+3] = static_cast<float>(-Dot(row[i], eye));
+    }
+    return turn;
+}
 struct SceneRuleEntry { char name[64]; int mode; };
 SceneRuleEntry g_scene_list[64]; int g_scene_n;
 void StoryList(const char* e) {
@@ -223,6 +267,12 @@ bool StoryFrame(u32 cam, const float V[12]) {
         std::snprintf(g_st.name, sizeof g_st.name, "%s", nm);
         if (snap && !g_st.shot.settle) std::fprintf(stderr, "vr view: story shot %u of \"%s\": eye %.2f %.2f %.2f pitch %.1f, subject %.2f away, closer %.2f units, %.2f units a metre\n", g_st.shot.cuts, nm, e[0], e[1], e[2],
                                                     std::asin(std::fmax(-1.0, std::fmin(1.0, w[1]))) * 57.2958, g_st.shot.D, ShotCloser(g_st.shot), g_st.k);
+        if (snap && !g_st.shot.settle && g_ss.enabled && mode != SceneLevel)
+            std::fprintf(stderr, "vr story steep: shot %u looks down %.1f deg, shown at %.1f (limit %d)\n", g_st.shot.cuts, SteepOf(V), SteepShown(SteepOf(V), g_ss.now), g_ss.want.load());
+    }
+    {   // STORYTILT: the limit in use follows the asked one, smoothly in a scene, at once outside
+        const double want = g_ss.want.load();
+        g_ss.now = on && std::fabs(want - g_ss.now) > 0.05 ? g_ss.now + (want - g_ss.now) * 0.12 : want;
     }
     g_st.why = why;
     g_st.on = on;
@@ -413,6 +463,15 @@ void ViewsInstall() {
     if (const char* e = std::getenv("PWR_ALBW_VR_STORYCAM")) if (*e) g_vs.story = *e != '0';
     if (const char* e = std::getenv("PWR_ALBW_VR_OPENING_SIZE")) if (*e) { const double v = std::atof(e); if (v >= 1.0 && v <= 2.5) g_vs.size = v; }
     StoryList(std::getenv("PWR_ALBW_VR_STORY_SCENES"));
+    if (const char* e = std::getenv("PWR_ALBW_VR_STORY_STEEP")) if (*e) {
+        char* p; const double v = std::strtod(e, &p);
+        if (!std::strcmp(e, "off") || (p != e && v == 0.0)) g_ss.enabled = false;
+        else if (p != e && v >= 30.0 && v <= 90.0) { g_ss.want.store(static_cast<int>(std::lround(v))); g_ss.now = g_ss.want.load(); }
+        else std::fprintf(stderr, "vr story steep: PWR_ALBW_VR_STORY_STEEP=%s not understood (30 to 90 degrees, or off); %d\n", e, g_ss.want.load());
+    }
+    if (!g_vs.story) g_ss.enabled = false;
+    if (g_ss.enabled) std::fprintf(stderr, "vr story steep: story shots look down %d deg at the most (PWR_ALBW_VR_STORY_STEEP=<30..90>, 90 = as the game, off); in a scene D-pad up / down changes it 5 deg\n", g_ss.want.load());
+    else std::fprintf(stderr, "vr story steep: off\n");
     if (const char* e = std::getenv("PWR_ALBW_VR_SLIDE")) if (*e) { char* p; const double v = std::strtod(e, &p); if (p != e && v >= 0.0 && v <= 10.0) g_sl.sec = v; else std::fprintf(stderr, "vr slide: PWR_ALBW_VR_SLIDE=%s not understood (seconds, 0 to 10); %.1f\n", e, g_sl.sec); }
     if (const char* e = std::getenv("PWR_ALBW_VR_SLIDE_TRACE")) g_sl.trace = *e && *e != '0';
     if (!g_vs.story) g_sl.sec = 0.0;

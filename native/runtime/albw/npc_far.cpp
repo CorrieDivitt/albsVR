@@ -11,13 +11,22 @@
 // switches (0x1C47AC, 0x1C47CC); and, with NPC_FAR, the Mountaineers, whose after-run is 0x4BC9C8. No enemies. While one
 // is kept, what the game does because "the model is on" is held back: the chest's after-run request to the marker
 // (0x26FC20 / 0x26F748) and the hit switch's after-run (0x1C4410 returns at once, as with the model off).
+// PWR_ALBW_NPC_RUN (default on; =0: off): villagers (profile "Npc...", after-run 0x4BC9E8) past the distance limit RUN as if they
+// were near, in VR, in the area Link is in: the limit actor+0x3AC is raised from the entry of the range test to the
+// after-run of the same tick, then put back, so nothing of it stays in the actor (or in a state saved then). The room test,
+// the event check 0x4ECEB0, +0x860 and +0x85E still count. (The game's own "no limit", -1, is written by vt+0x80 0x4BD5CC
+// when it starts a villager on a path; it would skip the room test too.) NPC_FAR / NPC_IDLE see nothing out of range then.
+// Tests only: PWR_ALBW_NPC_RUN_FLIP=<ticks> turns it off and on every so many ticks (off first); PWR_ALBW_NPC_RUN_LOG=1
+// tells each villager's place and animation twice a second and the time their runs take.
 // Facts read from the USA code.bin (research\evidence\NPC1, NPC2, CHEST1, NPCANIM); no code taken from elsewhere.
 //   0x4BFD14 vt+0x34 of the villager classes: the range test, and on a change 0x4CF478(model, 0/1), +0x915 = 1 while out
 //   0x4BC9E8 vt+0x20 (after the run), r1 = the run status (0 not run), every game tick
 //   0x14F794: d2 = x*x + y*y of actor+0x3D0 in the game camera's view (*(*0x708998+0x18)+0x118), limit actor+0x3AC
 #include "albw.h"
 #include "cpu.h"
+#include <chrono>
 #include <cstdio>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -414,6 +423,107 @@ void FarTick(CPU* c) {
     v.drawn = want;
     if (g_idle && want && !status) Idle(at, a, v);
 }
+
+// ---- PWR_ALBW_NPC_RUN ----
+constexpr float kNoLimit = 1e9f;
+bool g_run, g_run_log;
+unsigned g_run_flip;
+uint32_t g_run_step;          // game ticks (the actor loop's calls)
+uint32_t g_raised, g_raised_from;   // the actor whose limit is raised just now (0: none), and its own limit's bits
+struct Runner { uint32_t vt = 0, runs = 0, seen = 0; float x = 0, z = 0, went = 0; };
+std::map<uint32_t, Runner> g_runners;
+struct RunSums { unsigned raised = 0, ran = 0, held = 0, ticks = 0, all = 0; double far_ms = 0, all_ms = 0; } g_sum;
+std::chrono::steady_clock::time_point g_run_from;
+uint32_t g_run_timed;
+
+bool RunOn() { return albw_vr2_on() && (!g_run_flip || (g_run_step / g_run_flip) % 2 == 1); }
+uint32_t Bits(float f) { uint32_t w; std::memcpy(&w, &f, 4); return w; }
+void PutBack() {
+    // (left alone when the run wrote a limit of its own, as 0x4BD5CC does)
+    if (g_raised && R32(g_raised + 0x3AC) == Bits(kNoLimit)) wr32(g_raised + 0x3AC, g_raised_from);
+    g_raised = 0;
+}
+// the range test's entry, r0 the actor
+void RunRange(CPU* c) {
+    PutBack();
+    const uint32_t a = c->r[0];
+    if (g_in_ours || !Mapped(a + 0x915) || R32(R32(a) + 0x20) != kAfterRun) return;
+    if (g_run_log) { g_run_timed = a; g_run_from = std::chrono::steady_clock::now(); }
+    if (!RunOn()) return;
+    const float limit = Fl(a + 0x3AC);
+    float d2 = 0;
+    if (!(limit >= 0.f) || !Distance2(a, &d2) || !(d2 > limit)) return;   // the game lets it run by itself
+    const bool npc = !std::strncmp(Name(a), "Npc", 3);
+    Runner& r = g_runners[a];
+    if (r.vt != R32(a) || g_run_step - r.seen > 600) {
+        r = Runner{R32(a), 0, g_run_step, Fl(a + 0x3D0), Fl(a + 0x3D8), 0};
+        static unsigned told;
+        if (told < 200) {
+            told++;
+            std::fprintf(stderr, "albw: npc run: %s (%08x vt %08x) at %.2f %.2f %.2f is past its limit (d2 %.1f, limit %.1f): %s\n", Name(a), a, R32(a), Fl(a + 0x3D0), Fl(a + 0x3D4), Fl(a + 0x3D8), d2, limit,
+                         npc ? "run from here on" : "left alone, no Npc profile");
+        }
+    }
+    r.seen = g_run_step;
+    if (!npc) return;
+    g_raised = a;
+    g_raised_from = Bits(limit);
+    wr32(a + 0x3AC, Bits(kNoLimit));
+}
+// the after-run, r0 the actor, r1 the status (0: not run); before FarTick, which reads the limit
+void RunAfter(CPU* c) {
+    const uint32_t a = c->r[0], status = c->r[1];
+    if (g_in_ours) return;
+    const bool raised = g_raised == a && a;
+    PutBack();
+    if (raised) {
+        Runner& r = g_runners[a];
+        g_sum.raised++;
+        if (status) { g_sum.ran++; r.runs++; } else g_sum.held++;
+        const float dx = Fl(a + 0x3D0) - r.x, dz = Fl(a + 0x3D8) - r.z, d = dx * dx + dz * dz;
+        if (d < 4.f) r.went += std::sqrt(d);
+        r.x += dx; r.z += dz;
+    }
+    if (g_run_log && g_run_timed == a && a) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g_run_from).count();
+        g_run_timed = 0;
+        g_sum.all++; g_sum.all_ms += ms;
+        if (raised) g_sum.far_ms += ms;
+        static unsigned lines;
+        if ((g_run_step + a / 16) % 15 == 0 && lines < 30000 && Mapped(a + 0x7B0)) {
+            lines++;
+            const Anim n = ReadAnim(R32(a + 0x7AC));
+            float d2 = 0; Distance2(a, &d2);
+            std::fprintf(stderr, "npcrun: t %u on %d %s %08x raised %d status %u out %u at %.2f %.2f %.2f d2 %.0f anim '%s' frame %.1f event %d\n", g_run_step, RunOn() ? 1 : 0, Name(a), a, raised ? 1 : 0, status, R8(a + 0x915),
+                         Fl(a + 0x3D0), Fl(a + 0x3D4), Fl(a + 0x3D8), d2, n.name, n.frame, EventOn() ? 1 : 0);
+        }
+    }
+}
+// once a game tick, before the actors
+void RunStep() {
+    PutBack();
+    static bool was;
+    const bool on = RunOn();
+    const unsigned window = g_run_log ? 150 : 900;
+    if (g_sum.ticks && (on != was || g_sum.ticks >= window)) {
+        unsigned people = 0, ran = 0, moved = 0;
+        for (auto& [a, r] : g_runners) {
+            if (r.runs) { ran++; if (r.went > 0.1f) moved++; }
+            if (r.vt && g_run_step - r.seen <= g_sum.ticks) people++;
+            r.runs = 0; r.went = 0;
+        }
+        if (g_sum.raised || g_run_log) {
+            std::fprintf(stderr, "albw: npc run: tick %u, %u ticks %s: %u far villagers seen, %u ran, %u of them moved; a tick: %.1f limits raised, %.1f ran, %.1f held by the game (event or other)", g_run_step, g_sum.ticks, was ? "ON" : "off",
+                         people, ran, moved, double(g_sum.raised) / g_sum.ticks, double(g_sum.ran) / g_sum.ticks, double(g_sum.held) / g_sum.ticks);
+            if (g_run_log) std::fprintf(stderr, "; range test to after-run: all %.1f villagers %.3f ms, the far ones %.3f ms", double(g_sum.all) / g_sum.ticks, g_sum.all_ms / g_sum.ticks, g_sum.far_ms / g_sum.ticks);
+            std::fprintf(stderr, "\n");
+        }
+        g_sum = {};
+    }
+    was = on;
+    g_run_step++;
+    g_sum.ticks++;
+}
 }  // namespace
 
 extern "C" void albw_npc_far_install(void) {
@@ -425,7 +535,10 @@ extern "C" void albw_npc_far_install(void) {
     g_obj = o && *o == '1';
     const char* i = std::getenv("PWR_ALBW_NPC_IDLE");
     g_idle = i && *i == '1' && g_far;
-    if (!g_trace && !g_far && !g_obj) return;
+    const char* u = std::getenv("PWR_ALBW_NPC_RUN");
+    g_run = !(u && *u == '0');
+    if (!g_run) std::fprintf(stderr, "albw: npc run: off (PWR_ALBW_NPC_RUN=0)\n");
+    if (!g_trace && !g_far && !g_obj && !g_run) return;
     // the functions' first instructions as the USA game has them
     if (rd32(kRange) != 0xE92D4070u || rd32(kAfterRun) != 0xE92D4070u || rd32(kModelOn) != 0xE92D41F0u || rd32(kShadowOn) != 0xE590001Cu) {
         std::fprintf(stderr, "albw: npc: NOT installed: the villagers' functions are not as expected (%08x %08x %08x)\n", rd32(kRange), rd32(kAfterRun), rd32(kModelOn));
@@ -440,6 +553,14 @@ extern "C" void albw_npc_far_install(void) {
     if (g_idle && (rd32(kAnimStep) != 0xE92D47F0u || rd32(kAnimBones) != 0xE92D4FF0u || rd32(0x169E48) != 0xED940A22u)) {
         std::fprintf(stderr, "albw: npc idle: NOT installed: the animation functions are not as expected\n");
         g_idle = false;
+    }
+    if (g_run) {   // (before FarTick on the same address: the limit is the actor's own again when that reads it)
+        const char* w = std::getenv("PWR_ALBW_NPC_RUN_FLIP");
+        const char* l = std::getenv("PWR_ALBW_NPC_RUN_LOG");
+        g_run_flip = w ? static_cast<unsigned>(std::strtoul(w, nullptr, 10)) : 0u;
+        g_run_log = l && *l == '1';
+        const bool set = rt_add_call_hook(kRange, RunRange) && rt_add_call_hook(kAfterRun, RunAfter) && rt_add_call_hook(kActors, [](CPU*) { RunStep(); });
+        std::fprintf(stderr, "albw: npc run: on (PWR_ALBW_NPC_RUN=0: off): in VR, villagers past the game's distance limit run as if they were near (%s)\n", set ? "hooks set" : "NOT working: hook table full");
     }
     if (g_obj) {
         const bool set = rt_add_call_hook(kModelOn, StillSwitch) && rt_add_call_hook(kMark, [](CPU* c) { HoldMark(c, kMarkFrom, "request"); }) &&

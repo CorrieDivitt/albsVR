@@ -24,7 +24,14 @@ struct AlLight { uint32_t col[4] = {0, 0, 0, 0}; float dir[3] = {0, -1, 0}; bool
 std::map<std::string, std::vector<AlEntry>> al_file;
 std::map<std::string, AlLight> al_light;
 struct AlGroup { AlDef def; bool used = false, bad = false; unsigned last = 0; } al_group[kAlGroups];
-struct AlSlot { uint32_t stamp = 0; int group = -1; unsigned bound = 0; bool fresh = false; } al_slot[64];
+struct AlSlot { uint32_t stamp = 0; int group = -1; unsigned bound = 0; bool fresh = false; bool good = false; AlDef def; } al_slot[64];   // (CROSSCOST: good: the record holds def's colours)
+// CROSSCOST (2026-12-24): at every crossing the game sets the base of all models to 0, so each copy is bound again; that alone took the colours of ~40 records again although the light
+//   was the same, and the objects' records were made again for a difference in words nobody lights with. PWR_ALBW_LIGHT_KEEP=1 (default; 0: as LIGHT3): a record is taken again only when
+//   the light's values are others than those it was made with, and the copies are asked for two a frame, nearest first.
+bool AlKeep() { static const bool v = [] { const char* e = std::getenv("PWR_ALBW_LIGHT_KEEP"); const bool on = !(e && *e == '0');
+    std::fprintf(stderr, "albw: area light: PWR_ALBW_LIGHT_KEEP=%d (1: a record's colours are taken again only when the light's values changed)\n", on ? 1 : 0); return on; }(); return v; }
+std::vector<std::pair<float, int>> al_queue;   // (the farthest first)
+std::atomic<int> al_left[64];                  // the renderer's last round: draws whose colours it could not take
 std::atomic<uint32_t> al_ask[64];   // the renderer is to take the slot's colours again: the stamp (0: no)
 
 uint32_t AlManager() {   // the light manager (the global 001D74E8 and 0016B8DC read): +0x10 the sets' registers, +0x284 the 51 places
@@ -91,6 +98,35 @@ uint32_t AlHash(int32_t base) {
         for (uint32_t o = 0x18; o < 0x24; o += 4) mix(rd32(e + o));
     }
     return h ? h : 1;
+}
+// the same three sets' values (CROSSCOST)
+AlVals AlValsOf(int32_t base) {
+    AlVals v; const uint32_t G = AlManager(); if (!G || base < 0 || base + 3 > kAlSets) return v;
+    v.ok = true;
+    for (int j = 0; j < 3; j++) {
+        const uint32_t e = G + 0x284 + static_cast<uint32_t>(base + j) * 0x38, L = rd32(e);
+        if (L < 0x00100000u || !k_region_state(L + 0x50) || !rd32(L)) continue;
+        const uint32_t arr = rd32(L + 8), l = arr >= 0x00100000u && k_region_state(arr) ? rd32(arr) : 0;
+        if (l < 0x00100000u || !k_region_state(l + 0x4C)) continue;
+        v.set[j] = 1; std::memcpy(v.col[j], g_mem + l + 0x30, 16); std::memcpy(v.dir[j], g_mem + l + 0x40, 12); std::memcpy(v.amb[j], g_mem + e + 0x18, 12);
+    }
+    return v;
+}
+bool AlSame(const AlVals& a, const AlVals& b) {   // (within one step of a colour, and of the light directions' 11 bits)
+    if (a.ok != b.ok) return false;
+    for (int j = 0; j < 3; j++) {
+        if (a.set[j] != b.set[j]) return false;
+        for (int i = 0; i < 16; i++) if (std::abs(static_cast<int>(a.col[j][i]) - static_cast<int>(b.col[j][i])) > 1) return false;
+        for (int i = 0; i < 3; i++) if (!(std::fabs(a.dir[j][i] - b.dir[j][i]) < .001f) || !(std::fabs(a.amb[j][i] - b.amb[j][i]) < .004f)) return false;
+    }
+    return true;
+}
+void AlValsLog(const char* what, const AlVals& a) {
+    std::string s; char b[200];
+    for (int j = 0; j < 3; j++) {
+        std::snprintf(b, sizeof b, " [%d", a.set[j]); s += b; for (int i = 0; i < 16; i++) { std::snprintf(b, sizeof b, "%s%02x", i % 4 ? "" : " ", a.col[j][i]); s += b; }
+        std::snprintf(b, sizeof b, " dir %.6f %.6f %.6f around %.6f %.6f %.6f]", a.dir[j][0], a.dir[j][1], a.dir[j][2], a.amb[j][0], a.amb[j][1], a.amb[j][2]); s += b; }
+    std::fprintf(stderr, "albw: light log: %s:%s\n", what, s.c_str());
 }
 // a group's three sets in the table's places (written once, and again when the game has emptied them)
 bool AlWrite(int g) {
@@ -179,7 +215,15 @@ void AreaLightFrame(const CPU& at) {
     if (!AreaLightOn() || !AlManager()) return;
     for (int g = 0; g < kAlGroups; g++) if (al_group[g].used && !al_group[g].bad) AlWrite(g);
     if (frame_no % 10 == 5 && HoAreaNow() < 0) AlCheckGame(at);
+    for (int n = 0; n < 2 && !al_queue.empty(); ) {   // CROSSCOST: two copies a frame, nearest first
+        const int i = al_queue.back().second; al_queue.pop_back();
+        const SlotRec s = ReadSlot(i); AlSlot& v = al_slot[i]; const uint32_t st = slot_stamp[i].load();
+        if (s.area < 0 || s.area >= static_cast<int>(areas.size()) || v.stamp != st || v.fresh || s.area == g_game_area || s.area == HoAreaNow() || nn_slot[i].ours.load() != st) continue;
+        v.fresh = true; al_left[i].store(-1); al_ask[i].store(st); n++;
+        std::fprintf(stderr, "albw: area light: %s slot %d: sets %d.. (%s), its record's colours taken again (frame %u)\n", areas[s.area].archive.c_str(), i, kAlFirst + v.group * 3, v.def.bg[0].c_str(), frame_no);
+    }
     if (frame_no % 10 != 0) return;
+    al_queue.clear();
     for (int i = 0; i < kSlots && i < 64; i++) {
         const SlotRec s = ReadSlot(i);
         if (s.area < 0 || !s.model || s.area >= static_cast<int>(areas.size()) || !k_region_state(s.model + 0x160)) continue;
@@ -187,9 +231,22 @@ void AreaLightFrame(const CPU& at) {
         const uint32_t st = slot_stamp[i].load(); AlSlot& v = al_slot[i];
         const bool other = static_cast<int32_t>(rd32(s.model + 0x15c)) != b;
         if (other) LightSetBind(at, s.model, b);
+        if (AlKeep()) {
+            const AlDef& d = al_group[(b - kAlFirst) / 3].def;
+            const bool changed = v.stamp != st || !(v.def == d);
+            v.group = (b - kAlFirst) / 3;
+            if (changed) { v.stamp = st; v.def = d; v.good = false; }
+            // (bound right at the last look and at this one, and the round is over: its colours are def's. Else, bound again: from the start)
+            else if (!other && !v.good && v.fresh && al_ask[i].load() != st && al_left[i].load() == 0) v.good = true;
+            if (changed || (other && !v.good)) { v.bound = frame_no; v.fresh = false; }
+            else if (!v.good && !v.fresh && frame_no - v.bound >= 10 && s.area != g_game_area && s.area != HoAreaNow() && nn_slot[i].ours.load() == st)
+                al_queue.push_back({(areas[s.area].x - lod_head[0]) * (areas[s.area].x - lod_head[0]) + (areas[s.area].z - lod_head[2]) * (areas[s.area].z - lod_head[2]), i});
+            continue;
+        }
         if (v.stamp != st || other || v.group != (b - kAlFirst) / 3) { v.stamp = st; v.group = (b - kAlFirst) / 3; v.bound = frame_no; v.fresh = false; }
         // (10 frames on, the sets have been through the game's own update: the record's colours are taken again, whatever it was made with)
         else if (!v.fresh && frame_no - v.bound >= 10 && s.area != g_game_area && s.area != HoAreaNow() && nn_slot[i].ours.load() == st) { v.fresh = true; al_ask[i].store(st);
             std::fprintf(stderr, "albw: area light: %s slot %d: sets %d.. (%s), its record's colours taken again (frame %u)\n", areas[s.area].archive.c_str(), i, b, al_group[v.group].def.bg[0].c_str(), frame_no); }
     }
+    std::sort(al_queue.begin(), al_queue.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
 }

@@ -1,6 +1,7 @@
 // ROOMWALL (2026-12-24): small rooms open towards the viewer. Part of neighbours.cpp, outside its namespace (after straighten_api.inc). No code taken from elsewhere.
 //   PWR_ALBW_ROOM_OPEN=1|0   default 1: indoors and in small caves (one model, at most 36 units wide), table view only; 0: nothing is read and nothing left out
 //   PWR_ALBW_ROOM_OPEN_TEST=<s>:<0|1>,...   a test: off and on at those seconds of this thread's clock
+//   PWR_ALBW_ROOM_BLACK=1|0   default 1 (H94): in a room this covers, what nothing is drawn over is cleared black, not the VR sky's blue (pica_vk.c)
 // The game draws a wall's inner face from one side only, so the wall nearest the viewer is already open. What stands in the way is the room model's wall TOP (a flat ring
 // around the room), its corner posts, and the door's and windows' niches with their glow. All of it belongs to a side of the room:
 //   side = the plane of tall upright faces with at least 90 % (a slanting one 98.5 %) of the floor on its inner side (the largest one per direction, 15-degree steps)
@@ -11,6 +12,7 @@
 extern "C" int albw_vr_room_eye(float e[3]);   // vr_camera.cpp: 1 in the table view
 extern "C" unsigned g_gsp_top_swaps;
 extern "C" double albw_test_clock(double t0);
+extern "C" unsigned pica_sky_dome_swap;   // pica.c: the picture the sky dome was last drawn in
 namespace {
 struct RoomSide { float dx, dz, off, area; int deg; float s0, s1; };   // (s0..s1: how far it runs along itself)
 struct RoomMesh { uint32_t stride = 0; std::vector<uint8_t> verts; std::map<std::array<uint32_t, 3>, uint32_t> tri; std::string name; std::vector<uint32_t> at; bool told = false; };
@@ -188,10 +190,24 @@ void RoomArea(uint32_t word) {   // a thread of its own: about 0.1 s an area
     }
     if (room_want.load() == word) room_set.store(set, std::memory_order_release);
 }
+std::atomic<int> room_black{0};   // the picture in hand is of a small room, with no sky dome in it
 }  // namespace
+// pica_vk.c, the VR sky clear: 1 = black instead of the sky's colour
+extern "C" int albw_room_black(void) {
+    static const bool on = [] { const char* e = std::getenv("PWR_ALBW_ROOM_BLACK"); const bool m = !(e && *e == '0');
+                                std::fprintf(stderr, "albw: room black: %s (PWR_ALBW_ROOM_BLACK=1|0: black, not the VR sky's colour, round a small room)\n", m ? "on" : "off"); return m; }();
+    return on && room_black.load() != 0;
+}
 // pica_sw.c, an indexed triangle list of the game's own, idx its vertex numbers (GX thread): the triangles of the sides the viewer is behind taken out; the new count
 extern "C" uint32_t albw_room_open(uint32_t* idx, uint32_t n, uint32_t vb, uint32_t stride) {
-    if (!RoomOn() || !vb || areas_state.load() != 2) return n;
+    if (!RoomOn() || !vb) return n;
+    if (const int st = areas_state.load(); st != 2) {
+        // H94: the areas are first asked for outdoors (FrameHook). A quick state loaded in a house in a new process never got there, and no room opened: ask indoors too
+        const uint32_t m = st == 0 && k_region_state(0x709DF8) ? rd32(0x709DF8) : 0;
+        const uint32_t course = m && k_region_state(m) && k_region_state(m + 0x1F) ? rd32(m + 0x18) & 0xFF : 0;
+        if (course >= 2 && course <= 5 && !areas_state.exchange(1)) { std::fprintf(stderr, "albw: room open: indoors before the areas were read: reading them now\n"); std::thread(ReadAreas).detach(); }
+        return n;
+    }
     static unsigned swap = 0xFFFFFFFFu; static uint32_t area = 0xFFFFFFFFu, hidden[8] = {0}; static bool live = false;
     if (swap != g_gsp_top_swaps) {   // once a picture
         swap = g_gsp_top_swaps;
@@ -201,6 +217,7 @@ extern "C" uint32_t albw_room_open(uint32_t* idx, uint32_t n, uint32_t vb, uint3
         const RoomSet* s = room_set.load(std::memory_order_acquire);
         float e[3]; const bool eye = s && !s->rooms.empty() && albw_vr_room_eye(e) != 0;
         live = eye;
+        room_black.store(s && !s->rooms.empty() && swap - pica_sky_dome_swap > 3u ? 1 : 0);   // (a room that draws the sky dome keeps the blue)
         static const char* test = std::getenv("PWR_ALBW_ROOM_OPEN_TEST");
         if (live && test) {
             const double t = albw_test_clock(0); int want = 1;

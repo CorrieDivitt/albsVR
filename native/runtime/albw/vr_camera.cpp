@@ -22,7 +22,7 @@
 // pose (the fixed one of 2a, the first valid views) put it in the tracking space; only the head moves against it: view = k Rh^T (t0 + Q (g - g0) / k - ph).
 // The eye separation, the per-eye field of view (the session's reference field, constant) and the culling (that field x the margin, about the eye views the
 // game derives from this central view) are as in 2a. The id is what labels the picture (gsp.c, pica_vk.c, vr_xr.c).
-//   PWR_ALBW_VR_TABLE=<height m below the head>,<distance m ahead>,<k game units per metre>   default 0.5,0.6,36
+//   PWR_ALBW_VR_TABLE=<height m below the head>,<distance m ahead>,<k game units per metre>   default 0.5,1.22,12 (Link 22 degrees below eye level; 0.5,0.9,12 and 0.5,0.6,12 = the earlier defaults)
 // ZOOMLIVE: live zoom while playing (stage 3 only), k changed each P1 (PWR_ALBW_VR_ZOOM: default on; 0 = off, k stays VR_TABLE's and no input is taken).
 //   PWR_ALBW_VR_ZOOM_CONTROL=dpad|stick   default dpad: D-pad right = closer, left = further out (in play; the D-pad's left/right then no longer walks Link). stick: the right stick
 //                                    left/right (dead zone 25%, only when |x| > 2|y|); it takes the game's camera look-around to the sides away (the game gets that stick as its D-pad).
@@ -88,7 +88,7 @@ std::atomic<bool> g_vr2_ready{false};   // the fixed pose is held and the hooks 
 vr_fixed_t g_fx;                    // the fixed pose (copied once; constant afterwards, except centre_pos/centre_rot after a RECENTER1 re-centre)
 std::mutex g_fx_mx;                 // RECENTER1: guards g_fx.centre_* against HudPlace (render thread) while Recentre (game thread) writes them, and g_panel
 void Recentre();                    // RECENTER1, defined after HudPlace
-struct { float h = 0.5f, d = 0.6f, k = 36.f, pivot = 21.4f, up[3] = {0.f, 1.f, 0.f}, cull = 1.15f; } g_t;
+struct { float h = 0.5f, d = 1.22f, k = 12.f, pivot = 21.4f, up[3] = {0.f, 1.f, 0.f}, cull = 1.15f; } g_t;
 // ---- CUT1: scripted-camera handling (PWR_ALBW_VR_CUTSCENE) ----
 enum { CsOff, CsTable, CsCamera };
 struct {
@@ -175,6 +175,12 @@ void LightDirKeep(u32 id, const float V[12], const float N[12]) {
 double Dot(const double* a, const double* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 void Cross(const double* a, const double* b, double* o) { o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0]; }
 bool Norm(double* a) { const double l = std::sqrt(Dot(a, a)); if (!(l > 1e-9)) return false; a[0] /= l; a[1] /= l; a[2] /= l; return true; }
+
+// ---- the notice (STORYTILT, TABLEBACK): a number in both eyes for a moment, painted by pica.frag. a: the table's distance in tenths of a metre (0: none); b: degrees ----
+std::atomic<int> g_note_a{0}, g_note_b{0};
+std::atomic<long long> g_note_until{0};
+long long NowMs() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+void Notice(int a, int b) { g_note_a.store(a); g_note_b.store(b); g_note_until.store(NowMs() + 2000); }
 
 #include "fpv.inc"   // FPV1: first person (PWR_ALBW_FPV)
 #include "views.inc"   // CAMERAS: the view selector (title, opening, story scenes)
@@ -478,13 +484,64 @@ bool ZoomFrame(bool reset) {
     return sideways && in_play;
 }
 
+// ---- TABLEBACK: the table nearer / further while playing: View held + the right stick up / down (video.c hands the stick here, the game and the tilt do not get it) ----
+//   PWR_ALBW_VR_TABLE_SLIDE=0   off (the distance stays PWR_ALBW_VR_TABLE's and View + stick is as before)
+//   PWR_ALBW_VR_TABLE_TEST=<s>:<d>,...   a test: the distance set at those times
+// 0.5 to 1.8 m, height unchanged; R3 = the start's distance. The stick tilt's own angle follows, the world itself does not turn.
+bool g_table_slide = true;
+std::atomic<int> g_table_take{0}, g_table_ry{0};
+void TableSlideFrame(bool reset) {
+    static std::chrono::steady_clock::time_point last{}; static bool have; static double d0 = -1.0, logged;
+    const auto now = std::chrono::steady_clock::now();
+    double dt = have ? std::chrono::duration<double>(now - last).count() : 0.0; last = now; have = true;
+    if (!(dt >= 0.0)) dt = 0.0; if (dt > 0.1) dt = 0.1;
+    if (d0 < 0.0) {
+        d0 = logged = g_t.d;
+        std::fprintf(stderr, "vr table: View + right stick up / down slides the table further / nearer, %.2f to %.2f m (now %.2f m ahead, %.2f m below: %.1f deg below eye level); R3 = reset (PWR_ALBW_VR_TABLE_SLIDE=0: off)\n",
+                     std::fmin(0.5, d0), std::fmax(1.8, d0), d0, g_t.h, std::atan2(static_cast<double>(g_t.h), d0) * 57.29577951308232);
+    }
+    const auto angle = [] { return std::atan2(static_cast<double>(g_t.h), static_cast<double>(g_t.d)) * 57.29577951308232; };
+    const auto note = [&] { Notice(static_cast<int>(std::lround(g_t.d * 10.0)), static_cast<int>(std::lround(angle()))); };
+    if (reset && std::fabs(g_t.d - d0) > 0.001) {
+        g_t.d = static_cast<float>(d0); logged = d0; note();
+        std::fprintf(stderr, "vr table: reset by R3 to %.2f m ahead, %.1f deg below eye level\n", g_t.d, angle());
+    }
+    double v = g_table_ry.load() / 32768.0; const double av = std::fabs(v);
+    v = av < 0.2 ? 0.0 : (v < 0 ? -1.0 : 1.0) * (av - 0.2) / 0.8;
+    if (v != 0.0) { g_t.d = static_cast<float>(std::fmax(std::fmin(0.5, d0), std::fmin(std::fmax(1.8, d0), g_t.d + v * 0.6 * dt))); note(); }
+    {
+        static const char* script = std::getenv("PWR_ALBW_VR_TABLE_TEST");
+        static double at = -1.0;
+        if (script && *script) {
+            const double t = albw_test_clock(0.0);
+            char* end; const double when = std::strtod(script, &end);
+            if (end == script || *end != ':') script = nullptr;
+            else if (t >= 0.0 && t >= when && when > at) {
+                const double d = std::strtod(end + 1, &end); at = when;
+                if (d > 0.1 && d < 10) { g_t.d = static_cast<float>(d); note(); }
+                script = *end == ',' ? end + 1 : nullptr;
+            }
+        }
+    }
+    if (v == 0.0 && std::fabs(g_t.d - logged) > 0.005) {   // let go
+        logged = g_t.d;
+        std::fprintf(stderr, "vr table: %.2f m ahead, %.1f deg below eye level (to keep it: PWR_ALBW_VR_TABLE=%.2f,%.2f,%g)\n", g_t.d, angle(), g_t.h, g_t.d, g_zoom_k0 > 0.0 ? g_zoom_k0 : static_cast<double>(g_t.k));
+    }
+}
+
 // H59: once per P1 (game frame): the right stick's up/down moves E (30 deg/s at full deflection past a 20% dead zone; up = towards straight on, PWR_ALBW_VR_STICK_TILT_INVERT=1: the other way)
 void StickTilt(bool reset, bool zooming) {
     static std::chrono::steady_clock::time_point last{}, last_log{}; static bool have, pending; static double logged = -1.0;
     const auto now = std::chrono::steady_clock::now();
     double dt = have ? std::chrono::duration<double>(now - last).count() : 0.0; last = now; have = true;
     if (!(dt >= 0.0)) dt = 0.0; if (dt > 0.1) dt = 0.1;
-    if (g_view_e < 0.0) {
+    static bool init;
+    if (init) {   // TABLEBACK: the table's own angle follows its distance; the world's tilt (phi) stays
+        const double e0 = std::atan2(static_cast<double>(g_t.h), static_cast<double>(g_t.d)) * 57.29577951308232;
+        if (std::fabs(e0 - g_view_e0) > 1e-6) { g_view_e0 = e0; g_view_e = e0 + g_tilt_phi; g_view_e_pub.store(static_cast<float>(g_view_e)); g_view_e0_pub.store(static_cast<float>(e0)); logged = g_view_e; }
+    }
+    if (!init) {
+        init = true;
         g_view_e0 = g_view_e = std::atan2(static_cast<double>(g_t.h), static_cast<double>(g_t.d)) * 57.29577951308232;
         g_view_e_pub.store(static_cast<float>(g_view_e)); g_view_e0_pub.store(static_cast<float>(g_view_e0));
         std::fprintf(stderr, "vr view tilt: on (PWR_ALBW_VR_STICK_TILT=0: off): the right stick up/down tilts the view between 90 deg (straight down) and 0 deg (straight on), 30 deg/s, R3 = reset to the start; it starts at %.1f deg (the table's own); the stick's up/down is not given to the game while it is on (menus with the pointer excepted)\n", g_view_e0);
@@ -501,8 +558,8 @@ void StickTilt(bool reset, bool zooming) {
     if (g_stick_invert) v = -v;
     if (zooming) v = 0.0;   // ZOOMLIVE: a clearly sideways push zooms and does not tilt
     if (consume && v != 0.0) {
-        g_view_e -= v * 30.0 * dt;
-        if (g_view_e < 0.0) g_view_e = 0.0; if (g_view_e > 90.0) g_view_e = 90.0;
+        const double lo = std::fmin(0.0, g_view_e), hi = std::fmax(90.0, g_view_e);   // (a table slid after a full tilt may stand past an end: no jump)
+        g_view_e = std::fmax(lo, std::fmin(hi, g_view_e - v * 30.0 * dt));
         g_tilt_phi = g_view_e - g_view_e0;
         g_view_e_pub.store(static_cast<float>(g_view_e));
         pending = true;
@@ -560,16 +617,25 @@ void TurnHook(CPU* c) {
     const bool fpv = g_fpv_on.load() && !scene;   // FPV1: while it is switched on R3 is its own and the zoom and tilt stand still
     if (fpv || scene) { g_zoom_take.store(0, std::memory_order_relaxed); g_tilt_consume.store(0, std::memory_order_relaxed); }
     const bool zooming = g_mode2 && g_zoom && !fpv && !scene && ZoomFrame(reset);
+    g_ss.live.store(story && g_ss.enabled && g_st.mode != SceneLevel);   // STORYTILT: the D-pad's up / down is the limit's
+    {   // TABLEBACK
+        const bool table = g_mode2 && g_live && g_table_slide && !scene && !fpv && !g_fp.view && albw_pointer_stick() == 0 && !albw_overlay_visible();
+        g_table_take.store(table ? 1 : 0, std::memory_order_relaxed);
+        if (table) TableSlideFrame(reset);
+    }
     if (g_mode2 && g_cs.mode != CsOff) CutsceneFrame(cam, V);
     if (g_mode2) AnchorFrame(cam, V);
     if (g_mode2 && g_stick_tilt && !fpv && !scene) StickTilt(reset, zooming);
     float view_k = 0.f;
+    bool swung = false;   // STORYTILT: this story shot is shown flatter than the game has it
     if (g_mode2) {
         if (opening) {
             if (!GameView(V, N, false, g_op.closer, g_op.k, g_op.fwd, g_pose.p.centre_rot, g_pose.p.centre_pos, g_op.now == 1 ? (g_vs.size - 1.0) * 0.3 : 0.0)) { Skip(2, c->r[0], cam); return; }
             view_k = static_cast<float>(g_op.k);
         } else if (story) {
-            if (!GameView(V, N, g_st.mode == SceneLevel, ShotCloser(g_st.shot), g_st.k, 0.0, g_pose.p.centre_rot, g_pose.p.centre_pos)) { Skip(2, c->r[0], cam); return; }
+            float T[12];   // STORYTILT: the camera as shown
+            if (g_st.mode != SceneLevel) swung = StorySteep(V, T, g_st.shot.D) > 0.5; else std::memcpy(T, V, sizeof T);
+            if (!GameView(T, N, g_st.mode == SceneLevel, ShotCloser(g_st.shot), g_st.k, 0.0, g_pose.p.centre_rot, g_pose.p.centre_pos)) { Skip(2, c->r[0], cam); return; }
             view_k = static_cast<float>(g_st.k);
         } else {
             if (!Table(V, N, &ti, g_pose.p.centre_rot, g_pose.p.centre_pos)) { Skip(2, c->r[0], cam); return; }
@@ -595,7 +661,7 @@ void TurnHook(CPU* c) {
             N[2*4+col] = -sy * x + cy * z - (col == 3 ? g_pivot : 0.f);
         }
     }
-    RoomEyeKeep(N, g_mode2 && !scene && !fpv && !g_fp.view);   // ROOMWALL
+    RoomEyeKeep(N, g_mode2 && (!scene || (story && swung)) && !fpv && !g_fp.view);   // ROOMWALL (STORYTILT: a swung shot looks over the front wall)
     if (g_mode2) LightDirKeep(g_pose.id, V, N);
     std::memcpy(g_base, cur, sizeof g_base);
     for (int i = 0; i < 12; i++) { g_written[i] = W(N[i]); wr32(at + 4 * i, g_written[i]); }
@@ -644,7 +710,28 @@ void TargetHook(CPU* c) {
 }
 }
 
-// ROOMWALL (room_open.inc): the middle of the eyes in the world, in the table view only
+// STORYTILT (video.c, SDL thread): D-pad up / down in a story scene; 1 = taken
+extern "C" int albw_vr_story_steep_step(int dir) {
+    if (!g_ss.live.load()) return 0;
+    const int v = std::max(30, std::min(90, g_ss.want.load() + 5 * dir));
+    g_ss.want.store(v); Notice(0, v);
+    std::fprintf(stderr, "vr story steep: limit %d deg (D-pad; for the rest of the session; PWR_ALBW_VR_STORY_STEEP=%d to start with it)\n", v, v);
+    return 1;
+}
+// TABLEBACK (video.c, SDL thread, every frame): View held and the right stick's up / down (+ = up). 1 = the stick's up / down is the table's: nothing else gets it
+extern "C" int albw_vr_table_stick(int view, int ry) {
+    static bool held;
+    const bool pushed = std::abs(ry) > 6553;
+    if (!g_table_take.load()) held = false;
+    else if (view && pushed) held = true;
+    if (!pushed) held = false;
+    g_table_ry.store(held && view ? ry : 0);
+    return held ? 1 : 0;
+}
+// pica_vk.c: the notice's numbers while it shows
+extern "C" int albw_vr_notice(int* a, int* b) { if (NowMs() >= g_note_until.load()) return 0; *a = g_note_a.load(); *b = g_note_b.load(); return 1; }
+
+// ROOMWALL (room_open.inc): the middle of the eyes in the world
 extern "C" int albw_vr_room_eye(float e[3]) { std::lock_guard<std::mutex> lk(g_room_mx); for (int c = 0; c < 3; c++) e[c] = g_room_eye[c]; return g_room_table ? 1 : 0; }
 extern "C" int albw_vrcam_active(void) {
     static int on = -1;
@@ -973,6 +1060,8 @@ extern "C" void albw_vrcam_frame(void) {
         if (const char* e = std::getenv("PWR_ALBW_VR_ZOOM_CONTROL")) g_zoom_stick = !std::strcmp(e, "stick");
         if (const char* e = std::getenv("PWR_ALBW_VR_ZOOM_MAX")) { const double v = std::atof(e); if (v > 1.0 && v <= 600.0) g_zoom_max = v; }
         if (!g_live) g_zoom = false;   // stage 3 only
+        if (const char* e = std::getenv("PWR_ALBW_VR_TABLE_SLIDE")) g_table_slide = !(*e == '0');
+        if (!g_table_slide) std::fprintf(stderr, "vr table: View + stick slide off (PWR_ALBW_VR_TABLE_SLIDE=0)\n");
         if (!g_zoom) std::fprintf(stderr, "vr zoom: off%s\n", g_live ? " (PWR_ALBW_VR_ZOOM=0)" : " (not stage 3)");
         FpvInstall();   // FPV1
         ViewsInstall();   // CAMERAS

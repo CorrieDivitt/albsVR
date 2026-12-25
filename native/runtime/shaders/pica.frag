@@ -39,7 +39,7 @@ layout(std140) uniform Draw {
 #ifdef VULKAN
     vec4 tint;         // PWR_ALBW_NEIGHBOUR_TINT (a test): rgb, w = 1 to tint (0 otherwise)
     vec4 lt;           // LIGHTTEST (PWR_ALBW_LIGHT_TEST=1; all 0 otherwise): x = LT_* bits, y = mode letter to show (1..6 = A..E, S; 0 none), z = this eye's x from the head's middle, m
-    vec4 ldir;         // LIGHTTEST mode B: the game's own camera's way back, in this eye's view space
+    vec4 ldir;         // LIGHTTEST mode B: the game's own camera's way back, in this eye's view space. (The VR notice: lt.w = tenths of a metre, 0 none; ldir.w = degrees, 0 = no notice)
 #endif
 } u;
 #ifdef VULKAN
@@ -421,6 +421,42 @@ vec3 lt_letter(vec3 c) {
                ((glyph[(uint(u.lt.y) - 1u) * 7u + uint(6.0 - cell.y)] >> uint(4.0 - cell.x)) & 1u) != 0u;
     return ink ? vec3(1.0, 0.9, 0.1) : vec3(0.0);
 }
+// The VR notice, 2 s after a change: "55°" (a story shot's steepest) or "0.9M 29°" (the table's distance and its angle below eye level), on the same head-locked panel as the letter
+vec3 vr_notice(vec3 c) {
+    const uint glyph[91] = uint[91](
+        14u, 17u, 19u, 21u, 25u, 17u, 14u,    // 0
+        4u, 12u, 4u, 4u, 4u, 4u, 14u,         // 1
+        14u, 17u, 1u, 2u, 4u, 8u, 31u,        // 2
+        30u, 1u, 1u, 14u, 1u, 1u, 30u,        // 3
+        2u, 6u, 10u, 18u, 31u, 2u, 2u,        // 4
+        31u, 16u, 30u, 1u, 1u, 17u, 14u,      // 5
+        6u, 8u, 16u, 30u, 17u, 17u, 14u,      // 6
+        31u, 1u, 2u, 4u, 8u, 8u, 8u,          // 7
+        14u, 17u, 17u, 14u, 17u, 17u, 14u,    // 8
+        14u, 17u, 17u, 15u, 1u, 2u, 12u,      // 9
+        0u, 0u, 0u, 0u, 0u, 12u, 12u,         // 10 .
+        17u, 27u, 21u, 21u, 17u, 17u, 17u,    // 11 M
+        12u, 18u, 18u, 12u, 0u, 0u, 0u);      // 12 degrees
+    vec3 p = -v_view;
+    if (!(p.z < -1e-6)) return c;
+    uint a = uint(u.lt.w), b = uint(u.ldir.w);
+    // the characters, 4 bits each, the first lowest (13 = a space, over the end)
+    uint s = 0u; int n = 0;
+    if (a > 0u) { s = ((a / 10u) % 10u) | (10u << 4) | ((a % 10u) << 8) | (11u << 12) | (13u << 16); n = 5; }
+    s |= ((b / 10u) % 10u) << uint(4 * n); n += 1;
+    s |= (b % 10u) << uint(4 * n); n += 1;
+    s |= 12u << uint(4 * n); n += 1;
+    vec2 at = p.xy * (-1.5 / p.z) + vec2(u.lt.z, 0.0);
+    vec2 cell = floor((at - vec2(0.0, 0.2)) / 0.019 + vec2(float(n) * 3.0 - 0.5, 3.5));   // characters of 5 x 7 cells, 6 apart; the middle 7.6 deg above straight ahead
+    if (cell.x < -1.0 || cell.x > float(n) * 6.0 - 1.0 || cell.y < -1.0 || cell.y > 7.0) return c;
+    bool ink = false;
+    if (cell.x >= 0.0 && cell.y >= 0.0 && cell.y <= 6.0) {
+        int i = int(cell.x) / 6, x = int(cell.x) - 6 * i;
+        uint g = i < n ? (s >> uint(4 * i)) & 15u : 13u;
+        if (x < 5 && g < 13u) ink = ((glyph[g * 7u + uint(6.0 - cell.y)] >> uint(4 - x)) & 1u) != 0u;
+    }
+    return ink ? vec3(1.0, 0.9, 0.1) : vec3(0.0);
+}
 #endif
 
 void main() {
@@ -469,6 +505,7 @@ void main() {
     }
 #ifdef VULKAN
     if (u.lt.y > 0.5) prev.rgb = lt_letter(prev.rgb);
+    if (u.ldir.w > 0.5) prev.rgb = vr_notice(prev.rgb);
     if (u.tint.w > 0.5) prev.rgb = u.tint.rgb * clamp(dot(prev.rgb, vec3(0.30, 0.59, 0.11)) * 1.5 + 0.25, 0.0, 1.0);   // (the shading kept, the colour the area's)
 #endif
     o_col = prev;

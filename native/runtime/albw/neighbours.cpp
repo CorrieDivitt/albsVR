@@ -3201,7 +3201,7 @@ extern "C" int albw_nn_bad(int slot, uint32_t stamp) {   // GLITCH3 (slot -1: th
 }
 // LIGHT3: the slot's colours are to be taken again (the renderer's question, each list); done: they were
 extern "C" uint32_t albw_nn_relight(int slot) { return slot >= 0 && slot < 64 ? al_ask[slot].load() : 0; }
-extern "C" void albw_nn_relit(int slot, uint32_t stamp) { if (slot >= 0 && slot < 64) al_ask[slot].compare_exchange_strong(stamp, 0); }
+extern "C" void albw_nn_relit(int slot, uint32_t stamp, int left) { if (slot >= 0 && slot < 64) { al_left[slot].store(left); al_ask[slot].compare_exchange_strong(stamp, 0); } }
 extern "C" int albw_nn_live(int slot, uint32_t stamp) { return slot >= 0 && slot < 64 && slot_stamp[slot].load() == stamp && ReadSlot(slot).area >= 0 && frame_no - nn_ran.load() <= 5; }
 extern "C" int albw_nn_held(int slot, uint32_t stamp) { return slot >= 0 && slot < 64 && slot_stamp[slot].load() == stamp && ReadSlot(slot).area >= 0; }   // (as above, looked after or not)
 // (the area Link is in is not excluded here: the renderer leaves out, list by list, what the game draws of a copy itself)
