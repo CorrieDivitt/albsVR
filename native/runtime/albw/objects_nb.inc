@@ -305,6 +305,10 @@ void NobjLeft() {
 // PWR_ALBW_OBJ_TEST_HOLD=<kind's name>: a test: that kind's template stays up until a state is loaded.
 bool ObjUnjamOn() { static const bool v = [] { const char* e = std::getenv("PWR_ALBW_OBJ_UNJAM"); const bool on = !(e && *e == '0');
     std::fprintf(stderr, "albw: obj all: PWR_ALBW_OBJ_UNJAM=%d (1: a model kind whose recording a loaded state cut off is recorded again)\n", on ? 1 : 0); return on; }(); return v; }
+// FAULTS4 (2026-12-25): PWR_ALBW_OBJ_SOON=1 (default; 0 = off): a kind that has no record yet is recorded before those that are only made again for another light (the castle's
+//   doors: the title's map has every kind but them, as the castle is the game's own area there), and h82's kinds keep their old record on show meanwhile, as OBJMORE's do.
+bool ObjSoonOn() { static const bool v = [] { const char* e = std::getenv("PWR_ALBW_OBJ_SOON"); const bool on = !(e && *e == '0');
+    std::fprintf(stderr, "albw: obj all: PWR_ALBW_OBJ_SOON=%d (1: a kind without a record is recorded before those made again, and an old record stays on show till then)\n", on ? 1 : 0); return on; }(); return v; }
 void NobjDrop(const CPU& at, const char* why) {
     if (rd32(kNobjKeep) != kNobjMagic) {
         if (nobj_loaded < 0 || !ObjUnjamOn()) return;
@@ -621,7 +625,7 @@ void NobjFrame(const CPU& at, float lx, float lz) {
             if (set && kd.rule == kNobjGrave) at_place[o.kind]++;
             wanted[kind] = true;
             const NobjState& st = nobj_state[kind];
-            if (st.state != 1) { out[{kind, st.state == 2 ? "no record (see its LEFT OUT line)" : "not recorded yet"}]++; continue; }
+            if (st.state != 1 && !(st.had && st.state == 0 && ObjSoonOn())) { out[{kind, st.state == 2 ? "no record (see its LEFT OUT line)" : "not recorded yet"}]++; continue; }
             drawn[kind]++;
             const bool held = own && !entered && area == leaving;   // (published, switched on by NobjLeft)
             if (own && !entered && !held) continue;
@@ -715,6 +719,11 @@ void NobjFrame(const CPU& at, float lx, float lz) {
     if (frame_no - nobj_free_at < 4) return;   // (the last command lists may still read the bytes of the one taken down)
     int next = -1;
     // (the Mass kinds first, then tiles, signs, the rest, h82's: what is missing longest is what is seen most)
+    if (ObjSoonOn()) {   // FAULTS4
+        bool again = false;
+        for (int k = 0; k < kNobjN; k++) again = again || (nobj_state[k].had && nobj_state[k].state == 0);
+        for (int k = 0; again && k < kNobjN && next < 0; k++) if (wanted[k] && nobj_state[k].state == 0 && !nobj_state[k].had && !nobj_state[k].tries) next = k;
+    }
     for (const int g : {static_cast<int>(kGrpMass), static_cast<int>(kGrpTiles), static_cast<int>(kGrpSigns), -1})
         for (int k = 0; k < kNobjN && next < 0; k++) if (wanted[k] && nobj_state[k].state == 0 && (g < 0 || kNobjKinds[k].group == g)) next = k;
     if (next < 0 || ModelRoom() <= ObjMargin()) return;
