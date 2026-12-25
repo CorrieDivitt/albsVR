@@ -696,6 +696,7 @@ void TurnHook(CPU* c) {
         {
             double g0[3] = {ti.g0[0], ti.g0[1], ti.g0[2]};
             SlideFrame(v, N, view_k, g_pose.p.centre_rot, g_pose.p.centre_pos, g0, where);
+            StoryTextFrame(story, N, view_k, g_pose.p.centre_rot, g_pose.p.centre_pos);   // CASES1
         }
     } else {
         const float cy = std::cos(g_yaw_deg * 3.14159265f / 180.f), sy = std::sin(g_yaw_deg * 3.14159265f / 180.f);
@@ -794,6 +795,7 @@ extern "C" int albw_vrcam_active(void) {
 // ---- for screen.cpp (the projection writers) and gsp.c ----
 extern "C" int albw_vr_title_map(float p[3]) { if (!g_title_map.load()) return 0; p[0] = p[1] = p[2] = 0.f; return 1; }   // neighbours.cpp: the whole map round the castle (Link has no place at the title)
 extern "C" int albw_vr_title_card(float* dist, float* width, float* down) { if (!g_title_card.load()) return 0; *dist = 3.f; *width = 3.2f; *down = g_vs.title == 2 ? -13.f : -5.f; return 1; }   // pica_vk.c: the world HUD panel at the title (castle: clear of the castle)
+extern "C" float albw_vr_story_text_down(float down) { return std::fmin(down, g_text_down.load()); }   // pica_vk.c: CASES1
 extern "C" int albw_vr_title_state(void) { return g_title_state.load(); }   // video.c: the lower-screen panel
 extern "C" int albw_vr_title_live(void) { return g_title_live.load(); }     // pica_vk.c
 // video.c: a level panel fixed in the play space: its middle and turn, and where it falls in each eye for a level head at the reference place (rect: x, y, w, h, 0 to 1)

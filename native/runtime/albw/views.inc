@@ -16,6 +16,7 @@ const char* const ViewName[] = {"table", "title", "opening", "story", "first per
 enum SceneMode { SceneRule, SceneTable, SceneCamera, SceneLevel };
 extern "C" unsigned albw_state_loads(void);
 extern "C" float pica_fade(void);
+extern "C" void pica_vk_vr_hud(float* d, float* w, float* dn);
 
 struct { int title = 1; bool opening = true, story = kStoryDefault; double size = 1.4; } g_vs;   // the switches
 bool g_in_want() { const char* e = std::getenv("PWR_ALBW_VR_INTRO"); return !(e && *e == '0'); }   // INTRO1
@@ -435,6 +436,29 @@ void SlideFrame(int v, float N[12], float& view_k, const float Rh[9], const floa
     }
     if (g_sl.trace) SlideTrace("slide", m, u);
     if (u >= 1.0) SlideEnd("arrived");
+}
+
+// ---- CASES1: a story scene's text box clear of Link ----
+//   PWR_ALBW_VR_STORY_TEXT=1|0   default 1: where the game's text box, on the HUD panel, would lie over Link in a story scene (in bed at the start), the panel hangs just high enough to clear him, till the scene ends
+// Measured flat on the panel of 1.2 m at 1.5 m: the box with its name tag lies 5 to 10 degrees below the panel's middle, about 13 degrees to each side.
+std::atomic<float> g_text_down{1000.f};   // pica_vk.c: the panel's angle below eye level at the most (1000: as it is)
+void StoryTextFrame(bool story, const float N[12], double k, const float Rh[9], const float ph[3]) {
+    static const bool want = [] { const char* e = std::getenv("PWR_ALBW_VR_STORY_TEXT"); return !(e && *e == '0'); }();
+    float dist, width, down; pica_vk_vr_hud(&dist, &width, &down);
+    if (!want) return;
+    if (!story) { if (g_text_down.exchange(1000.f) < 999.f) std::fprintf(stderr, "vr story text: the panel is back in its place\n"); return; }
+    double feet[3]; if (FpvPlace(feet) != nullptr) return;
+    feet[1] += 0.8;
+    const Frames f = SlideFrames(); double d[3], r; Seen(f, PoseOf(N, k, Rh, ph), feet, d, r);
+    const double ahead = Dot(f.B[2], d); if (ahead < 0.1) return;
+    const double deg = 57.29577951308232, half = std::atan2(1.1 / k, r) * deg;   // Link, lying or standing: 1.1 units about his middle
+    const double below = -std::atan2(Dot(f.B[1], d), ahead) * deg, side = std::fabs(std::atan2(Dot(f.B[0], d), ahead)) * deg;
+    const double now = std::fmin(down, g_text_down.load());
+    if (side > 13.0 + half || now + 5.0 > below + half || now + 11.5 < below - half) return;   // clear of him
+    if (below - half - 12.0 < down - 16.0) return;   // (he is too high up for that: left as it is)
+    const double to = std::fmax(std::floor(below - half - 19.0), down - 16.0);   // 7 degrees to spare: one move a scene, not a creep as he or the camera moves
+    g_text_down.store(static_cast<float>(to));
+    std::fprintf(stderr, "vr story text: Link %.1f to %.1f deg below eye level: the panel's middle goes from %.1f to %.1f (PWR_ALBW_VR_STORY_TEXT=0: stays)\n", below - half, below + half, now, to);
 }
 
 // ---- the selector's log ----

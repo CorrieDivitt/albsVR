@@ -3088,6 +3088,7 @@ static int vrh_decide(const Vtx *vcache, const uint32_t *vlist_slot, uint32_t nv
         extern int albw_vr_title_card(float *, float *, float *);   /* CAMERAS: the title card higher and larger, only at the title */
         extern float albw_menu_hud_down(float, float, float);
         float d = vrh.d, w = vrh.w, dn = albw_menu_hud_down(vrh.d, vrh.w, vrh.dn);   /* a menu page open: clear of its panel */
+        { extern float albw_vr_story_text_down(float); dn = albw_vr_story_text_down(dn); }   /* CASES1: a story scene's text box clear of Link */
         albw_vr_title_card(&d, &w, &dn);
         if (!albw_vr2_hud_world(eye, d, w, dn, vrh.sx, vrh.sy, L, &ring)) { vrhc[eye].notready++; return 0; }
         if (!ring) vrhc[eye].posemiss++;
